@@ -516,6 +516,49 @@ export function verifyAgentToken(rawToken, expectedHash) {
 }
 
 // -----------------------------------------------------------------------------
+// 5.1 Token de Relay NexusDesk (agente <-> relay, preso a UMA sessão remota)
+// -----------------------------------------------------------------------------
+// Emitido pelo relay somente para operador autenticado (JWT) que abriu a sessão.
+// O console grava o token em /agentControl (lido só pela máquina e pela gestão)
+// e o agente o apresenta no cabeçalho X-Relay-Token. Sem estado no servidor:
+// HMAC(tenant|deviceKey|sessionId|exp), então reinício do relay não derruba a sessão.
+export const RELAY_SESSION_ID_RE = /^(rem|ses)-[A-Za-z0-9-]{4,100}$/;
+export const RELAY_DEVICE_KEY_RE = /^[A-Za-z0-9-]{3,120}$/;
+const RELAY_TOKEN_MAX_TTL_SECONDS = 3 * 3600;
+
+const relayTokenKey = () =>
+  crypto.createHmac('sha256', INTERNAL_GATEWAY_SECRET()).update('nexusdesk-relay-token-v1').digest();
+
+const relayTokenMac = (tenantId, deviceKey, sessionId, exp) =>
+  crypto
+    .createHmac('sha256', relayTokenKey())
+    .update(`v1|${String(tenantId)}|${String(deviceKey)}|${String(sessionId)}|${exp}`)
+    .digest('base64url');
+
+export function signRelayToken({ tenantId, deviceKey, sessionId, ttlSeconds = 2.5 * 3600 }) {
+  if (!tenantId || !RELAY_DEVICE_KEY_RE.test(String(deviceKey || '')) || !RELAY_SESSION_ID_RE.test(String(sessionId || ''))) {
+    throw new Error('Parâmetros inválidos para o token de relay NexusDesk.');
+  }
+  const ttl = Math.max(60, Math.min(RELAY_TOKEN_MAX_TTL_SECONDS, Math.floor(Number(ttlSeconds) || 0)));
+  const exp = Math.floor(Date.now() / 1000) + ttl;
+  return `nxr1.${exp}.${relayTokenMac(tenantId, deviceKey, sessionId, exp)}`;
+}
+
+export function verifyRelayToken(token, { tenantId, deviceKey, sessionId }) {
+  const parts = String(token || '').trim().split('.');
+  if (parts.length !== 3 || parts[0] !== 'nxr1') return false;
+  if (!tenantId || !RELAY_DEVICE_KEY_RE.test(String(deviceKey || '')) || !RELAY_SESSION_ID_RE.test(String(sessionId || ''))) {
+    return false;
+  }
+  const exp = Number(parts[1]);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isInteger(exp) || exp <= now || exp > now + RELAY_TOKEN_MAX_TTL_SECONDS + 60) return false;
+  const expected = Buffer.from(relayTokenMac(tenantId, deviceKey, sessionId, exp));
+  const provided = Buffer.from(parts[2]);
+  return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+}
+
+// -----------------------------------------------------------------------------
 // 6. RBAC Guard, Zero-Knowledge LGPD, Path Confinement & Input Sanitization
 // -----------------------------------------------------------------------------
 export const ROLE_HIERARCHY = {

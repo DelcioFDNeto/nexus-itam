@@ -5,6 +5,8 @@
 
 const STORAGE_TOKEN_KEY = 'nexus_portal_jwt_v3';
 const STORAGE_USER_KEY = 'nexus_portal_user_v3';
+const REMEMBER_PREF_KEY = 'nexus_portal_remember_me_v3';
+const REMEMBERED_EMAIL_KEY = 'nexus_portal_saved_email_v3';
 
 function isLocalHostname(hostname) {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
@@ -50,25 +52,132 @@ export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = typeof fn === 'function' ? fn : null;
 }
 
-export function getStoredSession() {
+function isJwtExpired(token) {
   try {
-    const token = sessionStorage.getItem(STORAGE_TOKEN_KEY);
-    const rawUser = sessionStorage.getItem(STORAGE_USER_KEY);
+    const parts = String(token || '').split('.');
+    if (parts.length !== 3) return false;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+    const payload = JSON.parse(atob(b64 + pad));
+    if (typeof payload?.exp === 'number' && payload.exp > 0) {
+      return Date.now() / 1000 >= payload.exp - 30;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function getRememberedLoginPref() {
+  try {
+    const rawPref = localStorage.getItem(REMEMBER_PREF_KEY);
+    const rememberMe = rawPref === null ? true : rawPref === '1' || rawPref === 'true';
+    const savedEmail = String(localStorage.getItem(REMEMBERED_EMAIL_KEY) || '').trim();
+    return { rememberMe, savedEmail };
+  } catch {
+    return { rememberMe: true, savedEmail: '' };
+  }
+}
+
+export function saveRememberedLoginPref({ rememberMe = true, email = '' } = {}) {
+  try {
+    localStorage.setItem(REMEMBER_PREF_KEY, rememberMe ? '1' : '0');
+    if (rememberMe && email) {
+      localStorage.setItem(REMEMBERED_EMAIL_KEY, String(email).trim());
+    } else if (!rememberMe) {
+      localStorage.removeItem(REMEMBERED_EMAIL_KEY);
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+function readSessionFromStorage(storage) {
+  try {
+    if (!storage) return null;
+    const token = storage.getItem(STORAGE_TOKEN_KEY);
+    const rawUser = storage.getItem(STORAGE_USER_KEY);
     if (!token || !rawUser) return null;
+    if (isJwtExpired(token)) {
+      storage.removeItem(STORAGE_TOKEN_KEY);
+      storage.removeItem(STORAGE_USER_KEY);
+      return null;
+    }
     return { token, user: JSON.parse(rawUser) };
   } catch {
     return null;
   }
 }
 
-export function saveStoredSession(token, user) {
-  sessionStorage.setItem(STORAGE_TOKEN_KEY, token);
-  sessionStorage.setItem(STORAGE_USER_KEY, JSON.stringify(user));
+export function getStoredSession() {
+  const fromSession =
+    typeof sessionStorage !== 'undefined' ? readSessionFromStorage(sessionStorage) : null;
+  if (fromSession) {
+    return { ...fromSession, persistent: false };
+  }
+  const fromLocal =
+    typeof localStorage !== 'undefined' ? readSessionFromStorage(localStorage) : null;
+  if (fromLocal) {
+    return { ...fromLocal, persistent: true };
+  }
+  return null;
+}
+
+export function saveStoredSession(token, user, options = {}) {
+  let persistent = options.rememberMe;
+  if (typeof persistent !== 'boolean') {
+    const hasLocal =
+      typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_TOKEN_KEY));
+    const hasSession =
+      typeof sessionStorage !== 'undefined' && Boolean(sessionStorage.getItem(STORAGE_TOKEN_KEY));
+    persistent = hasLocal && !hasSession;
+  }
+
+  try {
+    if (persistent && typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_TOKEN_KEY, token);
+      localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(user));
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+        sessionStorage.removeItem(STORAGE_USER_KEY);
+      }
+      return;
+    }
+  } catch {
+    // fallback para sessionStorage se localStorage estiver bloqueado
+  }
+
+  if (typeof sessionStorage !== 'undefined') {
+    sessionStorage.setItem(STORAGE_TOKEN_KEY, token);
+    sessionStorage.setItem(STORAGE_USER_KEY, JSON.stringify(user));
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(STORAGE_TOKEN_KEY);
+      localStorage.removeItem(STORAGE_USER_KEY);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export function clearStoredSession() {
-  sessionStorage.removeItem(STORAGE_TOKEN_KEY);
-  sessionStorage.removeItem(STORAGE_USER_KEY);
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+      sessionStorage.removeItem(STORAGE_USER_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(STORAGE_TOKEN_KEY);
+      localStorage.removeItem(STORAGE_USER_KEY);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 async function request(path, options = {}) {
@@ -124,12 +233,13 @@ async function request(path, options = {}) {
 export const portalApi = {
   getHealth: () => request('/health'),
 
-  login: async (email, password) => {
+  login: async (email, password, { rememberMe = false } = {}) => {
     const data = await request('/api/v1/auth/login', {
       method: 'POST',
-      body: { email, password },
+      body: { email, password, rememberMe: Boolean(rememberMe) },
     });
-    saveStoredSession(data.accessToken, data.user);
+    saveStoredSession(data.accessToken, data.user, { rememberMe: Boolean(rememberMe) });
+    saveRememberedLoginPref({ rememberMe: Boolean(rememberMe), email });
     return data;
   },
 
@@ -138,8 +248,22 @@ export const portalApi = {
   // API 1 (REST) — Ativos sob Custódia (mine=1 garante escopo individual também para owner/admin)
   listMyAssets: () => request('/api/v1/assets?mine=1'),
 
-  // Pacote Pré-Configurado do Agente Windows (NexusAgent.exe + config.json do tenant + patrimônio)
+  // Configuração do Tenant + Pacote Pré-Configurado do Agente Windows (NexusAgent.exe + config.json + patrimônio)
   getAgentConfigStatus: () => request('/api/v1/auth/agent-config/status'),
+  getAgentConfig: ({ assetId = '', patrimony = '' } = {}) => {
+    const q = new URLSearchParams();
+    if (assetId) q.set('assetId', String(assetId));
+    if (patrimony) q.set('patrimony', String(patrimony));
+    const qs = q.toString();
+    return request(`/api/v1/agent/config${qs ? `?${qs}` : ''}`);
+  },
+  downloadAgentConfigJson: ({ assetId = '', patrimony = '' } = {}) => {
+    const q = new URLSearchParams();
+    if (assetId) q.set('assetId', String(assetId));
+    if (patrimony) q.set('patrimony', String(patrimony));
+    q.set('download', '1');
+    return request(`/api/v1/agent/config?${q.toString()}`);
+  },
   downloadAgentPackage: ({ assetId = '', patrimony = '' } = {}) => {
     const q = new URLSearchParams();
     if (assetId) q.set('assetId', String(assetId));

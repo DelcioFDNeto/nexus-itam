@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useModalDialog } from '../composables/useModalDialog';
 import { portalApi } from '../services/nexusApi';
 import PortalIcon from './PortalIcon.vue';
@@ -19,7 +19,15 @@ const copiedTag = ref('');
 const verifiedAssets = ref(new Map());
 const verificationToast = ref('');
 const downloadingAssetAgentKey = ref('');
+const downloadingConfigJson = ref(false);
 const agentDownloadError = ref('');
+const agentConfigStatus = ref(null);
+const selectedAgentAssetId = ref('');
+const showTenantConfigDrawer = ref(false);
+const loadingTenantConfig = ref(false);
+const tenantConfigDetail = ref(null);
+const revealAgentToken = ref(false);
+const copiedConfigJson = ref(false);
 const closeModalBtnRef = ref(null);
 const modalPanelRef = ref(null);
 const custodyHeadingRef = ref(null);
@@ -129,15 +137,156 @@ function isComputerAsset(asset) {
   return /note|laptop|comp|desk|serv|workstation|all-in-one|\bpc\b/.test(t);
 }
 
+const computerAssets = computed(() => (props.assets || []).filter((a) => isComputerAsset(a)));
+
+const selectableAgentAssets = computed(() =>
+  computerAssets.value.length > 0 ? computerAssets.value : props.assets || [],
+);
+
+const activeAgentAsset = computed(() => {
+  const list = selectableAgentAssets.value;
+  if (!list.length) return null;
+  if (selectedAgentAssetId.value) {
+    const found = list.find(
+      (a) => String(a.id || a.internal_id || a.internalId || '') === selectedAgentAssetId.value,
+    );
+    if (found) return found;
+  }
+  return list[0];
+});
+
+watch(
+  selectableAgentAssets,
+  (list) => {
+    if (!list.length) {
+      selectedAgentAssetId.value = '';
+      return;
+    }
+    const exists = list.some(
+      (a) => String(a.id || a.internal_id || a.internalId || '') === selectedAgentAssetId.value,
+    );
+    if (!exists) {
+      selectedAgentAssetId.value = String(list[0].id || list[0].internal_id || list[0].internalId || '');
+    }
+  },
+  { immediate: true },
+);
+
+async function refreshAgentConfigStatus() {
+  try {
+    const status = await portalApi.getAgentConfigStatus();
+    if (status && typeof status === 'object') {
+      agentConfigStatus.value = status;
+    }
+  } catch {
+    // silencioso quando offline ou ambiente de teste sem rota
+  }
+}
+
+async function handleToggleTenantConfig() {
+  if (showTenantConfigDrawer.value) {
+    showTenantConfigDrawer.value = false;
+    return;
+  }
+  showTenantConfigDrawer.value = true;
+  await loadTenantConfigPreview();
+}
+
+async function loadTenantConfigPreview() {
+  loadingTenantConfig.value = true;
+  agentDownloadError.value = '';
+  try {
+    const target = activeAgentAsset.value;
+    const tag = String(target?.internal_id || target?.internalId || '').trim();
+    const res = await portalApi.getAgentConfig({
+      assetId: target?.id ? String(target.id) : '',
+      patrimony: tag,
+    });
+    tenantConfigDetail.value = res || null;
+  } catch (err) {
+    agentDownloadError.value = err?.message || 'Não foi possível carregar a configuração do tenant.';
+  } finally {
+    loadingTenantConfig.value = false;
+  }
+}
+
+watch(selectedAgentAssetId, () => {
+  if (showTenantConfigDrawer.value) {
+    loadTenantConfigPreview();
+  }
+});
+
+const formattedTenantConfigJson = computed(() => {
+  const cfg = tenantConfigDetail.value?.config;
+  if (!cfg) return '';
+  const display = revealAgentToken.value
+    ? cfg
+    : {
+        ...cfg,
+        agentToken: cfg.agentToken ? `${String(cfg.agentToken).slice(0, 6)}••••••••••••` : '',
+      };
+  return JSON.stringify(display, null, 2);
+});
+
+async function handleCopyTenantConfigJson() {
+  const cfg = tenantConfigDetail.value?.config;
+  if (!cfg) return;
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(cfg, null, 2));
+    copiedConfigJson.value = true;
+    setTimeout(() => {
+      copiedConfigJson.value = false;
+    }, 2500);
+  } catch {
+    // fallback silencioso
+  }
+}
+
+async function handleDownloadConfigJsonOnly(asset = null) {
+  const target = asset || activeAgentAsset.value;
+  const tag = String(target?.internal_id || target?.internalId || '').trim();
+  downloadingConfigJson.value = true;
+  agentDownloadError.value = '';
+  try {
+    const res = await portalApi.downloadAgentConfigJson({
+      assetId: target?.id ? String(target.id) : '',
+      patrimony: tag,
+    });
+    if (res?.blob && typeof window !== 'undefined' && typeof URL?.createObjectURL === 'function') {
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'config.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      verificationToast.value = `config.json baixado com a configuração da empresa${tag ? ` e patrimônio ${tag}` : ''}. Coloque na mesma pasta do NexusAgent.exe.`;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        verificationToast.value = '';
+      }, 6500);
+    }
+  } catch (err) {
+    agentDownloadError.value = err?.message || 'Não foi possível baixar o config.json do tenant.';
+  } finally {
+    downloadingConfigJson.value = false;
+  }
+}
+
+onMounted(() => {
+  refreshAgentConfigStatus();
+});
+
 async function handleDownloadAgentForAsset(asset) {
-  if (!asset) return;
-  const tag = String(asset.internal_id || asset.internalId || '').trim();
-  const key = String(asset.id || tag || 'asset');
+  const target = asset || activeAgentAsset.value;
+  const tag = String(target?.internal_id || target?.internalId || '').trim();
+  const key = String(target?.id || tag || 'tenant-default');
   downloadingAssetAgentKey.value = key;
   agentDownloadError.value = '';
   try {
     const res = await portalApi.downloadAgentPackage({
-      assetId: asset.id ? String(asset.id) : '',
+      assetId: target?.id ? String(target.id) : '',
       patrimony: tag,
     });
     if (res?.blob && typeof window !== 'undefined' && typeof URL?.createObjectURL === 'function') {
@@ -152,7 +301,7 @@ async function handleDownloadAgentForAsset(asset) {
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1500);
 
-      verificationToast.value = `Agente Nexus v${res.agentVersion || '3.5.0'} baixado (${fileName}) já com o config.json da empresa e do ativo ${tag || 'vinculado'}. Extraia a pasta e abra o NexusAgent.exe.`;
+      verificationToast.value = `Agente Nexus v${res.agentVersion || '3.5.0'} baixado (${fileName}) já com o config.json da empresa${tag ? ` e do ativo ${tag}` : ''}. Extraia a pasta e abra o NexusAgent.exe.`;
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {
         verificationToast.value = '';
@@ -446,6 +595,145 @@ function parseCpuLabel(rawSpecs) {
             />
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Agente Nexus v3.5.0 & Configuração do Tenant -->
+    <div
+      data-testid="portal-agent-config-card"
+      class="station-panel p-5 space-y-4 border-emerald-500/35 dark:border-emerald-500/30"
+    >
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div class="space-y-1.5 min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 border border-emerald-500/30">
+              <PortalIcon name="cpu" :size="13" />
+              <span>Agente Nexus v{{ agentConfigStatus?.agentVersion || '3.5.0' }}</span>
+            </span>
+            <span
+              class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold"
+              :class="
+                agentConfigStatus?.configured
+                  ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-sky-500/10 text-sky-700 dark:text-sky-300'
+              "
+            >
+              <PortalIcon name="shield-check" :size="12" />
+              <span>
+                {{
+                  agentConfigStatus?.configured
+                    ? 'Config do tenant liberada'
+                    : 'Pacote pronto para o equipamento'
+                }}
+              </span>
+            </span>
+            <span
+              v-if="agentConfigStatus?.tenantId"
+              class="font-mono text-[11px] text-slate-500 dark:text-slate-400"
+            >
+              Tenant: {{ agentConfigStatus.tenantId }}
+            </span>
+          </div>
+          <h3 class="text-sm sm:text-base font-bold text-slate-900 dark:text-[#fafafa]">
+            Instalar Agente Windows pré-configurado para o seu equipamento
+          </h3>
+          <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
+            Baixe o pacote completo (<code class="font-mono">NexusAgent.exe</code> + <code class="font-mono">config.json</code> da empresa já vinculado ao seu patrimônio) para ativar o suporte remoto NexusDesk e a edição sincronizada de planilhas e documentos no PC.
+          </p>
+        </div>
+
+        <div class="flex flex-col sm:flex-row sm:items-center gap-2.5 shrink-0">
+          <select
+            v-if="selectableAgentAssets.length > 0"
+            v-model="selectedAgentAssetId"
+            aria-label="Selecionar equipamento para configuração do agente"
+            class="min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-xs font-semibold text-slate-900 dark:text-[#fafafa] focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          >
+            <option
+              v-for="item in selectableAgentAssets"
+              :key="item.id || item.internal_id || item.internalId"
+              :value="String(item.id || item.internal_id || item.internalId || '')"
+            >
+              {{ item.internal_id || item.internalId }} — {{ item.model || item.type || 'Equipamento' }}
+            </option>
+          </select>
+
+          <button
+            type="button"
+            data-testid="portal-download-agent-zip-btn"
+            :disabled="Boolean(downloadingAssetAgentKey)"
+            class="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer disabled:opacity-50"
+            @click="handleDownloadAgentForAsset(activeAgentAsset)"
+          >
+            <PortalIcon name="download" :size="15" />
+            <span>
+              {{
+                downloadingAssetAgentKey
+                  ? 'Gerando pacote…'
+                  : 'Baixar Agente (.ZIP + config)'
+              }}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="portal-download-config-json-btn"
+            :disabled="downloadingConfigJson"
+            class="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+            @click="handleDownloadConfigJsonOnly(activeAgentAsset)"
+          >
+            <PortalIcon name="file-text" :size="14" />
+            <span>{{ downloadingConfigJson ? 'Baixando…' : 'config.json' }}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="portal-view-tenant-config-btn"
+            class="min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            @click="handleToggleTenantConfig"
+          >
+            <PortalIcon :name="showTenantConfigDrawer ? 'eye-off' : 'eye'" :size="14" />
+            <span>{{ showTenantConfigDrawer ? 'Ocultar config' : 'Ver config' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Drawer da Config do Tenant (config.json) -->
+      <div
+        v-if="showTenantConfigDrawer"
+        data-testid="portal-tenant-config-drawer"
+        class="pt-3 border-t border-slate-200/80 dark:border-zinc-800 space-y-2.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300">
+            <span class="font-semibold text-slate-900 dark:text-[#fafafa]">Configuração do Tenant (config.json)</span>
+            <span v-if="tenantConfigDetail?.patrimony" class="font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-800 dark:text-slate-200">
+              Patrimônio: {{ tenantConfigDetail.patrimony }}
+            </span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+              @click="revealAgentToken = !revealAgentToken"
+            >
+              {{ revealAgentToken ? 'Ocultar token' : 'Mostrar token' }}
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-zinc-800 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              @click="handleCopyTenantConfigJson"
+            >
+              <PortalIcon :name="copiedConfigJson ? 'check' : 'copy'" :size="13" />
+              <span>{{ copiedConfigJson ? 'Copiado!' : 'Copiar JSON' }}</span>
+            </button>
+          </div>
+        </div>
+        <p v-if="loadingTenantConfig" class="text-xs text-slate-500">Carregando configuração do tenant…</p>
+        <pre
+          v-else-if="formattedTenantConfigJson"
+          class="p-3.5 rounded-xl bg-slate-950 text-emerald-300 font-mono text-[11px] overflow-x-auto leading-relaxed"
+        >{{ formattedTenantConfigJson }}</pre>
       </div>
     </div>
 

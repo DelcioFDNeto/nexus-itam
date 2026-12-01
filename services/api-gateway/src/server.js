@@ -124,8 +124,14 @@ function requestUpstreamKeepAlive(targetUrl, { method = 'GET', headers = {}, bod
     req.end();
   });
 }
-import { assetsRepo, authRepo, checkDbHealth, initDatabase, isAssetAssignedToUser } from '../../shared/db.js';
+import { assetsRepo, authRepo, checkDbHealth, initDatabase, isAssetAssignedToUser, matchTenant } from '../../shared/db.js';
 import {
+  fetchFirestoreProfile,
+  fetchGoogleSecureTokenKeys,
+  verifyFirebaseIdToken,
+} from '../../shared/firebaseAuth.js';
+import {
+  ROLE_HIERARCHY,
   decryptVaultCredentials,
   encryptVaultCredentials,
   requireRoles,
@@ -139,7 +145,7 @@ import { buildZipArchive } from '../../service-storage/src/services/zipBuilder.j
 import { buildOpenApiSpec, renderDocsHtml } from './openapiSpec.js';
 
 const GATEWAY_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CURRENT_AGENT_VERSION = '3.5.0';
+const CURRENT_AGENT_VERSION = '3.6.0';
 const COMPUTER_ASSET_TYPES_RE = /note|laptop|comp|desk|serv|workstation|all-in-one|pc/i;
 
 function loadBundledAgentBinary() {
@@ -387,6 +393,7 @@ export async function buildApiGateway(opts = {}) {
           properties: {
             email: { type: 'string', minLength: 5, maxLength: 180 },
             password: { type: 'string', minLength: 4, maxLength: 128 },
+            rememberMe: { type: 'boolean' },
           },
           additionalProperties: false,
         },
@@ -394,6 +401,7 @@ export async function buildApiGateway(opts = {}) {
     },
     async (request, reply) => {
       const email = sanitizeText(request.body.email, 180).toLowerCase();
+      const rememberMe = Boolean(request.body.rememberMe);
       const user = await authRepo.findUserByEmail(email);
 
       if (!user || !user.active || !verifyPassword(request.body.password, user.password_hash)) {
@@ -410,6 +418,7 @@ export async function buildApiGateway(opts = {}) {
         });
       }
 
+      const ttlSeconds = rememberMe ? 30 * 24 * 3600 : 8 * 3600;
       const accessToken = signJwt(
         {
           sub: user.id,
@@ -418,14 +427,16 @@ export async function buildApiGateway(opts = {}) {
           role: user.role,
           tenantId: user.tenant_id,
           department: user.department,
+          rememberMe,
         },
-        8 * 3600,
+        ttlSeconds,
       );
 
       return {
         accessToken,
         tokenType: 'Bearer',
-        expiresIn: 8 * 3600,
+        expiresIn: ttlSeconds,
+        rememberMe,
         user: {
           id: user.id,
           name: user.name,
@@ -441,6 +452,130 @@ export async function buildApiGateway(opts = {}) {
           plan: user.tenant_plan || 'enterprise',
           overrides: user.tenant_overrides || {},
           customContract: user.tenant_custom_contract || {},
+        },
+      };
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Sessão do Console via Firebase (substitui a "ponte" com senha do owner no JS)
+  // ---------------------------------------------------------------------------
+  // O console envia o ID token do Firebase de QUEM está logado. O Gateway:
+  //  1. valida a assinatura RS256 do Google e os claims (aud/iss/exp);
+  //  2. confirma a empresa e o papel no Firestore (claims ou /users/{uid}, que
+  //     ninguém cria sozinho - ver firestore.rules, princípio 4);
+  //  3. exige conta ativa no Gateway com o mesmo e-mail e a mesma empresa;
+  //  4. emite JWT com o MENOR dos dois papéis (nunca escala privilégio).
+  const firebaseProjectId =
+    opts.firebaseProjectId || process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || 'itam-nexus';
+  const firebaseKeysProvider = opts.firebaseKeysProvider || fetchGoogleSecureTokenKeys;
+  const firestoreProfileFetcher = opts.firestoreProfileFetcher || fetchFirestoreProfile;
+  const roleRank = (role) => ROLE_HIERARCHY[String(role || '').toLowerCase()] ?? 0;
+
+  app.post(
+    '/api/v1/auth/firebase-session',
+    {
+      config: { rateLimit: { max: Number(process.env.FIREBASE_SESSION_RATE_LIMIT_MAX || 30), timeWindow: '1 minute' } },
+      schema: {
+        body: {
+          type: 'object',
+          required: ['idToken'],
+          properties: { idToken: { type: 'string', minLength: 20, maxLength: 4096 } },
+          additionalProperties: false,
+        },
+      },
+    },
+    async (request, reply) => {
+      const deny = (code, error, message) => reply.code(code).send({ error, message, requestId: request.correlationId });
+      const idToken = request.body.idToken;
+
+      let fb;
+      try {
+        fb = await verifyFirebaseIdToken(idToken, { projectId: firebaseProjectId, keysProvider: firebaseKeysProvider });
+      } catch (err) {
+        return deny(err.statusCode === 401 ? 401 : 503, err.code || 'FIREBASE_UNAVAILABLE', err.message);
+      }
+      if (fb.firebase?.sign_in_provider === 'anonymous') {
+        return deny(403, 'MACHINE_IDENTITY', 'Identidade de máquina não abre sessão no console.');
+      }
+      const email = String(fb.email || '').toLowerCase().trim();
+      if (!email) return deny(403, 'EMAIL_REQUIRED', 'A conta do Firebase precisa de e-mail.');
+
+      let fsTenant = typeof fb.tenantId === 'string' ? fb.tenantId : '';
+      let fsRole = typeof fb.role === 'string' ? fb.role : '';
+      let fsStatus = 'active';
+      try {
+        const profile = await firestoreProfileFetcher({ projectId: firebaseProjectId, uid: fb.sub, idToken });
+        if (profile) {
+          if (!fsTenant) fsTenant = profile.tenantId;
+          if (!fsRole) fsRole = profile.role;
+          fsStatus = profile.status || 'active';
+        }
+      } catch (err) {
+        return deny(503, 'PROFILE_UNAVAILABLE', err.message);
+      }
+      if (!fsTenant || !fsRole) {
+        return deny(403, 'NO_TENANT_MEMBERSHIP', 'Esta conta não pertence a nenhuma empresa no console.');
+      }
+      if (['suspended', 'blocked', 'disabled'].includes(String(fsStatus).toLowerCase())) {
+        return deny(403, 'MEMBER_BLOCKED', 'Acesso suspenso pela empresa.');
+      }
+      if (String(fsRole).toLowerCase() === 'superadmin' || fsTenant === 'nexus-master') {
+        return deny(403, 'ZERO_KNOWLEDGE_RESTRICTED', 'Superadmin não abre sessão operacional no Gateway.');
+      }
+
+      const pgUser = await authRepo.findUserByEmail(email);
+      if (!pgUser || !pgUser.active) {
+        return deny(
+          403,
+          'GATEWAY_ACCOUNT_REQUIRED',
+          'Sua conta do console ainda não tem acesso ao Gateway. Peça ao owner para criar seu acesso com este e-mail.',
+        );
+      }
+      if (pgUser.tenant_status !== 'active') {
+        return deny(403, 'TENANT_SUSPENDED', 'A assinatura corporativa desta empresa encontra-se suspensa.');
+      }
+      if (!matchTenant(pgUser.tenant_id, fsTenant)) {
+        return deny(403, 'TENANT_MISMATCH', 'A conta do Gateway pertence a outra empresa.');
+      }
+      const effectiveRole = roleRank(fsRole) < roleRank(pgUser.role) ? String(fsRole).toLowerCase() : pgUser.role;
+      if (!roleRank(effectiveRole)) {
+        return deny(403, 'ROLE_NOT_ALLOWED', 'Papel sem acesso ao Gateway.');
+      }
+
+      const ttlSeconds = 8 * 3600;
+      const accessToken = signJwt(
+        {
+          sub: pgUser.id,
+          email: pgUser.email,
+          name: pgUser.name,
+          role: effectiveRole,
+          tenantId: pgUser.tenant_id,
+          department: pgUser.department,
+          via: 'firebase',
+          fbUid: fb.sub,
+        },
+        ttlSeconds,
+      );
+      return {
+        accessToken,
+        tokenType: 'Bearer',
+        expiresIn: ttlSeconds,
+        user: {
+          id: pgUser.id,
+          name: pgUser.name,
+          email: pgUser.email,
+          role: effectiveRole,
+          department: pgUser.department,
+          jobTitle: pgUser.job_title,
+          tenantId: pgUser.tenant_id,
+          tenantName: pgUser.tenant_name,
+          assetPrefix: pgUser.asset_prefix,
+          primaryColor: pgUser.primary_color || null,
+          logoUrl: pgUser.logo_url || null,
+          plan: pgUser.tenant_plan || 'enterprise',
+          overrides: pgUser.tenant_overrides || {},
+          customContract: pgUser.tenant_custom_contract || {},
         },
       };
     },
@@ -548,7 +683,7 @@ export async function buildApiGateway(opts = {}) {
       } catch (err) {
         return reply.code(401).send({ error: 'UNAUTHORIZED', message: err.message });
       }
-      requireRoles(claims, ['owner', 'admin']);
+      requireRoles(claims, ['owner', 'admin', 'manager', 'operator']);
 
       const body = request.body || {};
       const existingRec = await authRepo.getTenantAgentConfig(claims.tenantId);
@@ -605,31 +740,30 @@ export async function buildApiGateway(opts = {}) {
         cfg = {};
       }
     }
+    const proto = String(request.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+    const hostHeader = String(request.headers['x-forwarded-host'] || request.headers.host || '').split(',')[0].trim();
+    const inferredRelay = hostHeader ? `${proto}://${hostHeader}` : '';
+    const relayBase = (
+      cfg.relayBase ||
+      process.env.VITE_API_GATEWAY_URL ||
+      inferredRelay ||
+      'https://itam-api-164-152-195-199.sslip.io'
+    ).replace(/\/+$/, '');
+
     return {
       tenantId: claims.tenantId,
+      companyName: rec?.companyName || claims.tenantId,
       configured: Boolean(cfg.agentToken),
       hasToken: Boolean(cfg.agentToken),
+      hasApiKey: Boolean(cfg.apiKey || process.env.VITE_FIREBASE_API_KEY),
       projectId: cfg.projectId || process.env.VITE_FIREBASE_PROJECT_ID || 'itam-nexus',
+      relayBase,
+      updatedAt: cfg.updatedAt || null,
       agentVersion: CURRENT_AGENT_VERSION,
     };
   });
 
-  app.get('/api/v1/agent/package', async (request, reply) => {
-    let claims;
-    try {
-      claims = verifyJwt(request.headers.authorization || '');
-    } catch (err) {
-      return reply.code(401).send({ error: 'UNAUTHORIZED', message: err.message });
-    }
-
-    const exeBuf = loadBundledAgentBinary();
-    if (!exeBuf) {
-      return reply.code(503).send({
-        error: 'AGENT_BINARY_UNAVAILABLE',
-        message: 'Binário NexusAgent.exe indisponível no servidor no momento.',
-      });
-    }
-
+  async function resolveTenantAgentBundle(request, claims) {
     const tenantId = claims.tenantId;
     const rec = await authRepo.getTenantAgentConfig(tenantId);
     let storedCfg = {};
@@ -657,10 +791,10 @@ export async function buildApiGateway(opts = {}) {
     if (reqAssetId) {
       matchedAsset = candidateAssets.find((a) => String(a.id) === reqAssetId) || null;
       if (!matchedAsset && isColab) {
-        return reply.code(403).send({
-          error: 'ASSET_NOT_IN_CUSTODY',
-          message: 'Você só pode gerar o pacote do agente para equipamentos sob sua custódia.',
-        });
+        const err = new Error('Você só pode gerar a configuração do agente para equipamentos sob sua custódia.');
+        err.statusCode = 403;
+        err.code = 'ASSET_NOT_IN_CUSTODY';
+        throw err;
       }
     }
     if (!matchedAsset && reqPatrimony) {
@@ -669,14 +803,13 @@ export async function buildApiGateway(opts = {}) {
           (a) => String(a.internal_id || '').trim().toUpperCase() === reqPatrimony,
         ) || null;
       if (!matchedAsset && isColab) {
-        return reply.code(403).send({
-          error: 'ASSET_NOT_IN_CUSTODY',
-          message: 'O patrimônio informado não pertence à sua custódia ativa.',
-        });
+        const err = new Error('O patrimônio informado não pertence à sua custódia ativa.');
+        err.statusCode = 403;
+        err.code = 'ASSET_NOT_IN_CUSTODY';
+        throw err;
       }
     }
     if (!matchedAsset && isColab && candidateAssets.length > 0) {
-      // Seleciona automaticamente o primeiro notebook/computador ativo sob custódia do colaborador
       matchedAsset =
         candidateAssets.find((a) => COMPUTER_ASSET_TYPES_RE.test(String(a.type || ''))) ||
         candidateAssets[0];
@@ -684,10 +817,10 @@ export async function buildApiGateway(opts = {}) {
 
     if (matchedAsset) {
       if (isColab && !isAssetAssignedToUser(matchedAsset, { email: claims.email, name: claims.name })) {
-        return reply.code(403).send({
-          error: 'ASSET_NOT_IN_CUSTODY',
-          message: 'Ativo fora da custódia do usuário autenticado.',
-        });
+        const err = new Error('Ativo fora da custódia do usuário autenticado.');
+        err.statusCode = 403;
+        err.code = 'ASSET_NOT_IN_CUSTODY';
+        throw err;
       }
       resolvedPatrimony = String(matchedAsset.internal_id || '').trim().toUpperCase();
       resolvedAssetLabel = [matchedAsset.internal_id, matchedAsset.model].filter(Boolean).join(' — ');
@@ -710,19 +843,98 @@ export async function buildApiGateway(opts = {}) {
       'https://itam-api-164-152-195-199.sslip.io'
     ).replace(/\/+$/, '');
 
-    const configPayload = {
-      projectId,
-      apiKey,
+    return {
       tenantId,
+      companyName: rec?.companyName || tenantId,
+      resolvedPatrimony,
+      resolvedAssetLabel,
       agentToken,
-      patrimony: resolvedPatrimony,
       relayBase,
+      configPayload: {
+        projectId,
+        apiKey,
+        tenantId,
+        agentToken,
+        patrimony: resolvedPatrimony,
+        relayBase,
+      },
     };
+  }
+
+  app.get('/api/v1/agent/config', async (request, reply) => {
+    let claims;
+    try {
+      claims = verifyJwt(request.headers.authorization || '');
+    } catch (err) {
+      return reply.code(401).send({ error: 'UNAUTHORIZED', message: err.message });
+    }
+
+    let bundle;
+    try {
+      bundle = await resolveTenantAgentBundle(request, claims);
+    } catch (err) {
+      return reply.code(err.statusCode || 400).send({
+        error: err.code || 'AGENT_CONFIG_ERROR',
+        message: err.message,
+      });
+    }
+
+    const wantDownload = String(request.query?.download || '') === '1';
+    reply.header('cache-control', 'no-store, no-cache, must-revalidate');
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('x-nexus-agent-version', CURRENT_AGENT_VERSION);
+    reply.header('x-nexus-agent-patrimony', bundle.resolvedPatrimony || '');
+    reply.header('x-nexus-agent-configured', bundle.agentToken ? 'true' : 'false');
+
+    if (wantDownload) {
+      reply.header('content-type', 'application/octet-stream');
+      reply.header('content-disposition', 'attachment; filename="config.json"');
+      return reply.send(Buffer.from(JSON.stringify(bundle.configPayload, null, 2), 'utf8'));
+    }
+
+    return {
+      ok: true,
+      agentVersion: CURRENT_AGENT_VERSION,
+      companyName: bundle.companyName,
+      patrimony: bundle.resolvedPatrimony || '',
+      assetLabel: bundle.resolvedAssetLabel || '',
+      configured: Boolean(bundle.agentToken),
+      config: bundle.configPayload,
+    };
+  });
+
+  app.get('/api/v1/agent/package', async (request, reply) => {
+    let claims;
+    try {
+      claims = verifyJwt(request.headers.authorization || '');
+    } catch (err) {
+      return reply.code(401).send({ error: 'UNAUTHORIZED', message: err.message });
+    }
+
+    const exeBuf = loadBundledAgentBinary();
+    if (!exeBuf) {
+      return reply.code(503).send({
+        error: 'AGENT_BINARY_UNAVAILABLE',
+        message: 'Binário NexusAgent.exe indisponível no servidor no momento.',
+      });
+    }
+
+    let bundle;
+    try {
+      bundle = await resolveTenantAgentBundle(request, claims);
+    } catch (err) {
+      return reply.code(err.statusCode || 400).send({
+        error: err.code || 'AGENT_PACKAGE_ERROR',
+        message: err.message,
+      });
+    }
+
+    const { tenantId, companyName, resolvedPatrimony, resolvedAssetLabel, agentToken, relayBase, configPayload } = bundle;
 
     const readmeLines = [
       `Nexus ITAM — Agente Windows v${CURRENT_AGENT_VERSION} (Pacote Pré-Configurado)`,
       '========================================================================',
-      `Empresa (Tenant): ${rec?.companyName || tenantId} (${tenantId})`,
+      `Empresa (Tenant): ${companyName} (${tenantId})`,
       resolvedAssetLabel
         ? `Equipamento / Patrimônio vinculado: ${resolvedAssetLabel}`
         : 'Equipamento / Patrimônio: Detecção automática pelo hostname/serial',
@@ -928,8 +1140,12 @@ export async function buildApiGateway(opts = {}) {
     if (options.allowPublicShare) {
       // Sem autenticação JWT obrigatória para /api/v1/storage/share/:token
     } else if (options.allowRelaySession && !request.headers.authorization) {
+      // Frames do NexusAgent: o relay valida o X-Relay-Token da sessão.
       if (request.headers['x-tenant-id']) {
         forwardHeaders['x-tenant-id'] = String(request.headers['x-tenant-id']);
+      }
+      if (request.headers['x-relay-token']) {
+        forwardHeaders['x-relay-token'] = String(request.headers['x-relay-token']).slice(0, 256);
       }
     } else if (options.allowAgentToken && request.headers['x-agent-token']) {
       forwardHeaders['x-agent-token'] = String(request.headers['x-agent-token']);
@@ -1059,8 +1275,9 @@ export async function buildApiGateway(opts = {}) {
   app.all('/api/v1/telemetry/remote-frame', (req, rep) =>
     forwardToMicroservice(upstreams.nexusdesk, req, rep, { allowRelaySession: true }),
   );
+  // Controle da sessão remota: só operador autenticado (JWT). Nunca público.
   app.all('/api/v1/telemetry/remote-control', (req, rep) =>
-    forwardToMicroservice(upstreams.nexusdesk, req, rep, { allowRelaySession: true }),
+    forwardToMicroservice(upstreams.nexusdesk, req, rep),
   );
   app.all('/api/v1/telemetry/*', (req, rep) =>
     forwardToMicroservice(upstreams.nexusdesk, req, rep),
@@ -1099,6 +1316,9 @@ export async function buildApiGateway(opts = {}) {
     }
     if (request.headers['x-tenant-id']) {
       upstreamHeaders['x-tenant-id'] = request.headers['x-tenant-id'];
+    }
+    if (request.headers['x-relay-token']) {
+      upstreamHeaders['x-relay-token'] = String(request.headers['x-relay-token']).slice(0, 256);
     }
 
     clientSocket._socket?.setNoDelay?.(true);

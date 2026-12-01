@@ -12,12 +12,29 @@ import { invalidateTenantSettings } from '../../hooks/useTenantSettings';
 import { useConfirm } from '../ConfirmDialog';
 import { DEFAULT_AGENT_POLICY, resolveAgentPolicy } from '../../utils/agentInventory';
 import {
+  ALL_REMOTE_COMMANDS,
   AUDIT_ACTION_LABELS,
   REMOTE_ACCESS_MODES,
+  isHighRiskCommand,
   listAgentAudit,
   resolveRuntimePolicy,
   saveRuntimePolicy,
 } from '../../services/rmmService';
+
+// Comandos que a empresa libera para as máquinas. Os de risco alto executam
+// código como SYSTEM: além de liberados aqui, só owner/admin conseguem enviar.
+const COMMAND_LABELS = {
+  msgbox: 'Mensagem na tela',
+  lock_screen: 'Bloquear a tela',
+  force_inventory: 'Coletar inventário agora',
+  kill_process: 'Finalizar processo',
+  restart: 'Reiniciar',
+  shutdown: 'Desligar',
+  powershell: 'PowerShell (terminal remoto)',
+  install_winget: 'Instalar programa (winget)',
+  uninstall_software: 'Desinstalar programa (winget)',
+  update_agent: 'Atualizar o agente remotamente',
+};
 
 // Intervalo do sinal de vida = tempo maximo para a maquina atender o console.
 // No plano Spark (20 mil gravacoes/dia para o projeto todo) cada maquina gasta
@@ -366,6 +383,41 @@ const PoliciesTab = ({ tenantId, currentUser, agentToken, onTokenChange }) => {
             <p className="mt-1 text-xs text-gray-500 dark:text-zinc-400">Quanto menor, mais rápido a máquina atende o console e mais cota do Firestore consome.</p>
           </div>
         </div>
+        <fieldset disabled={!loaded || !runtime.commandsEnabled} className="space-y-2 disabled:opacity-60">
+          <legend className={label}>Comandos liberados</legend>
+          <p className="text-xs text-gray-500 dark:text-zinc-400">
+            As máquinas recusam qualquer tipo fora desta lista. Os marcados como “risco alto” executam código como SYSTEM: além de liberados aqui, só owner e admin conseguem enviar.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
+            {ALL_REMOTE_COMMANDS.map((type) => (
+              <label key={type} htmlFor={`agent-cmd-${type}`} className="min-h-[44px] flex items-center gap-2.5 rounded-xl border border-gray-200 dark:border-zinc-700 px-3 py-2 text-sm font-semibold text-gray-800 dark:text-zinc-100 cursor-pointer">
+                <input
+                  id={`agent-cmd-${type}`}
+                  type="checkbox"
+                  checked={runtime.allowedCommands.includes(type)}
+                  onChange={(e) =>
+                    setRuntime((prev) => ({
+                      ...prev,
+                      allowedCommands: e.target.checked
+                        ? [...new Set([...prev.allowedCommands, type])]
+                        : prev.allowedCommands.filter((t) => t !== type),
+                    }))
+                  }
+                  className="h-5 w-5 accent-[var(--color-brand)] rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                />
+                <span className="flex-1">{COMMAND_LABELS[type] || type}</span>
+                {isHighRiskCommand(type) && (
+                  <span className="shrink-0 rounded-md bg-amber-100 dark:bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-black uppercase tracking-wide text-amber-800 dark:text-amber-300">
+                    Risco alto
+                  </span>
+                )}
+              </label>
+            ))}
+          </div>
+          <p className="text-xs text-gray-500 dark:text-zinc-400">
+            A TI também pode travar recursos direto na máquina (GPO/Intune em <span className="font-mono">HKLM\SOFTWARE\Policies\NexusITAM</span>); a trava local vale mesmo que esta política libere.
+          </p>
+        </fieldset>
       </section>
 
       <section className={`${card} xl:col-span-2`}>

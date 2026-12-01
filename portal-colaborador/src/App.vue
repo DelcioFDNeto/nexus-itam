@@ -10,8 +10,10 @@ import { parseColor, toHex, useTheme } from './composables/useTheme';
 import {
   GATEWAY_BASE_URL,
   clearStoredSession,
+  getRememberedLoginPref,
   getStoredSession,
   portalApi,
+  saveRememberedLoginPref,
   saveStoredSession,
   setUnauthorizedHandler,
 } from './services/nexusApi';
@@ -228,9 +230,12 @@ const emailInputRef = ref(null);
 const passwordInputRef = ref(null);
 const tabButtonRefs = ref([]);
 
+const initialRememberPref = getRememberedLoginPref();
+
 const loginForm = reactive({
-  email: '',
+  email: initialRememberPref.savedEmail || '',
   password: '',
+  rememberMe: initialRememberPref.rememberMe,
 });
 
 const fieldErrors = reactive({
@@ -571,8 +576,10 @@ async function handleLogin() {
   loading.value = true;
   authStatusMessage.value = 'Autenticando credenciais…';
   try {
-    const res = await portalApi.login(loginForm.email.trim(), loginForm.password);
-    session.value = { token: res.accessToken, user: res.user };
+    const res = await portalApi.login(loginForm.email.trim(), loginForm.password, {
+      rememberMe: Boolean(loginForm.rememberMe),
+    });
+    session.value = { token: res.accessToken, user: res.user, persistent: Boolean(loginForm.rememberMe) };
     persistWhitelabelFromUser(res.user);
     applyBranding(brandColor.value || null);
     syncTabQuery(activeTab.value);
@@ -607,6 +614,9 @@ function handleLogout(reason = '') {
   showFirstAccessTour.value = false;
   tourCheckedUserKey.value = '';
   loginForm.password = '';
+  const remembered = getRememberedLoginPref();
+  loginForm.rememberMe = remembered.rememberMe;
+  loginForm.email = remembered.rememberMe ? remembered.savedEmail : '';
   showPassword.value = false;
   fieldErrors.email = '';
   fieldErrors.password = '';
@@ -964,11 +974,11 @@ onBeforeUnmount(() => {
                     id="portal-login-email"
                     ref="emailInputRef"
                     v-model.trim="loginForm.email"
-                    name="email"
+                    name="username"
                     type="email"
                     inputmode="email"
                     spellcheck="false"
-                    autocomplete="email"
+                    autocomplete="username"
                     required
                     :aria-invalid="Boolean(fieldErrors.email)"
                     :aria-describedby="fieldErrors.email ? 'portal-login-email-error' : undefined"
@@ -1044,6 +1054,24 @@ onBeforeUnmount(() => {
                 >
                   {{ fieldErrors.password }}
                 </p>
+              </div>
+
+              <!-- Lembrar de mim (Sessão persistente por 30 dias) -->
+              <div class="flex items-center justify-between gap-2 pt-0.5">
+                <label
+                  for="portal-remember-me"
+                  class="inline-flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none min-h-[36px]"
+                >
+                  <input
+                    id="portal-remember-me"
+                    v-model="loginForm.rememberMe"
+                    data-testid="portal-remember-me"
+                    type="checkbox"
+                    class="w-4 h-4 rounded border-slate-300 dark:border-zinc-600 text-brand focus:ring-2 focus:ring-brand-ring cursor-pointer accent-[var(--color-brand)]"
+                    @change="saveRememberedLoginPref({ rememberMe: loginForm.rememberMe, email: loginForm.email })"
+                  />
+                  <span class="font-medium">Lembrar de mim neste computador (30 dias)</span>
+                </label>
               </div>
 
               <div role="status" aria-live="polite">

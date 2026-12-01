@@ -188,6 +188,47 @@ const AgentInventoryCard = ({ asset }) => {
     }
   };
 
+  const handleDownloadConfigOnly = async () => {
+    const tag = String(asset.internalId || '').trim();
+    const tenantId = currentUser?.tenantId;
+    try {
+      let token = '';
+      if (tenantId) {
+        token = await getAgentToken(tenantId).catch(() => '');
+        if (token) {
+          await microservicesApi
+            .syncTenantAgentConfig({
+              agentToken: token,
+              projectId: firebaseConfig.projectId || 'itam-nexus',
+              apiKey: firebaseConfig.apiKey || '',
+              relayBase: getGatewayBaseUrl(),
+            })
+            .catch(() => {});
+        }
+      }
+      const cfg = buildAgentConfigJson({
+        projectId: firebaseConfig.projectId || 'itam-nexus',
+        apiKey: firebaseConfig.apiKey || '',
+        tenantId: tenantId || asset.tenantId || '',
+        agentToken: token,
+        patrimony: tag,
+        relayBase: getGatewayBaseUrl(),
+      });
+      const blob = new Blob([cfg.content], { type: cfg.mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'config.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5_000);
+      toast.success(`config.json baixado para ${tag || 'o tenant'}.`);
+    } catch (error) {
+      toast.error(error?.message || 'Não foi possível gerar o config.json.');
+    }
+  };
+
   const liveDevice = useMemo(() => findLiveDeviceForAsset(asset, liveDevices), [asset, liveDevices]);
   const onlineNow = isDeviceOnline(liveDevice);
   const accessId = formatAccessId(liveDevice || asset.agent?.deviceKey || asset.serialNumber || asset.internalId);
@@ -243,6 +284,10 @@ const AgentInventoryCard = ({ asset }) => {
               >
                 <Terminal size={13} aria-hidden="true" /> Terminal
               </button>
+            </>
+          )}
+          {(ownTenant || canRemote || canWrite) && (
+            <>
               <button
                 type="button"
                 onClick={handleDownloadAgentForAsset}
@@ -252,6 +297,14 @@ const AgentInventoryCard = ({ asset }) => {
               >
                 <Download size={13} aria-hidden="true" />
                 {downloadingPkg ? 'Gerando…' : `Baixar Agente (${asset.internalId || `v${AGENT_VERSION}`})`}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadConfigOnly}
+                title={`Baixar apenas config.json do tenant para o ativo ${asset.internalId || ''}`}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 font-bold text-xs transition-colors active:scale-[0.98]"
+              >
+                <Package size={13} aria-hidden="true" /> config.json
               </button>
             </>
           )}

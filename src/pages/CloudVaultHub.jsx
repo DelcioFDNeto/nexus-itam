@@ -37,6 +37,7 @@ import { hasFeature } from '../utils/entitlements';
 import { getGatewayBaseUrl, microservicesApi } from '../services/microservicesClient';
 import { evaluateCellValue, evaluateSheetFormulas } from '../utils/sheetFormulaEngine';
 import { uploadFolderTreeToVault } from '../utils/folderUpload';
+import { classifyPreviewKind } from '../utils/documentPreview';
 import { getEmployees } from '../services/employeeService';
 import VpsOnboardingTutorial from '../components/cloud/VpsOnboardingTutorial';
 import WindowsFileExplorer from '../components/cloud/WindowsFileExplorer';
@@ -646,34 +647,60 @@ const CloudVaultHub = () => {
   };
 
   const handlePreviewNode = async (node) => {
+    setActiveNode(node);
+    setPreviewInfo((prev) => {
+      if (prev?.objectUrl && typeof URL?.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return {
+        node,
+        contentType: node.mimeType || 'application/octet-stream',
+        kind: classifyPreviewKind(node.name, node.mimeType || ''),
+        loading: true,
+        objectUrl: null,
+        textContent: null,
+        blob: null,
+        arrayBuffer: null,
+      };
+    });
+
     try {
       const res = await microservicesApi.previewStorageFile(node.id);
       const contentType = res?.contentType || node.mimeType || 'application/octet-stream';
+      const kind = classifyPreviewKind(node.name, contentType);
       let objectUrl = null;
       let textContent = null;
+      const arrayBuffer =
+        res?.arrayBuffer ||
+        (res?.blob && typeof res.blob.arrayBuffer === 'function' ? await res.blob.arrayBuffer() : null);
 
-      if (res?.blob) {
-        const lowerCt = String(contentType).toLowerCase();
-        const isText =
-          lowerCt.startsWith('text/') ||
-          lowerCt.includes('json') ||
-          lowerCt.includes('xml') ||
-          /\.(txt|md|json|csv|log|xml|ini|yml|yaml)$/i.test(String(node.name || ''));
-        if (isText && typeof res.blob.text === 'function') {
+      if (kind === 'text') {
+        if (res?.blob && typeof res.blob.text === 'function') {
           textContent = await res.blob.text();
-        } else if (typeof URL?.createObjectURL === 'function') {
-          objectUrl = URL.createObjectURL(res.blob);
+        } else if (arrayBuffer) {
+          textContent = new TextDecoder('utf-8', { fatal: false }).decode(arrayBuffer);
         }
+      } else if (res?.blob && typeof URL?.createObjectURL === 'function') {
+        objectUrl = URL.createObjectURL(res.blob);
       }
 
-      setActiveNode(node);
       setPreviewInfo((prev) => {
-        if (prev?.objectUrl && typeof URL?.revokeObjectURL === 'function') {
+        if (prev?.objectUrl && prev.objectUrl !== objectUrl && typeof URL?.revokeObjectURL === 'function') {
           URL.revokeObjectURL(prev.objectUrl);
         }
-        return { node, contentType, objectUrl, textContent };
+        return {
+          node,
+          contentType,
+          kind,
+          loading: false,
+          objectUrl,
+          textContent,
+          blob: res?.blob || null,
+          arrayBuffer,
+        };
       });
     } catch (err) {
+      setPreviewInfo(null);
       toast.error(err?.message || 'Falha ao visualizar arquivo.');
     }
   };

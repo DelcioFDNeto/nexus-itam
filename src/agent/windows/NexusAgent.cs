@@ -23,11 +23,26 @@
 // Privacidade: tela so com sessao aberta, aviso fixo na tela durante a sessao,
 // o colaborador encerra quando quiser e o ultimo frame e apagado ao final.
 //
+// Seguranca (3.6): o agente nao pode virar porta dos fundos.
+//  - Politica LOCAL da maquina (GPO/Intune, HKLM\SOFTWARE\Policies\NexusITAM)
+//    vale acima da nuvem: desliga comandos, PowerShell, acesso remoto,
+//    "sem supervisao" e atualizacao remota mesmo se o console for comprometido.
+//  - Atualizacao remota so de hosts da propria empresa, com SHA-256 obrigatorio
+//    e, se este executavel e assinado, o mesmo editor na assinatura Authenticode.
+//    Aplicada pelo proprio executavel novo (sem PowerShell oculto).
+//  - Relay NexusDesk so com token emitido para ESTA maquina e ESTA sessao;
+//    nunca segue um relay fora da lista de hosts confiaveis.
+//  - nexusvault:// so abre documentos (nunca executaveis) e so da API da empresa.
+//  - Scripts que rodam como SYSTEM precisam ser de SYSTEM/Administradores.
+//  - Cada comando, sessao e atualizacao vai para o Visualizador de Eventos
+//    (Aplicativo, origem "Nexus ITAM Agent"), visivel ao antivirus/EDR.
+//
 // Compila com o csc.exe do .NET Framework 4.x (C# 5), sem dependencias:
 //   csc /target:winexe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll
 //       /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll
 //       /r:System.Management.dll /r:System.Security.dll
-//       /r:System.ServiceProcess.dll NexusAgent.cs
+//       /r:System.ServiceProcess.dll /r:System.IO.Compression.dll
+//       /r:System.IO.Compression.FileSystem.dll NexusAgent.cs
 // =============================================================================
 
 using System;
@@ -39,6 +54,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Management;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -49,6 +65,7 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
@@ -63,14 +80,14 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Nexus ITAM")]
 [assembly: AssemblyProduct("Nexus ITAM - NexusDesk & Vault Sync")]
 [assembly: AssemblyCopyright("Nexus ITAM")]
-[assembly: AssemblyVersion("3.5.0.0")]
-[assembly: AssemblyFileVersion("3.5.0.0")]
+[assembly: AssemblyVersion("3.6.0.0")]
+[assembly: AssemblyFileVersion("3.6.0.0")]
 
 namespace NexusITAM
 {
     internal static class AgentInfo
     {
-        public const string Version = "3.5.0";
+        public const string Version = "3.6.0";
         public const string DefaultRelayBase = "https://itam-api-164-152-195-199.sslip.io";
         public const string ServiceName = "NexusITAMAgent";
         public const string ServiceDisplayName = "Nexus ITAM Agent";
@@ -125,6 +142,21 @@ namespace NexusITAM
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+
+        [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)]
+        public static extern int memcmp(IntPtr b1, IntPtr b2, UIntPtr count);
+
+        [DllImport("user32.dll")]
+        public static extern uint MapVirtualKey(uint code, uint mapType);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool DeleteFile(string path);
+
+        public const uint INPUT_MOUSE = 0;
+        public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+        public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+        public const uint MOUSEEVENTF_HWHEEL = 0x1000;
+        public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -349,6 +381,8 @@ namespace NexusITAM
         public static string CollectorScript { get { return Path.Combine(DataDir, "NexusAgent.ps1"); } }
         public static string LogDir { get { return Path.Combine(DataDir, "logs"); } }
         public static string InstalledExe { get { return Path.Combine(MachineDir, "NexusAgent.exe"); } }
+        public static string UpdateDir { get { return Path.Combine(MachineDir, "update"); } }
+        public static string MachineScriptDir { get { return Path.Combine(MachineDir, "run"); } }
         public static string VaultInboxDir { get { return Path.Combine(UserDir, "vault-inbox"); } }
         public static string VaultSyncDir { get { return Path.Combine(UserDir, "VaultSync"); } }
 
@@ -404,6 +438,340 @@ namespace NexusITAM
                     catch { }
                 }
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Confianca e controle local (o agente nao pode virar porta dos fundos)
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Politica LOCAL da maquina em HKLM\SOFTWARE\Policies\NexusITAM (GPO/Intune).
+    /// Vale acima da politica da nuvem: mesmo com o console comprometido, o que a
+    /// TI travou localmente continua travado. Valores DWORD (1 = ativo):
+    ///  DisableRemoteCommands, DisableRemoteShell (PowerShell/winget),
+    ///  DisableRemoteAccess, RequireConsent (bloqueia "sem supervisao"),
+    ///  DisableAgentUpdate. TrustedHosts (REG_MULTI_SZ): hosts extras da empresa.
+    /// </summary>
+    internal static class LocalPolicy
+    {
+        private const string KeyPath = @"SOFTWARE\Policies\NexusITAM";
+        private static readonly object Sync = new object();
+        private static DateTime _readAt = DateTime.MinValue;
+        private static Dictionary<string, object> _values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
+        private static Dictionary<string, object> Values()
+        {
+            lock (Sync)
+            {
+                if ((DateTime.UtcNow - _readAt).TotalSeconds < 60) return _values;
+                Dictionary<string, object> v = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                    using (RegistryKey key = hklm.OpenSubKey(KeyPath))
+                    {
+                        if (key != null)
+                        {
+                            foreach (string name in key.GetValueNames()) v[name] = key.GetValue(name);
+                        }
+                    }
+                }
+                catch { }
+                _values = v;
+                _readAt = DateTime.UtcNow;
+                return v;
+            }
+        }
+
+        public static bool Flag(string name)
+        {
+            object o;
+            if (!Values().TryGetValue(name, out o) || o == null) return false;
+            try { return Convert.ToInt64(o, CultureInfo.InvariantCulture) != 0; }
+            catch { return string.Equals(Convert.ToString(o, CultureInfo.InvariantCulture), "true", StringComparison.OrdinalIgnoreCase); }
+        }
+
+        public static string[] List(string name)
+        {
+            object o;
+            if (!Values().TryGetValue(name, out o) || o == null) return new string[0];
+            string[] multi = o as string[];
+            if (multi != null) return multi;
+            return Convert.ToString(o, CultureInfo.InvariantCulture).Split(new char[] { ';', ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        public static bool DisableRemoteCommands { get { return Flag("DisableRemoteCommands"); } }
+        public static bool DisableRemoteShell { get { return Flag("DisableRemoteShell"); } }
+        public static bool DisableRemoteAccess { get { return Flag("DisableRemoteAccess"); } }
+        public static bool RequireConsent { get { return Flag("RequireConsent"); } }
+        public static bool DisableAgentUpdate { get { return Flag("DisableAgentUpdate"); } }
+
+        /// <summary>Resumo enviado no sinal de vida: o console mostra o que a maquina travou.</summary>
+        public static Dictionary<string, object> Snapshot()
+        {
+            Dictionary<string, object> s = new Dictionary<string, object>();
+            s["disableRemoteCommands"] = DisableRemoteCommands;
+            s["disableRemoteShell"] = DisableRemoteShell;
+            s["disableRemoteAccess"] = DisableRemoteAccess;
+            s["requireConsent"] = RequireConsent;
+            s["disableAgentUpdate"] = DisableAgentUpdate;
+            return s;
+        }
+    }
+
+    /// <summary>
+    /// Hosts da propria empresa: relay/gateway do config.json (gravado pelo
+    /// instalador como administrador), o do build e o painel. Endereco vindo da
+    /// nuvem em tempo de execucao NUNCA entra nesta lista.
+    /// </summary>
+    internal static class TrustedHosts
+    {
+        public static HashSet<string> For(AgentConfig cfg)
+        {
+            HashSet<string> set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (cfg != null)
+            {
+                Add(set, cfg.relayBase);
+                Add(set, cfg.serverUrl);
+            }
+            Add(set, AgentInfo.Filled(AgentInfo.BuildRelayBase, ""));
+            Add(set, AgentInfo.DefaultRelayBase);
+            set.Add("itam-nexus.web.app");
+            set.Add("itam-nexus.firebaseapp.com");
+            foreach (string extra in LocalPolicy.List("TrustedHosts"))
+            {
+                string h = extra.Trim().TrimEnd('/');
+                if (h.Length == 0) continue;
+                Uri u;
+                set.Add(Uri.TryCreate(h, UriKind.Absolute, out u) ? u.DnsSafeHost : h);
+            }
+            return set;
+        }
+
+        private static void Add(HashSet<string> set, string url)
+        {
+            Uri u;
+            if (!string.IsNullOrEmpty(url) && Uri.TryCreate(url.Trim(), UriKind.Absolute, out u) && !string.IsNullOrEmpty(u.DnsSafeHost))
+            {
+                set.Add(u.DnsSafeHost);
+            }
+        }
+
+        /// <summary>HTTPS para host confiavel (ou http://localhost em desenvolvimento, se permitido).</summary>
+        public static bool IsTrustedUrl(AgentConfig cfg, string url, bool allowLoopbackHttp)
+        {
+            Uri u;
+            if (string.IsNullOrEmpty(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out u)) return false;
+            if (!string.IsNullOrEmpty(u.UserInfo)) return false;
+            if (u.IsLoopback) return allowLoopbackHttp && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
+            if (u.Scheme != Uri.UriSchemeHttps) return false;
+            return For(cfg).Contains(u.DnsSafeHost);
+        }
+    }
+
+    /// <summary>Arquivo que roda como SYSTEM precisa ser de SYSTEM/Administradores.</summary>
+    internal static class TrustedFile
+    {
+        private const string TrustedInstallerSid = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        private const FileSystemRights WriteMask =
+            FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.WriteExtendedAttributes |
+            FileSystemRights.WriteAttributes | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+
+        private static bool IsPrivileged(SecurityIdentifier sid)
+        {
+            if (sid == null) return false;
+            return sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+                sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) ||
+                string.Equals(sid.Value, TrustedInstallerSid, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool Check(FileSystemSecurity sec, out string reason)
+        {
+            reason = null;
+            SecurityIdentifier owner = sec.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            if (!IsPrivileged(owner))
+            {
+                reason = "dono " + (owner != null ? owner.Value : "desconhecido");
+                return false;
+            }
+            foreach (FileSystemAccessRule rule in sec.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                if (rule.AccessControlType != AccessControlType.Allow) continue;
+                if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
+                if ((rule.FileSystemRights & WriteMask) == 0) continue;
+                SecurityIdentifier sid = rule.IdentityReference as SecurityIdentifier;
+                if (sid != null && sid.IsWellKnown(WellKnownSidType.CreatorOwnerSid)) continue;
+                if (!IsPrivileged(sid))
+                {
+                    reason = "escrita liberada para " + (sid != null ? sid.Value : "desconhecido");
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public static bool IsAdminControlled(string path, out string reason)
+        {
+            reason = null;
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    reason = "arquivo inexistente";
+                    return false;
+                }
+                if (!Check(File.GetAccessControl(path), out reason)) return false;
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && !Check(Directory.GetAccessControl(dir), out reason))
+                {
+                    reason = "pasta: " + reason;
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>Pasta so de SYSTEM e Administradores (scripts e atualizacoes em preparo).</summary>
+        public static string EnsurePrivateDir(string path)
+        {
+            DirectorySecurity ds = new DirectorySecurity();
+            ds.SetAccessRuleProtection(true, false);
+            InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            ds.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            ds.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            if (!Directory.Exists(path)) Directory.CreateDirectory(path, ds);
+            else Directory.SetAccessControl(path, ds);
+            return path;
+        }
+    }
+
+    /// <summary>Assinatura Authenticode (WinVerifyTrust) e editor de um executavel.</summary>
+    internal static class Authenticode
+    {
+        [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = false, CharSet = CharSet.Unicode)]
+        private static extern uint WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid actionId, IntPtr data);
+
+        private static readonly Guid GenericVerifyV2 = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINTRUST_FILE_INFO
+        {
+            public uint cbStruct;
+            public IntPtr pcwszFilePath;
+            public IntPtr hFile;
+            public IntPtr pgKnownSubject;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINTRUST_DATA
+        {
+            public uint cbStruct;
+            public IntPtr pPolicyCallbackData;
+            public IntPtr pSIPClientData;
+            public uint dwUIChoice;
+            public uint fdwRevocationChecks;
+            public uint dwUnionChoice;
+            public IntPtr pFile;
+            public uint dwStateAction;
+            public IntPtr hWVTStateData;
+            public IntPtr pwszURLReference;
+            public uint dwProvFlags;
+            public uint dwUIContext;
+            public IntPtr pSignatureSettings;
+        }
+
+        /// <summary>Assinatura valida e cadeia confiavel nesta maquina.</summary>
+        public static bool IsValid(string path)
+        {
+            IntPtr pathPtr = IntPtr.Zero, filePtr = IntPtr.Zero, dataPtr = IntPtr.Zero;
+            try
+            {
+                pathPtr = Marshal.StringToCoTaskMemUni(path);
+                WINTRUST_FILE_INFO fi = new WINTRUST_FILE_INFO();
+                fi.cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_FILE_INFO));
+                fi.pcwszFilePath = pathPtr;
+                filePtr = Marshal.AllocCoTaskMem(Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)));
+                Marshal.StructureToPtr(fi, filePtr, false);
+
+                WINTRUST_DATA wd = new WINTRUST_DATA();
+                wd.cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_DATA));
+                wd.dwUIChoice = 2;          // WTD_UI_NONE
+                wd.fdwRevocationChecks = 0; // WTD_REVOKE_NONE (sem rede no momento da troca)
+                wd.dwUnionChoice = 1;       // WTD_CHOICE_FILE
+                wd.pFile = filePtr;
+                wd.dwStateAction = 0;       // WTD_STATEACTION_IGNORE
+                dataPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf(typeof(WINTRUST_DATA)));
+                Marshal.StructureToPtr(wd, dataPtr, false);
+                return WinVerifyTrust(IntPtr.Zero, GenericVerifyV2, dataPtr) == 0;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (dataPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(dataPtr);
+                if (filePtr != IntPtr.Zero) Marshal.FreeCoTaskMem(filePtr);
+                if (pathPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(pathPtr);
+            }
+        }
+
+        /// <summary>Sujeito do certificado de quem assinou (null se nao assinado).</summary>
+        public static string SignerSubject(string path)
+        {
+            try { return new X509Certificate2(X509Certificate.CreateFromSignedFile(path)).Subject; }
+            catch { return null; }
+        }
+    }
+
+    /// <summary>
+    /// Trilha local no Visualizador de Eventos (Aplicativo, origem "Nexus ITAM Agent"):
+    /// a TI e o antivirus/EDR veem cada comando, sessao e atualizacao recebidos.
+    /// </summary>
+    internal static class EventAudit
+    {
+        public const string Source = "Nexus ITAM Agent";
+        public const int AgentStarted = 1000;
+        public const int CommandExecuted = 1100;
+        public const int CommandRefused = 1101;
+        public const int SessionStarted = 1200;
+        public const int SessionEnded = 1201;
+        public const int SessionRefused = 1202;
+        public const int UpdateApplied = 1300;
+        public const int UpdateRefused = 1301;
+        public const int VaultRefused = 1400;
+
+        /// <summary>Registra a origem (instalacao, como administrador).</summary>
+        public static void EnsureSource()
+        {
+            try
+            {
+                if (!EventLog.SourceExists(Source)) EventLog.CreateEventSource(Source, "Application");
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Origem do Visualizador de Eventos nao registrada: {0}", ex.Message);
+            }
+        }
+
+        public static void Write(int eventId, EventLogEntryType type, string message)
+        {
+            try
+            {
+                string text = message ?? "";
+                if (text.Length > 30000) text = text.Substring(0, 30000);
+                EventLog.WriteEntry(Source, text, type, eventId);
+            }
+            catch { }
         }
     }
 
@@ -660,6 +1028,24 @@ namespace NexusITAM
             return new AgentConfig();
         }
 
+        /// <summary>
+        /// No servico (SYSTEM), enderecos so valem de um config.json que so
+        /// SYSTEM/Administradores podem alterar: um arquivo plantado por usuario comum
+        /// desviaria login, comandos e tela para outro servidor.
+        /// </summary>
+        public AgentConfig HardenForService()
+        {
+            string reason;
+            if (string.IsNullOrEmpty(LoadedFrom) || TrustedFile.IsAdminControlled(LoadedFrom, out reason)) return this;
+            AgentLog.Write("config.json em {0} nao e de SYSTEM/Administradores ({1}): enderecos personalizados ignorados.", LoadedFrom, reason);
+            firestoreBase = "";
+            authBase = "";
+            tokenBase = "";
+            relayBase = "";
+            serverUrl = "https://itam-nexus.web.app";
+            return this;
+        }
+
         public bool SaveTo(string path)
         {
             try
@@ -802,6 +1188,11 @@ namespace NexusITAM
 
         public static HttpResult Send(string method, string url, string body, string contentType, string bearer, int timeoutMs)
         {
+            return Send(method, url, body, contentType, bearer, timeoutMs, null);
+        }
+
+        public static HttpResult Send(string method, string url, string body, string contentType, string bearer, int timeoutMs, IDictionary<string, string> headers)
+        {
             HttpResult result = new HttpResult();
             try
             {
@@ -811,10 +1202,18 @@ namespace NexusITAM
                 req.ReadWriteTimeout = timeoutMs;
                 req.KeepAlive = true;
                 req.Pipelined = true;
+                req.AllowAutoRedirect = false;
                 req.ServicePoint.UseNagleAlgorithm = false;
                 req.ServicePoint.Expect100Continue = false;
                 req.UserAgent = "NexusITAM-Agent/" + AgentInfo.Version;
                 if (!string.IsNullOrEmpty(bearer)) req.Headers["Authorization"] = "Bearer " + bearer;
+                if (headers != null)
+                {
+                    foreach (KeyValuePair<string, string> h in headers)
+                    {
+                        if (!string.IsNullOrEmpty(h.Value)) req.Headers[h.Key] = h.Value;
+                    }
+                }
                 if (body != null)
                 {
                     byte[] bytes = Encoding.UTF8.GetBytes(body);
@@ -863,6 +1262,8 @@ namespace NexusITAM
             return flat.Length > 300 ? flat.Substring(0, 300) : flat;
         }
 
+        public const long MaxDownloadBytes = 256L * 1024 * 1024;
+
         public static byte[] DownloadBytes(string url, int timeoutMs, out int status, out string errorBody)
         {
             status = 0;
@@ -874,16 +1275,27 @@ namespace NexusITAM
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
                 req.KeepAlive = true;
+                // Redirecionamento poderia levar o download para fora dos hosts confiaveis.
+                req.AllowAutoRedirect = false;
                 req.UserAgent = "NexusITAM-Agent/" + AgentInfo.Version;
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
                     status = (int)resp.StatusCode;
+                    if (status != 200) return null;
                     using (Stream stream = resp.GetResponseStream())
                     using (MemoryStream ms = new MemoryStream())
                     {
                         byte[] buf = new byte[65536];
                         int n;
-                        while ((n = stream.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
+                        while ((n = stream.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            ms.Write(buf, 0, n);
+                            if (ms.Length > MaxDownloadBytes)
+                            {
+                                errorBody = "Download maior que o limite de " + (MaxDownloadBytes / (1024 * 1024)) + " MB.";
+                                return null;
+                            }
+                        }
                         return ms.ToArray();
                     }
                 }
@@ -970,23 +1382,29 @@ namespace NexusITAM
 
         public bool IsConnected { get { return _connected; } }
         public string ConnectedBase { get { return _connectedBase; } }
+        public string ConnectedSession { get { return _connectedSession; } }
+        private string _connectedSession = "";
 
-        public bool Connect(string relayBaseUrl, string tenantId, string deviceKey, Action<Dictionary<string, object>> onControl)
+        public bool Connect(string relayBaseUrl, string tenantId, string deviceKey, string sessionId, string relayToken, Action<Dictionary<string, object>> onControl)
         {
             Close();
             try
             {
-                if (string.IsNullOrEmpty(relayBaseUrl) || string.IsNullOrEmpty(tenantId) || string.IsNullOrEmpty(deviceKey))
+                if (string.IsNullOrEmpty(relayBaseUrl) || string.IsNullOrEmpty(tenantId) || string.IsNullOrEmpty(deviceKey) ||
+                    string.IsNullOrEmpty(sessionId) || string.IsNullOrEmpty(relayToken) || relayToken.IndexOfAny(new char[] { '\r', '\n' }) >= 0)
                     return false;
 
                 Uri httpUri = new Uri(relayBaseUrl.TrimEnd('/'));
                 bool secure = string.Equals(httpUri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
                               string.Equals(httpUri.Scheme, "wss", StringComparison.OrdinalIgnoreCase);
+                // Tela e teclado nunca trafegam sem TLS fora desta maquina.
+                if (!secure && !httpUri.IsLoopback) return false;
                 string host = httpUri.DnsSafeHost;
                 int port = httpUri.IsDefaultPort ? (secure ? 443 : 80) : httpUri.Port;
                 string basePath = httpUri.AbsolutePath.TrimEnd('/');
                 string wsPath = basePath + "/ws/nexusdesk?tenantId=" + Uri.EscapeDataString(tenantId) +
-                    "&deviceKey=" + Uri.EscapeDataString(deviceKey) + "&client=nexusdesk-agent";
+                    "&deviceKey=" + Uri.EscapeDataString(deviceKey) +
+                    "&sessionId=" + Uri.EscapeDataString(sessionId) + "&client=nexusdesk-agent";
 
                 TcpClient tcp = new TcpClient();
                 tcp.NoDelay = true;
@@ -1026,6 +1444,7 @@ namespace NexusITAM
                     "Connection: Upgrade\r\n" +
                     "Sec-WebSocket-Key: " + wsKey + "\r\n" +
                     "Sec-WebSocket-Version: 13\r\n" +
+                    "X-Relay-Token: " + relayToken + "\r\n" +
                     "User-Agent: NexusITAM-Agent/" + AgentInfo.Version + "\r\n\r\n";
 
                 byte[] reqBytes = Encoding.ASCII.GetBytes(handshake);
@@ -1044,6 +1463,7 @@ namespace NexusITAM
                 _stream = stream;
                 _onControl = onControl;
                 _connectedBase = relayBaseUrl.TrimEnd('/');
+                _connectedSession = sessionId;
                 _connected = true;
 
                 _readThread = new Thread(ReceiveLoop);
@@ -1281,6 +1701,7 @@ namespace NexusITAM
         {
             _connected = false;
             _connectedBase = "";
+            _connectedSession = "";
             Stream s = Interlocked.Exchange(ref _stream, null);
             TcpClient t = Interlocked.Exchange(ref _tcp, null);
             if (s != null) { try { s.Close(); } catch { } }
@@ -1510,6 +1931,13 @@ namespace NexusITAM
         public string RemoteAccess = "consent";
         public bool CommandsEnabled = true;
         public int HeartbeatSeconds = 30;
+        /// <summary>Tipos de comando liberados pela empresa (null = todos, empresas anteriores a 3.6).</summary>
+        public HashSet<string> AllowedCommands;
+
+        public bool Allows(string commandType)
+        {
+            return CommandsEnabled && (AllowedCommands == null || AllowedCommands.Contains(commandType ?? ""));
+        }
 
         public static AgentPolicy From(Dictionary<string, object> fields)
         {
@@ -1519,6 +1947,16 @@ namespace NexusITAM
             if (mode == "disabled" || mode == "consent" || mode == "unattended") p.RemoteAccess = mode;
             p.CommandsEnabled = Json.Bool(fields, "commandsEnabled", true);
             p.HeartbeatSeconds = (int)Math.Max(30, Math.Min(900, Json.Long(fields, "heartbeatSeconds", 30)));
+            object allowed;
+            if (fields.TryGetValue("allowedCommands", out allowed) && allowed is List<object>)
+            {
+                p.AllowedCommands = new HashSet<string>(StringComparer.Ordinal);
+                foreach (object item in (List<object>)allowed)
+                {
+                    string type = item as string;
+                    if (!string.IsNullOrEmpty(type)) p.AllowedCommands.Add(type);
+                }
+            }
             return p;
         }
     }
@@ -2062,6 +2500,316 @@ namespace NexusITAM
             }
         }
 
+        // ---- Relay WS: quadro-chave + deltas por regiao (estilo VNC/AnyDesk) ----
+        // A tela e comparada em blocos de 64 px com o ultimo quadro enviado; so as
+        // regioes que mudaram viajam (digitar numa planilha = poucos KB em vez da
+        // tela inteira). Parado, as regioes enviadas em qualidade de movimento sao
+        // reenviadas nitidas. O cursor nao e desenhado na imagem: vai so a posicao.
+        private const int RelayTile = 64;
+        private static byte[] _relayPrev;
+        private static byte[] _relayCur;
+        private static int _relayStride;
+        private static string _relaySig = "";
+        private static bool[] _relaySoft;
+        private static long _relayLastSeq;
+
+        public static void ResetRelayEncoder()
+        {
+            lock (_captureLock)
+            {
+                _relayPrev = null;
+                _relaySoft = null;
+                _relaySig = "";
+                _relayLastSeq = 0;
+            }
+        }
+
+        private static void RelayPreset(string quality, int boundsWidth, out int width, out long motionJpeg, out long sharpJpeg)
+        {
+            if (quality == "ultra") { width = Math.Min(boundsWidth, 2560); motionJpeg = 80L; sharpJpeg = 92L; }
+            else if (quality == "high") { width = Math.Min(boundsWidth, 1920); motionJpeg = 74L; sharpJpeg = 90L; }
+            else if (quality == "low") { width = Math.Min(boundsWidth, 1280); motionJpeg = 55L; sharpJpeg = 78L; }
+            else { width = Math.Min(boundsWidth, 1600); motionJpeg = 66L; sharpJpeg = 86L; }
+            if (width < 1) width = 1;
+        }
+
+        /// <summary>Copia a tela para _fullBmp e escala sempre do mesmo jeito (deltas estaveis).</summary>
+        private static Bitmap GrabScaled(Rectangle bounds, int width, int height)
+        {
+            if (_fullBmp == null || _fullBmp.Width != bounds.Width || _fullBmp.Height != bounds.Height)
+            {
+                if (_fullBmp != null) _fullBmp.Dispose();
+                _fullBmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
+            }
+            using (Graphics g = Graphics.FromImage(_fullBmp))
+            {
+                g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+            }
+            if (width == bounds.Width && height == bounds.Height) return _fullBmp;
+            if (_scaledBmp == null || _scaledBmp.Width != width || _scaledBmp.Height != height)
+            {
+                if (_scaledBmp != null) _scaledBmp.Dispose();
+                _scaledBmp = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+            }
+            using (Graphics gs = Graphics.FromImage(_scaledBmp))
+            {
+                gs.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                gs.CompositingQuality = CompositingQuality.HighSpeed;
+                gs.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                gs.SmoothingMode = SmoothingMode.None;
+                gs.DrawImage(_fullBmp, 0, 0, width, height);
+            }
+            return _scaledBmp;
+        }
+
+        private static int CopyPixels(Bitmap bmp, ref byte[] buffer)
+        {
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int stride = Math.Abs(bd.Stride);
+                int total = stride * bmp.Height;
+                if (buffer == null || buffer.Length != total) buffer = new byte[total];
+                Marshal.Copy(bd.Scan0, buffer, 0, total);
+                return stride;
+            }
+            finally
+            {
+                bmp.UnlockBits(bd);
+            }
+        }
+
+        private static int DiffTiles(byte[] prev, byte[] cur, int stride, int width, int height, int cols, int rows, bool[] dirty)
+        {
+            int count = 0;
+            GCHandle hp = GCHandle.Alloc(prev, GCHandleType.Pinned);
+            GCHandle hc = GCHandle.Alloc(cur, GCHandleType.Pinned);
+            try
+            {
+                IntPtr pp = hp.AddrOfPinnedObject();
+                IntPtr pc = hc.AddrOfPinnedObject();
+                for (int ty = 0; ty < rows; ty++)
+                {
+                    int y0 = ty * RelayTile;
+                    int y1 = Math.Min(height, y0 + RelayTile);
+                    for (int tx = 0; tx < cols; tx++)
+                    {
+                        int x0 = tx * RelayTile;
+                        int len = (Math.Min(width, x0 + RelayTile) - x0) * 3;
+                        for (int y = y0; y < y1; y++)
+                        {
+                            int off = y * stride + x0 * 3;
+                            if (NativeMethods.memcmp(IntPtr.Add(pp, off), IntPtr.Add(pc, off), new UIntPtr((uint)len)) != 0)
+                            {
+                                dirty[ty * cols + tx] = true;
+                                count++;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                hp.Free();
+                hc.Free();
+            }
+            return count;
+        }
+
+        /// <summary>Junta blocos sujos em retangulos: faixas por linha, depois faixas iguais empilhadas.</summary>
+        private static List<Rectangle> MergeTiles(bool[] dirty, int cols, int rows, int width, int height)
+        {
+            List<Rectangle> result = new List<Rectangle>();
+            Dictionary<long, int> open = new Dictionary<long, int>();
+            for (int ty = 0; ty < rows; ty++)
+            {
+                Dictionary<long, int> next = new Dictionary<long, int>();
+                int tx = 0;
+                while (tx < cols)
+                {
+                    if (!dirty[ty * cols + tx]) { tx++; continue; }
+                    int start = tx;
+                    while (tx < cols && dirty[ty * cols + tx]) tx++;
+                    int x0 = start * RelayTile;
+                    int x1 = Math.Min(width, tx * RelayTile);
+                    int y0 = ty * RelayTile;
+                    int y1 = Math.Min(height, y0 + RelayTile);
+                    long key = ((long)start << 32) | (uint)tx;
+                    int idx;
+                    if (open.TryGetValue(key, out idx))
+                    {
+                        Rectangle r = result[idx];
+                        result[idx] = new Rectangle(r.X, r.Y, r.Width, y1 - r.Y);
+                        next[key] = idx;
+                    }
+                    else
+                    {
+                        result.Add(new Rectangle(x0, y0, x1 - x0, y1 - y0));
+                        next[key] = result.Count - 1;
+                    }
+                }
+                open = next;
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Quadro para o relay WS. refine = tela parada: reenvia nitido o que saiu
+        /// em qualidade de movimento. Sem mudanca: unchanged (so o cursor pode ter mexido).
+        /// </summary>
+        public static Dictionary<string, object> CaptureRelay(string quality, string sessionId, int monitorIndex, bool refine, bool forceKey,
+            out bool unchanged, out bool isKey, out double cursorX, out double cursorY)
+        {
+            unchanged = false;
+            isKey = false;
+            cursorX = -1;
+            cursorY = -1;
+            string q = NormalizeQuality(quality);
+            try
+            {
+                int monCount = MonitorCount;
+                int safeMonitor = (monitorIndex == -1 || (monitorIndex >= 0 && monitorIndex < monCount)) ? monitorIndex : 0;
+                Rectangle bounds = GetMonitorBounds(safeMonitor);
+                int width;
+                long motionJpeg, sharpJpeg;
+                RelayPreset(q, bounds.Width, out width, out motionJpeg, out sharpJpeg);
+                int height = Math.Max(1, (int)Math.Round(bounds.Height * (width / (double)bounds.Width)));
+
+                NativeMethods.POINT pt;
+                if (NativeMethods.GetCursorPos(out pt))
+                {
+                    int cx = pt.X - bounds.Left;
+                    int cy = pt.Y - bounds.Top;
+                    if (cx >= 0 && cy >= 0 && cx < bounds.Width && cy < bounds.Height)
+                    {
+                        cursorX = Math.Round(cx / (double)bounds.Width, 4);
+                        cursorY = Math.Round(cy / (double)bounds.Height, 4);
+                    }
+                }
+
+                lock (_captureLock)
+                {
+                    Bitmap outBmp = GrabScaled(bounds, width, height);
+                    string sig = q + ":" + safeMonitor + ":" + width + "x" + height;
+                    int stride = CopyPixels(outBmp, ref _relayCur);
+                    int cols = (width + RelayTile - 1) / RelayTile;
+                    int rows = (height + RelayTile - 1) / RelayTile;
+                    bool canDelta = !forceKey && _relayPrev != null && sig == _relaySig && stride == _relayStride &&
+                        _relayPrev.Length == _relayCur.Length && _relayLastSeq > 0;
+                    bool[] dirty = new bool[cols * rows];
+                    int dirtyCount = 0;
+
+                    if (canDelta)
+                    {
+                        dirtyCount = DiffTiles(_relayPrev, _relayCur, stride, width, height, cols, rows, dirty);
+                        if (dirtyCount > 0)
+                        {
+                            refine = false; // a tela mexeu: prioriza fluidez
+                        }
+                        else if (refine && _relaySoft != null && _relaySoft.Length == dirty.Length)
+                        {
+                            for (int i = 0; i < dirty.Length; i++)
+                            {
+                                dirty[i] = _relaySoft[i];
+                                if (dirty[i]) dirtyCount++;
+                            }
+                        }
+                        if (dirtyCount == 0)
+                        {
+                            unchanged = true;
+                            return null;
+                        }
+                    }
+
+                    long jpeg = refine ? sharpJpeg : motionJpeg;
+                    bool key = !canDelta || dirtyCount * 100 >= dirty.Length * 55;
+                    List<Rectangle> rects = null;
+                    if (!key)
+                    {
+                        rects = MergeTiles(dirty, cols, rows, width, height);
+                        if (rects.Count > 48) key = true;
+                    }
+
+                    Dictionary<string, object> frame = new Dictionary<string, object>();
+                    long bytes = 0;
+                    if (key)
+                    {
+                        _jpegBuffer.Position = 0;
+                        _jpegBuffer.SetLength(0);
+                        SaveJpeg(outBmp, _jpegBuffer, jpeg);
+                        byte[] data = _jpegBuffer.ToArray();
+                        bytes = data.Length;
+                        frame["kind"] = "key";
+                        frame["data"] = Convert.ToBase64String(data);
+                    }
+                    else
+                    {
+                        List<object> patches = new List<object>(rects.Count);
+                        foreach (Rectangle r in rects)
+                        {
+                            using (Bitmap part = outBmp.Clone(r, PixelFormat.Format24bppRgb))
+                            {
+                                _jpegBuffer.Position = 0;
+                                _jpegBuffer.SetLength(0);
+                                SaveJpeg(part, _jpegBuffer, jpeg);
+                            }
+                            byte[] data = _jpegBuffer.ToArray();
+                            bytes += data.Length;
+                            Dictionary<string, object> p = new Dictionary<string, object>();
+                            p["x"] = r.X;
+                            p["y"] = r.Y;
+                            p["w"] = r.Width;
+                            p["h"] = r.Height;
+                            p["data"] = Convert.ToBase64String(data);
+                            patches.Add(p);
+                        }
+                        frame["kind"] = "delta";
+                        frame["baseSeq"] = _relayLastSeq;
+                        frame["patches"] = patches;
+                    }
+
+                    // Base do proximo delta = o que acabou de sair. Blocos "moles" =
+                    // enviados em qualidade de movimento, a refinar quando a tela parar.
+                    if (!canDelta || _relaySoft == null || _relaySoft.Length != dirty.Length) _relaySoft = new bool[dirty.Length];
+                    for (int i = 0; i < dirty.Length; i++)
+                    {
+                        if (key || dirty[i]) _relaySoft[i] = !refine;
+                    }
+                    byte[] swap = _relayPrev;
+                    _relayPrev = _relayCur;
+                    _relayCur = swap;
+                    _relaySig = sig;
+                    _relayStride = stride;
+
+                    int nextSeq = Interlocked.Increment(ref _seq);
+                    _relayLastSeq = nextSeq;
+                    isKey = key;
+                    frame["sessionId"] = sessionId ?? "";
+                    frame["quality"] = q;
+                    frame["sharp"] = refine;
+                    frame["monitorIndex"] = safeMonitor;
+                    frame["monitorCount"] = monCount;
+                    frame["width"] = width;
+                    frame["height"] = height;
+                    frame["screenWidth"] = bounds.Width;
+                    frame["screenHeight"] = bounds.Height;
+                    frame["byteSize"] = bytes;
+                    frame["seq"] = nextSeq;
+                    frame["cursorX"] = cursorX;
+                    frame["cursorY"] = cursorY;
+                    frame["capturedAt"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                    return frame;
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Captura (relay) falhou: {0}", ex.Message);
+                ResetRelayEncoder();
+                return null;
+            }
+        }
+
         private static void SaveJpeg(Bitmap bmp, Stream dest, long quality)
         {
             ImageCodecInfo codec = JpegCodec();
@@ -2116,23 +2864,33 @@ namespace NexusITAM
                     case "dblclick":
                         Click(px, py, NativeMethods.MOUSEEVENTF_LEFTDOWN | NativeMethods.MOUSEEVENTF_LEFTUP);
                         Thread.Sleep(25);
-                        NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTDOWN | NativeMethods.MOUSEEVENTF_LEFTUP, px, py, 0, UIntPtr.Zero);
+                        MouseButtons(NativeMethods.MOUSEEVENTF_LEFTDOWN | NativeMethods.MOUSEEVENTF_LEFTUP, 0);
                         break;
                     case "rightclick":
                         Click(px, py, NativeMethods.MOUSEEVENTF_RIGHTDOWN | NativeMethods.MOUSEEVENTF_RIGHTUP);
                         break;
+                    case "middleclick":
+                        Click(px, py, NativeMethods.MOUSEEVENTF_MIDDLEDOWN | NativeMethods.MOUSEEVENTF_MIDDLEUP);
+                        break;
                     case "mousedown":
-                        Click(px, py, NativeMethods.MOUSEEVENTF_LEFTDOWN);
+                        Click(px, py, ButtonFlag(Json.Str(ev, "button"), true));
                         break;
                     case "mouseup":
-                        Click(px, py, NativeMethods.MOUSEEVENTF_LEFTUP);
+                        Click(px, py, ButtonFlag(Json.Str(ev, "button"), false));
                         break;
                     case "wheel":
                         NativeMethods.SetCursorPos(px, py);
-                        NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_WHEEL, px, py, (int)Json.Long(ev, "deltaY", -120), UIntPtr.Zero);
+                        long dy = Json.Long(ev, "deltaY", 0);
+                        long dx = Json.Long(ev, "deltaX", 0);
+                        if (dy == 0 && dx == 0) dy = -120;
+                        if (dy != 0) MouseButtons(NativeMethods.MOUSEEVENTF_WHEEL, (int)Math.Max(-2400, Math.Min(2400, dy)));
+                        if (dx != 0) MouseButtons(NativeMethods.MOUSEEVENTF_HWHEEL, (int)Math.Max(-2400, Math.Min(2400, dx)));
                         break;
                     case "key":
                         Key(Json.Str(ev, "key"));
+                        break;
+                    case "keycombo":
+                        KeyCombo(ev);
                         break;
                     case "text":
                         TypeText(Json.Str(ev, "text"));
@@ -2179,7 +2937,94 @@ namespace NexusITAM
         private static void Click(int x, int y, uint flags)
         {
             NativeMethods.SetCursorPos(x, y);
-            NativeMethods.mouse_event(flags, x, y, 0, UIntPtr.Zero);
+            MouseButtons(flags, 0);
+        }
+
+        private static uint ButtonFlag(string button, bool down)
+        {
+            if (button == "right") return down ? NativeMethods.MOUSEEVENTF_RIGHTDOWN : NativeMethods.MOUSEEVENTF_RIGHTUP;
+            if (button == "middle") return down ? NativeMethods.MOUSEEVENTF_MIDDLEDOWN : NativeMethods.MOUSEEVENTF_MIDDLEUP;
+            return down ? NativeMethods.MOUSEEVENTF_LEFTDOWN : NativeMethods.MOUSEEVENTF_LEFTUP;
+        }
+
+        /// <summary>Botoes/roda via SendInput (API atual; mouse_event e legada).</summary>
+        private static void MouseButtons(uint flags, int data)
+        {
+            NativeMethods.INPUT[] input = new NativeMethods.INPUT[1];
+            input[0].type = NativeMethods.INPUT_MOUSE;
+            input[0].u.mi.dwFlags = flags;
+            input[0].u.mi.mouseData = unchecked((uint)data);
+            NativeMethods.SendInput(1, input, Marshal.SizeOf(typeof(NativeMethods.INPUT)));
+        }
+
+        // Codigo fisico da tecla no navegador (KeyboardEvent.code) -> virtual-key do Windows.
+        private static readonly Dictionary<string, ushort> CodeToVk = BuildCodeMap();
+        private static readonly HashSet<ushort> ExtendedVk = new HashSet<ushort>
+        {
+            0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0x6F, 0x90, 0xA3, 0xA5
+        };
+
+        private static Dictionary<string, ushort> BuildCodeMap()
+        {
+            Dictionary<string, ushort> m = new Dictionary<string, ushort>(StringComparer.Ordinal);
+            for (int i = 0; i < 26; i++) m["Key" + (char)('A' + i)] = (ushort)(0x41 + i);
+            for (int i = 0; i < 10; i++)
+            {
+                m["Digit" + i] = (ushort)(0x30 + i);
+                m["Numpad" + i] = (ushort)(0x60 + i);
+            }
+            for (int i = 1; i <= 24; i++) m["F" + i] = (ushort)(0x6F + i);
+            m["Enter"] = 0x0D; m["NumpadEnter"] = 0x0D; m["Escape"] = 0x1B; m["Backspace"] = 0x08; m["Tab"] = 0x09; m["Space"] = 0x20;
+            m["ArrowLeft"] = 0x25; m["ArrowUp"] = 0x26; m["ArrowRight"] = 0x27; m["ArrowDown"] = 0x28;
+            m["Insert"] = 0x2D; m["Delete"] = 0x2E; m["Home"] = 0x24; m["End"] = 0x23; m["PageUp"] = 0x21; m["PageDown"] = 0x22;
+            m["CapsLock"] = 0x14; m["PrintScreen"] = 0x2C; m["ScrollLock"] = 0x91; m["Pause"] = 0x13; m["ContextMenu"] = 0x5D;
+            m["NumLock"] = 0x90; m["NumpadMultiply"] = 0x6A; m["NumpadAdd"] = 0x6B; m["NumpadSubtract"] = 0x6D;
+            m["NumpadDecimal"] = 0x6E; m["NumpadDivide"] = 0x6F; m["NumpadComma"] = 0xC2;
+            m["Minus"] = 0xBD; m["Equal"] = 0xBB; m["BracketLeft"] = 0xDB; m["BracketRight"] = 0xDD; m["Backslash"] = 0xDC;
+            m["Semicolon"] = 0xBA; m["Quote"] = 0xDE; m["Backquote"] = 0xC0; m["Comma"] = 0xBC; m["Period"] = 0xBE; m["Slash"] = 0xBF;
+            m["IntlBackslash"] = 0xE2; m["IntlRo"] = 0xC1;
+            m["MetaLeft"] = 0x5B; m["MetaRight"] = 0x5C;
+            return m;
+        }
+
+        private static NativeMethods.INPUT KeyInput(ushort vk, bool up, bool extended)
+        {
+            NativeMethods.INPUT input = new NativeMethods.INPUT();
+            input.type = NativeMethods.INPUT_KEYBOARD;
+            input.u.ki.wVk = vk;
+            input.u.ki.wScan = (ushort)NativeMethods.MapVirtualKey(vk, 0);
+            input.u.ki.dwFlags = (up ? NativeMethods.KEYEVENTF_KEYUP : 0u) | (extended ? NativeMethods.KEYEVENTF_EXTENDEDKEY : 0u);
+            return input;
+        }
+
+        /// <summary>Tecla com modificadores do teclado fisico do tecnico (Ctrl+C, Shift+Seta, Alt+F4, Win+E...).</summary>
+        private static void KeyCombo(Dictionary<string, object> ev)
+        {
+            string code = Json.Str(ev, "code");
+            ushort vk;
+            if (!CodeToVk.TryGetValue(code, out vk) && !CodeToVk.TryGetValue(Json.Str(ev, "key"), out vk)) return;
+            bool ctrl = Json.Bool(ev, "ctrl", false);
+            bool shift = Json.Bool(ev, "shift", false);
+            bool alt = Json.Bool(ev, "alt", false);
+            bool win = Json.Bool(ev, "win", false);
+            // Ctrl+Alt+Del e reservado ao Windows (SAS): abre o Gerenciador de Tarefas.
+            if (vk == 0x2E && ctrl && alt)
+            {
+                Combo(0x11, 0x10, 0x1B);
+                return;
+            }
+            List<ushort> mods = new List<ushort>();
+            if (ctrl) mods.Add(0xA2);
+            if (shift) mods.Add(0xA0);
+            if (alt) mods.Add(0xA4);
+            if (win) mods.Add(0x5B);
+            bool extended = ExtendedVk.Contains(vk) || code == "NumpadEnter";
+            List<NativeMethods.INPUT> seq = new List<NativeMethods.INPUT>();
+            foreach (ushort m in mods) seq.Add(KeyInput(m, false, ExtendedVk.Contains(m)));
+            seq.Add(KeyInput(vk, false, extended));
+            seq.Add(KeyInput(vk, true, extended));
+            for (int i = mods.Count - 1; i >= 0; i--) seq.Add(KeyInput(mods[i], true, ExtendedVk.Contains(mods[i])));
+            NativeMethods.SendInput((uint)seq.Count, seq.ToArray(), Marshal.SizeOf(typeof(NativeMethods.INPUT)));
         }
 
         private static void Combo(params byte[] keys)
@@ -2286,12 +3131,39 @@ namespace NexusITAM
             get { return Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"); }
         }
 
-        /// <summary>Roda o script com tempo limite, lendo saida e erro sem travar.</summary>
+        /// <summary>
+        /// Roda o script com tempo limite, lendo saida e erro sem travar.
+        /// O script vai para um arquivo .ps1 numa pasta so de SYSTEM/Administradores
+        /// e roda com -File e RemoteSigned: sem -EncodedCommand nem "Bypass" (padroes
+        /// que antivirus tratam como malware) e respeitando a politica de execucao
+        /// definida por GPO na maquina. O antivirus inspeciona o arquivo e o AMSI.
+        /// </summary>
         public static string Run(string script, int timeoutMs, out int exitCode)
         {
-            string prelude = "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; ";
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(prelude + script));
-            return RunArgs("-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded, timeoutMs, out exitCode);
+            string prelude = "$ProgressPreference='SilentlyContinue'\r\n[Console]::OutputEncoding=[Text.Encoding]::UTF8\r\n";
+            string dir;
+            try
+            {
+                dir = WindowsIdentity.GetCurrent().IsSystem
+                    ? TrustedFile.EnsurePrivateDir(AgentPaths.MachineScriptDir)
+                    : Path.Combine(Path.GetTempPath(), "NexusITAM");
+                Directory.CreateDirectory(dir);
+            }
+            catch (Exception ex)
+            {
+                exitCode = 1;
+                return "Nao foi possivel preparar a pasta de scripts: " + ex.Message;
+            }
+            string file = Path.Combine(dir, "nexus-" + Guid.NewGuid().ToString("N") + ".ps1");
+            try
+            {
+                File.WriteAllText(file, prelude + script, new UTF8Encoding(true));
+                return RunArgs("-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File \"" + file + "\"", timeoutMs, out exitCode);
+            }
+            finally
+            {
+                try { File.Delete(file); } catch { }
+            }
         }
 
         public static string RunArgs(string arguments, int timeoutMs, out int exitCode)
@@ -2353,6 +3225,12 @@ namespace NexusITAM
             return type == "msgbox" || type == "lock_screen";
         }
 
+        /// <summary>Executa codigo arbitrario como SYSTEM (bloqueavel por GPO: DisableRemoteShell).</summary>
+        public static bool IsShell(string type)
+        {
+            return type == "powershell" || type == "install_winget" || type == "uninstall_software";
+        }
+
         // winget nao esta no PATH do SYSTEM: resolve o executavel do App Installer.
         private const string WingetResolver =
             "$w = (Get-Command winget.exe -ErrorAction SilentlyContinue).Source; " +
@@ -2360,7 +3238,7 @@ namespace NexusITAM
             "if (-not $w) { throw 'winget nao encontrado nesta maquina.' } ";
 
         /// <summary>Executa um comando que nao depende da sessao do colaborador.</summary>
-        public static string Run(string type, string command, out int exitCode, out bool needsInventory)
+        public static string Run(string type, string command, AgentConfig cfg, out int exitCode, out bool needsInventory)
         {
             exitCode = 0;
             needsInventory = false;
@@ -2412,47 +3290,203 @@ namespace NexusITAM
                     return PowerShell.Run(WingetResolver + "& $w uninstall --name " + PowerShell.Quote(command) +
                         " --silent --accept-source-agreements --disable-interactivity 2>&1", 600000, out exitCode);
                 case "update_agent":
-                    {
-                        string zipUrl = string.IsNullOrEmpty(command) ? "https://itam-nexus.web.app/downloads/NexusAgent.zip" : command.Trim();
-                        if (!zipUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && !zipUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
-                        {
-                            exitCode = 2;
-                            return "URL de atualizacao invalida.";
-                        }
-                        string script =
-                            "$ErrorActionPreference = 'Stop'; " +
-                            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; " +
-                            "$stage = Join-Path $env:TEMP ('NexusUpdate_' + [guid]::NewGuid().ToString('N')); " +
-                            "New-Item -ItemType Directory -Path $stage -Force | Out-Null; " +
-                            "$zipPath = Join-Path $stage 'NexusAgent.zip'; " +
-                            "Invoke-WebRequest -Uri " + PowerShell.Quote(zipUrl) + " -OutFile $zipPath -UseBasicParsing -TimeoutSec 45; " +
-                            "if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -lt 30000) { throw 'Pacote invalido.' }; " +
-                            "Expand-Archive -Path $zipPath -DestinationPath $stage -Force; " +
-                            "$runner = Join-Path $stage 'apply-update.ps1'; " +
-                            "@'\r\n" +
-                            "Start-Sleep -Seconds 2\r\n" +
-                            "$dir = 'C:\\ProgramData\\NexusITAM'\r\n" +
-                            "$stageDir = $PSScriptRoot\r\n" +
-                            "Stop-Service -Name 'NexusITAMAgent' -Force -ErrorAction SilentlyContinue\r\n" +
-                            "Start-Sleep -Seconds 1\r\n" +
-                            "Remove-Item -Path \"$dir\\NexusAgent.old.exe\" -Force -ErrorAction SilentlyContinue\r\n" +
-                            "if (Test-Path \"$dir\\NexusAgent.exe\") { Move-Item -Path \"$dir\\NexusAgent.exe\" -Destination \"$dir\\NexusAgent.old.exe\" -Force -ErrorAction SilentlyContinue }\r\n" +
-                            "Copy-Item -Path \"$stageDir\\NexusAgent.exe\" -Destination \"$dir\\NexusAgent.exe\" -Force\r\n" +
-                            "if (Test-Path \"$stageDir\\NexusAgent.ps1\") { Copy-Item -Path \"$stageDir\\NexusAgent.ps1\" -Destination \"$dir\\NexusAgent.ps1\" -Force }\r\n" +
-                            "Start-Service -Name 'NexusITAMAgent' -ErrorAction SilentlyContinue\r\n" +
-                            "Start-Sleep -Seconds 4\r\n" +
-                            "Remove-Item -Path \"$dir\\NexusAgent.old.exe\" -Force -ErrorAction SilentlyContinue\r\n" +
-                            "& \"$dir\\NexusAgent.exe\" --register-protocol | Out-Null\r\n" +
-                            "& \"$dir\\NexusAgent.exe\" --once | Out-Null\r\n" +
-                            "Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue\r\n" +
-                            "'@ | Set-Content -Path $runner -Encoding UTF8 -Force; " +
-                            "Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"' + $runner + '\"') -WindowStyle Hidden; " +
-                            "Write-Output 'Pacote validado. Reiniciando servico NexusITAMAgent...'";
-                        return PowerShell.Run(script, 90000, out exitCode);
-                    }
+                    return AgentUpdater.Stage(command, cfg, out exitCode);
                 default:
                     exitCode = 1;
                     return "Tipo de comando desconhecido: " + type;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Atualizacao remota verificada. Comando update_agent = JSON
+    /// {url, sha256, version, ps1Sha256?}. So aplica se:
+    ///  1. a URL e HTTPS de host confiavel da empresa (TrustedHosts);
+    ///  2. o NexusAgent.exe baixado tem exatamente o SHA-256 do comando (auditado);
+    ///  3. se o executavel em uso e assinado, o novo tem assinatura valida do MESMO editor.
+    /// A troca e feita pelo proprio executavel novo (--apply-update), sem PowerShell,
+    /// com volta automatica a versao anterior se o servico nao subir.
+    /// </summary>
+    internal static class AgentUpdater
+    {
+        private static readonly Regex Sha256Pattern = new Regex("^[a-f0-9]{64}$", RegexOptions.IgnoreCase);
+
+        private static string Refuse(string reason, out int exitCode)
+        {
+            exitCode = 2;
+            AgentLog.Write("Atualizacao recusada: {0}", reason);
+            EventAudit.Write(EventAudit.UpdateRefused, EventLogEntryType.Warning, "Atualizacao remota RECUSADA: " + reason);
+            return "Atualizacao recusada: " + reason;
+        }
+
+        private static string HostOf(string url)
+        {
+            Uri u;
+            return Uri.TryCreate(url ?? "", UriKind.Absolute, out u) ? u.Scheme + "://" + u.Authority : "(url invalida)";
+        }
+
+        private static byte[] ReadRootEntry(ZipArchive zip, string name, long maxBytes)
+        {
+            foreach (ZipArchiveEntry entry in zip.Entries)
+            {
+                if (!string.Equals(entry.FullName.Replace('\\', '/'), name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (entry.Length <= 0 || entry.Length > maxBytes) return null;
+                using (Stream s = entry.Open())
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    byte[] buf = new byte[81920];
+                    int n;
+                    while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        ms.Write(buf, 0, n);
+                        if (ms.Length > maxBytes) return null;
+                    }
+                    return ms.ToArray();
+                }
+            }
+            return null;
+        }
+
+        public static string Stage(string command, AgentConfig cfg, out int exitCode)
+        {
+            if (LocalPolicy.DisableAgentUpdate) return Refuse("bloqueada pela politica local desta maquina (GPO).", out exitCode);
+            if (!WindowsIdentity.GetCurrent().IsSystem) return Refuse("somente o servico do agente (SYSTEM) aplica atualizacoes.", out exitCode);
+
+            Dictionary<string, object> req = Json.ParseObject((command ?? "").Trim());
+            string url = Json.Str(req, "url").Trim();
+            string sha = Json.Str(req, "sha256").Trim().ToLowerInvariant();
+            string ps1Sha = Json.Str(req, "ps1Sha256").Trim().ToLowerInvariant();
+            string version = Json.Str(req, "version");
+            if (req == null || !Sha256Pattern.IsMatch(sha))
+                return Refuse("comando sem SHA-256 do executavel (envie pelo painel 3.6 ou superior).", out exitCode);
+            if (!TrustedHosts.IsTrustedUrl(cfg, url, false))
+                return Refuse("host fora da lista de hosts confiaveis da empresa: " + HostOf(url), out exitCode);
+
+            int status;
+            string err;
+            byte[] payload = Http.DownloadBytes(url, 120000, out status, out err);
+            if (payload == null) return Refuse("download falhou (" + status + "): " + Http.Brief(err), out exitCode);
+
+            byte[] exe = null;
+            byte[] ps1 = null;
+            try
+            {
+                if (payload.Length > 4 && payload[0] == 'P' && payload[1] == 'K')
+                {
+                    using (MemoryStream ms = new MemoryStream(payload))
+                    using (ZipArchive zip = new ZipArchive(ms, ZipArchiveMode.Read))
+                    {
+                        exe = ReadRootEntry(zip, "NexusAgent.exe", 64L * 1024 * 1024);
+                        if (Sha256Pattern.IsMatch(ps1Sha)) ps1 = ReadRootEntry(zip, "NexusAgent.ps1", 4L * 1024 * 1024);
+                    }
+                }
+                else if (payload.Length > 2 && payload[0] == 'M' && payload[1] == 'Z')
+                {
+                    exe = payload;
+                }
+            }
+            catch (Exception ex)
+            {
+                return Refuse("pacote ilegivel: " + ex.Message, out exitCode);
+            }
+            if (exe == null) return Refuse("pacote sem NexusAgent.exe na raiz.", out exitCode);
+
+            string got = Crypto.Sha256HexBytes(exe);
+            if (!string.Equals(got, sha, StringComparison.OrdinalIgnoreCase))
+                return Refuse("SHA-256 do executavel nao confere (esperado " + sha + ", baixado " + got + ").", out exitCode);
+            // Coletor que roda como SYSTEM so entra com hash conferido.
+            if (ps1 != null && !string.Equals(Crypto.Sha256HexBytes(ps1), ps1Sha, StringComparison.OrdinalIgnoreCase)) ps1 = null;
+
+            string stage = Path.Combine(TrustedFile.EnsurePrivateDir(AgentPaths.UpdateDir), Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stage);
+            string newExe = Path.Combine(stage, "NexusAgent.exe");
+            File.WriteAllBytes(newExe, exe);
+            if (ps1 != null) File.WriteAllBytes(Path.Combine(stage, "NexusAgent.ps1"), ps1);
+
+            string current = Application.ExecutablePath;
+            string currentSigner = Authenticode.SignerSubject(current);
+            if (!string.IsNullOrEmpty(currentSigner) && Authenticode.IsValid(current))
+            {
+                string newSigner = Authenticode.SignerSubject(newExe);
+                if (!Authenticode.IsValid(newExe) || !string.Equals(currentSigner, newSigner, StringComparison.Ordinal))
+                {
+                    try { Directory.Delete(stage, true); } catch { }
+                    return Refuse("assinatura digital do novo executavel invalida ou de outro editor (" + (newSigner ?? "sem assinatura") +
+                        "; esperado " + currentSigner + ").", out exitCode);
+                }
+            }
+            else
+            {
+                AgentLog.Write("Aviso: executavel atual sem assinatura digital; atualizacao validada so por host confiavel + SHA-256.");
+            }
+
+            ProcessStartInfo psi = new ProcessStartInfo(newExe, "--apply-update \"" + stage + "\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WorkingDirectory = stage;
+            Process.Start(psi);
+
+            exitCode = 0;
+            string msg = "Atualizacao verificada (SHA-256 " + sha.Substring(0, 16) + "..." +
+                (string.IsNullOrEmpty(version) ? "" : ", v" + version) + ", origem " + HostOf(url) + "). Reiniciando o servico...";
+            EventAudit.Write(EventAudit.UpdateApplied, EventLogEntryType.Information, msg);
+            return msg;
+        }
+
+        /// <summary>Roda no executavel NOVO (pasta de preparo, como SYSTEM): troca e reinicia o servico.</summary>
+        public static int Apply(string stageDir)
+        {
+            string self = Path.GetFullPath(Application.ExecutablePath);
+            string target = AgentPaths.InstalledExe;
+            string backup = target + ".old";
+            try
+            {
+                string stage = Path.GetFullPath(stageDir ?? ".").TrimEnd('\\');
+                string updateRoot = Path.GetFullPath(AgentPaths.UpdateDir).TrimEnd('\\') + "\\";
+                if (!stage.StartsWith(updateRoot, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(Path.GetDirectoryName(self), stage, StringComparison.OrdinalIgnoreCase))
+                {
+                    AgentLog.Write("--apply-update fora da pasta de preparo: ignorado ({0}).", stage);
+                    return 2;
+                }
+                if (!WindowsIdentity.GetCurrent().IsSystem && !Installer.IsAdmin()) return 2;
+
+                Thread.Sleep(2500); // o servico antigo publica o resultado do comando
+                Installer.StopServiceAndWait(20000);
+                Installer.KillOthers();
+                Thread.Sleep(500);
+                try { if (File.Exists(backup)) File.Delete(backup); } catch { }
+                if (File.Exists(target)) File.Move(target, backup);
+                File.Copy(self, target, true);
+                string ps1 = Path.Combine(stage, "NexusAgent.ps1");
+                if (File.Exists(ps1)) File.Copy(ps1, AgentPaths.CollectorScript, true);
+
+                if (!Installer.StartServiceAndWait(25000))
+                {
+                    AgentLog.Write("Servico nao iniciou com a versao nova: voltando para a anterior.");
+                    Installer.StopServiceAndWait(10000);
+                    if (File.Exists(backup)) File.Copy(backup, target, true);
+                    Installer.StartServiceAndWait(25000);
+                    EventAudit.Write(EventAudit.UpdateRefused, EventLogEntryType.Error, "Atualizacao revertida: o servico nao iniciou com a versao nova.");
+                    return 5;
+                }
+                ProtocolRegistrar.RegisterMachine(target);
+                try { File.Delete(backup); } catch { }
+                AgentLog.Write("Atualizacao aplicada: NexusAgent {0}.", AgentInfo.Version);
+                EventAudit.Write(EventAudit.UpdateApplied, EventLogEntryType.Information, "NexusAgent atualizado para " + AgentInfo.Version + ".");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Falha ao aplicar atualizacao: {0}", ex.Message);
+                try
+                {
+                    if (!File.Exists(target) && File.Exists(backup)) File.Move(backup, target);
+                    Installer.StartServiceAndWait(25000);
+                }
+                catch { }
+                EventAudit.Write(EventAudit.UpdateRefused, EventLogEntryType.Error, "Falha ao aplicar atualizacao: " + ex.Message);
+                return 1;
             }
         }
     }
@@ -2494,6 +3528,17 @@ namespace NexusITAM
         public bool Dirty;
         public bool FrameVisible;
         public readonly HashSet<string> Decided = new HashSet<string>();
+        // Relay: token emitido pelo Gateway so para ESTA maquina e ESTA sessao
+        public string RelayToken = "";
+        // Viewer compoe deltas por regiao; pedidos de quadro-chave ja atendidos
+        public bool ViewerDeltas;
+        public long KeyframeSeqSeen;
+        public volatile bool ForceKeyframe = true;
+        public DateTime LastKeyframeAt = DateTime.MinValue;
+        public double LastCursorX = -2;
+        public double LastCursorY = -2;
+        public DateTime LastCursorSentAt = DateTime.MinValue;
+        public DateTime UnchangedSince = DateTime.MinValue;
 
         public bool Active { get { return State == "active"; } }
     }
@@ -2600,6 +3645,15 @@ namespace NexusITAM
                 {
                     AgentLog.Write("Sinal de sincronizacao indisponivel: {0}", ex.Message);
                 }
+                CleanupMachineWorkDirs();
+                EventAudit.Write(EventAudit.AgentStarted, EventLogEntryType.Information, string.Format(CultureInfo.InvariantCulture,
+                    "Nexus ITAM Agent {0} iniciado. Politica local: comandos {1}, PowerShell {2}, acesso remoto {3}, sem supervisao {4}, atualizacao remota {5}.",
+                    AgentInfo.Version,
+                    LocalPolicy.DisableRemoteCommands ? "BLOQUEADOS" : "conforme nuvem",
+                    LocalPolicy.DisableRemoteShell ? "BLOQUEADO" : "conforme nuvem",
+                    LocalPolicy.DisableRemoteAccess ? "BLOQUEADO" : "conforme nuvem",
+                    LocalPolicy.RequireConsent ? "BLOQUEADO" : "conforme nuvem",
+                    LocalPolicy.DisableAgentUpdate ? "BLOQUEADA" : "conforme nuvem"));
             }
             _thread = new Thread(Loop);
             _thread.IsBackground = true;
@@ -2613,6 +3667,30 @@ namespace NexusITAM
                 _streamThread.Name = "NexusDeskStreamer";
                 _streamThread.Start();
             }
+        }
+
+        /// <summary>Restos de atualizacao e scripts temporarios (podem conter segredos de comandos).</summary>
+        private static void CleanupMachineWorkDirs()
+        {
+            try
+            {
+                if (Directory.Exists(AgentPaths.UpdateDir))
+                {
+                    foreach (string dir in Directory.GetDirectories(AgentPaths.UpdateDir))
+                    {
+                        if ((DateTime.UtcNow - Directory.GetCreationTimeUtc(dir)).TotalMinutes < 30) continue;
+                        try { Directory.Delete(dir, true); } catch { }
+                    }
+                }
+                if (Directory.Exists(AgentPaths.MachineScriptDir))
+                {
+                    foreach (string file in Directory.GetFiles(AgentPaths.MachineScriptDir, "*.ps1"))
+                    {
+                        try { File.Delete(file); } catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         public void Stop()
@@ -2950,6 +4028,11 @@ namespace NexusITAM
             caps["vaultDesktopSync"] = true;
             caps["multiMonitor"] = RemoteDesktop.MonitorCount;
             caps["clipboardPaste"] = true;
+            caps["relayToken"] = true;
+            caps["deltaFrames"] = true;
+            caps["keyCombos"] = true;
+            caps["verifiedUpdate"] = true;
+            caps["localPolicy"] = LocalPolicy.Snapshot();
             f["capabilities"] = caps;
             f["metrics"] = Telemetry.Metrics();
             f["topProcesses"] = Telemetry.TopProcesses(15);
@@ -3030,9 +4113,15 @@ namespace NexusITAM
 
             _state.MarkExecuted(id);
             string command = Json.Str(cmd, "command");
+            string requestedBy = Json.Str(cmd, "requestedBy");
             DateTime? issued = Json.Time(Json.Str(cmd, "issuedAt"));
             string refusal = null;
-            if (!_policy.CommandsEnabled) refusal = "Comandos remotos desativados pela politica da empresa.";
+            // 1) Politica LOCAL (GPO) - vale acima da nuvem; 2) politica da empresa; 3) validade.
+            if (LocalPolicy.DisableRemoteCommands) refusal = "Comandos remotos bloqueados pela politica local desta maquina (GPO).";
+            else if (Commands.IsShell(type) && LocalPolicy.DisableRemoteShell) refusal = "PowerShell/winget remoto bloqueado pela politica local desta maquina (GPO).";
+            else if (type == "update_agent" && LocalPolicy.DisableAgentUpdate) refusal = "Atualizacao remota bloqueada pela politica local desta maquina (GPO).";
+            else if (!_policy.CommandsEnabled) refusal = "Comandos remotos desativados pela politica da empresa.";
+            else if (!_policy.Allows(type)) refusal = "Tipo de comando '" + type + "' nao liberado na politica da empresa.";
             else if (!issued.HasValue) refusal = "Comando sem hora de emissao do servidor: ignorado.";
             else if ((_cloud.ServerNowUtc - issued.Value).TotalMinutes > CommandMaxAgeMinutes)
                 refusal = string.Format(CultureInfo.InvariantCulture, "Comando expirado: emitido ha {0:0} min (limite {1} min).", (_cloud.ServerNowUtc - issued.Value).TotalMinutes, CommandMaxAgeMinutes);
@@ -3043,11 +4132,22 @@ namespace NexusITAM
             if (refusal != null)
             {
                 AgentLog.Write("Comando {0} ({1}) recusado: {2}", id, type, refusal);
+                EventAudit.Write(EventAudit.CommandRefused, EventLogEntryType.Warning, string.Format(CultureInfo.InvariantCulture,
+                    "Comando remoto RECUSADO.\r\nID: {0}\r\nTipo: {1}\r\nSolicitado por: {2}\r\nMotivo: {3}", id, type, requestedBy, refusal));
                 PublishResult(id, type, command, refusal, 2);
                 return;
             }
 
-            AgentLog.Write("Executando comando {0} ({1}) solicitado por {2}.", id, type, Json.Str(cmd, "requestedBy"));
+            AgentLog.Write("Executando comando {0} ({1}) solicitado por {2}.", id, type, requestedBy);
+            // O log Aplicativo e legivel por qualquer usuario local: script do PowerShell
+            // (pode ter senha) vai so como hash/tamanho; o antivirus inspeciona o script via AMSI.
+            string preview = Commands.IsShell(type) || type == "update_agent"
+                ? "(conteudo omitido: " + command.Length + " caracteres)"
+                : (command.Length > 200 ? command.Substring(0, 200) + "..." : command);
+            EventAudit.Write(EventAudit.CommandExecuted, Commands.IsShell(type) ? EventLogEntryType.Warning : EventLogEntryType.Information,
+                string.Format(CultureInfo.InvariantCulture,
+                    "Comando remoto recebido do console Nexus ITAM.\r\nID: {0}\r\nTipo: {1}\r\nSolicitado por: {2}\r\nSHA-256 do conteudo: {3}\r\nResumo: {4}",
+                    id, type, requestedBy, Crypto.Sha256Hex(command), preview));
             _commandRunning = true;
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -3099,7 +4199,7 @@ namespace NexusITAM
                     else
                     {
                         bool inventory;
-                        output = Commands.Run(type, command, out exit, out inventory);
+                        output = Commands.Run(type, command, _cfg, out exit, out inventory);
                         if (inventory) _forceInventory = true;
                     }
                 }
@@ -3225,12 +4325,16 @@ namespace NexusITAM
         {
             if (_cred == null) return false;
             string relayBase = _cfg.RelayBase();
-            if (string.IsNullOrEmpty(relayBase)) return false;
+            string sessionId = _session.Id;
+            string relayToken = _session.RelayToken;
+            // Sem token emitido pelo console para esta sessao, nao ha relay: segue pelo Firestore.
+            if (string.IsNullOrEmpty(relayBase) || string.IsNullOrEmpty(sessionId) || string.IsNullOrEmpty(relayToken)) return false;
 
             lock (_wsSync)
             {
                 if (_relayWs != null && _relayWs.IsConnected &&
-                    string.Equals(_relayWs.ConnectedBase, relayBase, StringComparison.OrdinalIgnoreCase))
+                    string.Equals(_relayWs.ConnectedBase, relayBase, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_relayWs.ConnectedSession, sessionId, StringComparison.Ordinal))
                 {
                     return true;
                 }
@@ -3243,16 +4347,26 @@ namespace NexusITAM
                 }
 
                 RelayWebSocket ws = new RelayWebSocket();
-                if (ws.Connect(relayBase, _cred.tenantId, _cred.deviceKey, ApplyRelayControl))
+                if (ws.Connect(relayBase, _cred.tenantId, _cred.deviceKey, sessionId, relayToken, ApplyRelayControl))
                 {
                     _relayWs = ws;
                     _session.LastWsPingUtc = DateTime.UtcNow;
+                    // Novo canal: o viewer precisa de um quadro-chave antes de qualquer delta.
+                    RemoteDesktop.ResetRelayEncoder();
+                    _session.ForceKeyframe = true;
                     AgentLog.Write("Canal WebSocket NexusDesk conectado em {0}.", relayBase);
                     return true;
                 }
                 _wsBackoffUntil = DateTime.UtcNow.AddSeconds(5);
                 return false;
             }
+        }
+
+        private Dictionary<string, string> RelayHeaders()
+        {
+            Dictionary<string, string> h = new Dictionary<string, string>();
+            h["X-Relay-Token"] = _session.RelayToken;
+            return h;
         }
 
         private void ApplyQualitySetting(string quality)
@@ -3317,8 +4431,10 @@ namespace NexusITAM
         private void ApplyRelayControl(Dictionary<string, object> control)
         {
             if (control == null || !_session.Active) return;
+            // Controle (mouse/teclado) so da MESMA sessao autorizada. Antes, um controle
+            // sem sessionId era aceito em qualquer sessao ativa.
             string ctrlSession = Json.Str(control, "sessionId");
-            if (!string.IsNullOrEmpty(ctrlSession) && !string.IsNullOrEmpty(_session.Id) && ctrlSession != _session.Id)
+            if (string.IsNullOrEmpty(ctrlSession) || string.IsNullOrEmpty(_session.Id) || ctrlSession != _session.Id)
                 return;
 
             string status = Json.Str(control, "status");
@@ -3326,6 +4442,22 @@ namespace NexusITAM
             {
                 EndSession("ended", "Sessao encerrada pelo tecnico (Relay).");
                 return;
+            }
+            if (control.ContainsKey("deltaFrames"))
+            {
+                bool deltas = Json.Bool(control, "deltaFrames", false);
+                if (deltas != _session.ViewerDeltas)
+                {
+                    _session.ViewerDeltas = deltas;
+                    _session.ForceKeyframe = true;
+                }
+            }
+            long keyframeSeq = Json.Long(control, "keyframeSeq", 0);
+            if (keyframeSeq > _session.KeyframeSeqSeen)
+            {
+                _session.KeyframeSeqSeen = keyframeSeq;
+                _session.ForceKeyframe = true;
+                _streamKick.Set();
             }
             DateTime? seen = Json.Time(Json.Str(control, "viewerSeenAt"));
             if (seen.HasValue && seen.Value > _session.ViewerSeenUtc)
@@ -3357,8 +4489,14 @@ namespace NexusITAM
         {
             if (viewerSeen.HasValue && viewerSeen.Value > _session.ViewerSeenUtc) _session.ViewerSeenUtc = viewerSeen.Value;
             if (rs == null) return;
+            // Relay indicado pelo console so vale se for um host da propria empresa:
+            // antes, quem gravasse este campo desviava tela e teclado para outro servidor.
             string dynamicRelay = Json.Str(rs, "relayBase");
-            if (!string.IsNullOrEmpty(dynamicRelay)) _cfg.SetRuntimeRelayBase(dynamicRelay);
+            if (!string.IsNullOrEmpty(dynamicRelay))
+            {
+                if (TrustedHosts.IsTrustedUrl(_cfg, dynamicRelay, true)) _cfg.SetRuntimeRelayBase(dynamicRelay);
+                else AgentLog.Write("Relay indicado pelo console ignorado (host fora da lista confiavel): {0}", dynamicRelay);
+            }
 
             string status = Json.Str(rs, "status");
             string sessionId = Json.Str(rs, "sessionId");
@@ -3396,10 +4534,20 @@ namespace NexusITAM
                 _relayBackoffUntil = DateTime.MinValue;
                 _session.ViewerSeenUtc = viewerSeen.HasValue ? viewerSeen.Value : DateTime.MinValue;
                 _session.Decided.Add(sessionId);
+                _session.RelayToken = Json.Str(rs, "relayToken");
+                _session.ViewerDeltas = false;
+                _session.KeyframeSeqSeen = 0;
+                _session.ForceKeyframe = true;
+                _session.LastKeyframeAt = DateTime.MinValue;
+                _session.LastCursorX = -2;
+                _session.LastCursorY = -2;
+                RemoteDesktop.ResetRelayEncoder();
 
+                // Politica LOCAL (GPO) primeiro: desliga acesso remoto ou exige consentimento
+                // mesmo que a nuvem libere "sem supervisao".
                 string decision;
-                if (_policy.RemoteAccess == "disabled") decision = "refused_policy";
-                else if (_session.Mode == "unattended" && _policy.RemoteAccess == "unattended") decision = "active";
+                if (LocalPolicy.DisableRemoteAccess || _policy.RemoteAccess == "disabled") decision = "refused_policy";
+                else if (_session.Mode == "unattended" && _policy.RemoteAccess == "unattended" && !LocalPolicy.RequireConsent) decision = "active";
                 else
                 {
                     // O console mostra "aguardando o colaborador" enquanto o dialogo esta aberto.
@@ -3419,6 +4567,13 @@ namespace NexusITAM
                     _session.Dirty = true;
                 }
                 AgentLog.Write("Sessao remota {0} de {1} ({2}, qualidade {3}): {4}.", sessionId, _session.Operator, _session.Mode, _session.Quality, decision);
+                EventAudit.Write(
+                    _session.Active ? EventAudit.SessionStarted : EventAudit.SessionRefused,
+                    _session.Active ? EventLogEntryType.Information : EventLogEntryType.Warning,
+                    string.Format(CultureInfo.InvariantCulture,
+                        "Acesso remoto NexusDesk {0}.\r\nSessao: {1}\r\nOperador: {2}\r\nModo: {3}\r\nUsuario na maquina: {4}",
+                        _session.Active ? "INICIADO" : "nao iniciado (" + decision + ")",
+                        sessionId, _session.Operator, _session.Mode, MachineIdentity.LoggedUser(false)));
                 if (_ui != null) _ui.ShowSession(_session.Active, _session.Operator);
                 _forceHeartbeat = true;
                 if (_session.Active) _streamKick.Set();
@@ -3430,6 +4585,13 @@ namespace NexusITAM
             {
                 EndSession("ended", "Operador da sessao alterado sem nova autorizacao.");
                 return;
+            }
+            string refreshedToken = Json.Str(rs, "relayToken");
+            if (!string.IsNullOrEmpty(refreshedToken) && refreshedToken != _session.RelayToken)
+            {
+                _session.RelayToken = refreshedToken;
+                _wsBackoffUntil = DateTime.MinValue;
+                _relayBackoffUntil = DateTime.MinValue;
             }
             ApplyQualitySetting(Json.Str(rs, "quality"));
             if (rs.ContainsKey("monitorIndex"))
@@ -3449,19 +4611,121 @@ namespace NexusITAM
 
         private void EndSession(string state, string reason)
         {
+            bool wasActive = _session.Active;
             lock (_sync)
             {
                 _session.State = state;
                 _session.Dirty = true;
             }
             CloseRelayWebSocket();
+            _session.RelayToken = "";
+            RemoteDesktop.ResetRelayEncoder();
             AgentLog.Write("Sessao remota {0} encerrada: {1}", _session.Id, reason);
+            if (wasActive)
+            {
+                EventAudit.Write(EventAudit.SessionEnded, EventLogEntryType.Information,
+                    "Acesso remoto NexusDesk encerrado.\r\nSessao: " + _session.Id + "\r\nOperador: " + _session.Operator + "\r\nMotivo: " + reason);
+            }
             if (_ui != null) _ui.ShowSession(false, "");
             _kick.Set();
         }
 
+        /// <summary>
+        /// Relay WS com viewer que compoe deltas: envia quadro-chave quando preciso
+        /// e depois so as regioes alteradas; tela parada = so o cursor (bytes).
+        /// </summary>
+        private void StreamRelayDelta(DateTime now)
+        {
+            RelayWebSocket ws = _relayWs;
+            if (ws == null || !ws.IsConnected) return;
+
+            bool forceKey = _session.ForceKeyframe || _session.LastKeyframeAt == DateTime.MinValue ||
+                (now - _session.LastKeyframeAt).TotalSeconds >= 12;
+            bool refine = !forceKey && _session.LastMotionUtc != DateTime.MinValue &&
+                (now - _session.LastMotionUtc).TotalMilliseconds >= 180;
+
+            bool unchanged, isKey;
+            double cx, cy;
+            Dictionary<string, object> frame = RemoteDesktop.CaptureRelay(
+                _session.Quality, _session.Id, _session.MonitorIndex, refine, forceKey,
+                out unchanged, out isKey, out cx, out cy);
+            if (!_session.Active) return;
+
+            if (frame == null)
+            {
+                if (_session.UnchangedSince == DateTime.MinValue) _session.UnchangedSince = now;
+                bool cursorMoved = Math.Abs(cx - _session.LastCursorX) > 0.0004 || Math.Abs(cy - _session.LastCursorY) > 0.0004;
+                int sentMs;
+                if (cursorMoved && (now - _session.LastCursorSentAt).TotalMilliseconds >= 15)
+                {
+                    Dictionary<string, object> cursor = new Dictionary<string, object>();
+                    cursor["action"] = "remote.cursor";
+                    cursor["x"] = cx;
+                    cursor["y"] = cy;
+                    cursor["visible"] = cx >= 0 && cy >= 0;
+                    if (ws.SendText(Json.Serializer.Serialize(cursor), out sentMs))
+                    {
+                        _session.LastCursorX = cx;
+                        _session.LastCursorY = cy;
+                        _session.LastCursorSentAt = now;
+                        _session.LastWsPingUtc = now;
+                        _session.UnchangedSince = DateTime.MinValue;
+                    }
+                }
+                else if ((now - _session.LastWsPingUtc).TotalSeconds >= 12)
+                {
+                    _session.LastWsPingUtc = now;
+                    ws.SendPing();
+                }
+                return;
+            }
+
+            Dictionary<string, object> envelope = new Dictionary<string, object>();
+            envelope["action"] = "remote.frame";
+            envelope["deviceKey"] = _cred.deviceKey;
+            envelope["sessionId"] = _session.Id;
+            envelope["ackInputSeq"] = _session.LastSeq;
+            envelope["frame"] = frame;
+            envelope["remoteState"] = SessionStateFields();
+
+            int sendMs;
+            if (!ws.SendText(Json.Serializer.Serialize(envelope), out sendMs))
+            {
+                // O quadro nao chegou: a base dos proximos deltas se perdeu.
+                RemoteDesktop.ResetRelayEncoder();
+                _session.ForceKeyframe = true;
+                _wsBackoffUntil = DateTime.UtcNow.AddSeconds(2);
+                CloseRelayWebSocket();
+                return;
+            }
+
+            _session.UnchangedSince = DateTime.MinValue;
+            _session.LastSendMs = sendMs;
+            _session.LastWsPingUtc = now;
+            _session.LastFrameAt = now;
+            _session.LastCursorX = cx;
+            _session.LastCursorY = cy;
+            if (!Json.Bool(frame, "sharp", false)) _session.LastMotionUtc = now;
+            if (isKey)
+            {
+                _session.LastKeyframeAt = now;
+                _session.ForceKeyframe = false;
+                // Firestore so recebe quadro completo (contingencia e miniatura no console).
+                if (!_session.FrameVisible || (DateTime.UtcNow - _lastFirestoreFrameAt).TotalMilliseconds >= 6000)
+                {
+                    WriteFirestoreSnapshotAsync(frame, true);
+                }
+            }
+        }
+
         private int TargetFrameIntervalMs(bool relayActive, bool wsConnected)
         {
+            // Tela parada ha mais de 1,5 s: captura a ~11 FPS (entrada do tecnico acorda na hora).
+            if (wsConnected && _session.UnchangedSince != DateTime.MinValue &&
+                (DateTime.UtcNow - _session.UnchangedSince).TotalMilliseconds > 1500)
+            {
+                return 90;
+            }
             if (wsConnected)
             {
                 int targetFps = Math.Max(15, Math.Min(60, _session.TargetFps > 0 ? _session.TargetFps : 45));
@@ -3585,6 +4849,16 @@ namespace NexusITAM
             wsConnected = EnsureRelayWebSocket();
             if (wsConnected) relayActive = true;
 
+            // Viewer atual + relay WS: quadro-chave e depois so as regioes que mudaram.
+            if (wsConnected && _session.ViewerDeltas)
+            {
+                StreamRelayDelta(now);
+                return;
+            }
+            // Sem token desta sessao o relay recusaria: vai direto pelo Firestore.
+            bool relayAllowed = !string.IsNullOrEmpty(_session.RelayToken);
+            if (!relayAllowed) relayActive = false;
+
             string currentQuality = _session.Quality;
             string currentSessionId = _session.Id;
             int currentMonitor = _session.MonitorIndex;
@@ -3624,7 +4898,7 @@ namespace NexusITAM
                     return;
                 }
 
-                if (DateTime.UtcNow >= _relayBackoffUntil && (now - _session.LastRelayControlPoll).TotalMilliseconds >= 95)
+                if (relayAllowed && DateTime.UtcNow >= _relayBackoffUntil && (now - _session.LastRelayControlPoll).TotalMilliseconds >= 95)
                 {
                     _session.LastRelayControlPoll = now;
                     try
@@ -3642,7 +4916,8 @@ namespace NexusITAM
                             Json.Serializer.Serialize(pollPayload),
                             "application/json; charset=utf-8",
                             null,
-                            1800
+                            1800,
+                            RelayHeaders()
                         );
                         if (pr.Status >= 200 && pr.Status < 300)
                         {
@@ -3707,7 +4982,7 @@ namespace NexusITAM
                 }
             }
 
-            if (!relaySent && DateTime.UtcNow >= _relayBackoffUntil)
+            if (!relaySent && relayAllowed && DateTime.UtcNow >= _relayBackoffUntil)
             {
                 try
                 {
@@ -3726,7 +5001,8 @@ namespace NexusITAM
                         Json.Serializer.Serialize(relayPayload),
                         "application/json; charset=utf-8",
                         null,
-                        2500
+                        2500,
+                        RelayHeaders()
                     );
                     httpSw.Stop();
                     if (rr.Status >= 200 && rr.Status < 300)
@@ -3832,11 +5108,19 @@ namespace NexusITAM
 
         private Dictionary<string, object> CollectWithScript()
         {
+            // Como SYSTEM, o coletor precisa ser de SYSTEM/Administradores: um .ps1
+            // gravavel por usuario comum seria escalada de privilegio.
+            string untrusted;
+            if (_isService && !TrustedFile.IsAdminControlled(AgentPaths.CollectorScript, out untrusted))
+            {
+                AgentLog.Write("Coletor ignorado (nao e de SYSTEM/Administradores: {0}); usando coleta basica.", untrusted);
+                return null;
+            }
             string output = Path.Combine(Path.GetTempPath(), "nexus-inventory-" + Guid.NewGuid().ToString("N") + ".json");
             try
             {
                 int exit;
-                string log = PowerShell.RunArgs("-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + AgentPaths.CollectorScript + "\" -OutFile \"" + output + "\"", 300000, out exit);
+                string log = PowerShell.RunArgs("-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File \"" + AgentPaths.CollectorScript + "\" -OutFile \"" + output + "\"", 300000, out exit);
                 if (exit != 0 || !File.Exists(output))
                 {
                     AgentLog.Write("Coletor terminou com codigo {0}: {1}", exit, Http.Brief(log));
@@ -3964,10 +5248,10 @@ namespace NexusITAM
                     else if (string.Equals(k, "token", StringComparison.OrdinalIgnoreCase)) token = v.Trim();
                 }
                 if (string.IsNullOrEmpty(apiBase)) apiBase = AgentInfo.DefaultRelayBase;
-                bool safeHost = apiBase.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-                    apiBase.StartsWith("http://localhost", StringComparison.OrdinalIgnoreCase) ||
-                    apiBase.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase);
-                if (!safeHost) return false;
+                // Qualquer site pode abrir um link nexusvault://. So a API da propria
+                // empresa (config.json/instalador) e aceita; antes, qualquer https servia
+                // e o "arquivo" baixado era aberto direto (inclusive .exe).
+                if (!TrustedHosts.IsTrustedUrl(AgentConfig.Load(null), apiBase, true)) return false;
                 if (!TokenPattern.IsMatch(token)) return false;
                 return true;
             }
@@ -4194,9 +5478,25 @@ namespace NexusITAM
         {
             string clean = string.IsNullOrEmpty(name) ? "arquivo.bin" : name.Trim();
             foreach (char c in Path.GetInvalidFileNameChars()) clean = clean.Replace(c, '_');
-            clean = clean.Replace("..", "_");
+            clean = clean.Replace("..", "_").TrimEnd('.', ' ');
             if (string.IsNullOrEmpty(clean)) clean = "arquivo.bin";
             return clean;
+        }
+
+        // Edicao sincronizada e para DOCUMENTOS. O arquivo e aberto pelo programa
+        // padrao do Windows: executavel, script, atalho ou instalador nunca.
+        private static readonly HashSet<string> EditableExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".xlsx", ".xlsm", ".xlsb", ".xls", ".xltx", ".csv", ".ods",
+            ".docx", ".docm", ".doc", ".dotx", ".odt", ".rtf", ".txt", ".md",
+            ".pptx", ".pptm", ".ppt", ".odp", ".pdf", ".xml", ".json",
+            ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".vsdx", ".dwg", ".dxf"
+        };
+
+        public static bool IsEditableDocument(string fileName)
+        {
+            string ext = Path.GetExtension(fileName ?? "");
+            return !string.IsNullOrEmpty(ext) && EditableExtensions.Contains(ext);
         }
 
         private void StartEditJob(string apiBase, string token)
@@ -4213,6 +5513,13 @@ namespace NexusITAM
                 }
             }
 
+            // A fila (vault-inbox) fica no perfil do usuario: confere de novo o host.
+            if (!TrustedHosts.IsTrustedUrl(AgentConfig.Load(null), apiBase, true))
+            {
+                AgentLog.Write("VaultSync recusado: API fora dos hosts da empresa ({0}).", apiBase);
+                EventAudit.Write(EventAudit.VaultRefused, EventLogEntryType.Warning, "Abertura nexusvault:// recusada: API fora dos hosts da empresa (" + apiBase + ").");
+                return;
+            }
             string baseUrl = apiBase.TrimEnd('/') + "/api/v1/storage/desktop-sessions/" + Uri.EscapeDataString(token);
             HttpResult metaRes = Http.Send("GET", baseUrl + "/status", null, null, null, 20000);
             if (metaRes.Status != 200)
@@ -4226,6 +5533,16 @@ namespace NexusITAM
             Dictionary<string, object> meta = Json.ParseObject(metaRes.Body);
             string fileName = SanitizeFileName(Json.Str(meta, "fileName"));
             int currentVersion = (int)Json.Long(meta, "currentVersion", 1);
+            if (!IsEditableDocument(fileName))
+            {
+                AgentLog.Write("VaultSync recusado: tipo de arquivo nao editavel ({0}).", fileName);
+                EventAudit.Write(EventAudit.VaultRefused, EventLogEntryType.Warning, "Abertura nexusvault:// recusada: tipo de arquivo bloqueado (" + fileName + ").");
+                if (_ui != null)
+                {
+                    _ui.ShowVaultBalloon("Nexus Vault Auto-Sync", "Por seguranca, so documentos (Excel, Word, PDF...) abrem pela edicao sincronizada. '" + fileName + "' foi bloqueado.", ToolTipIcon.Warning);
+                }
+                return;
+            }
 
             int dlStatus;
             string dlErr;
@@ -4708,7 +6025,13 @@ namespace NexusITAM
                     return 4;
                 }
                 string scriptBeside = Path.Combine(Path.GetDirectoryName(current), "NexusAgent.ps1");
-                if (File.Exists(scriptBeside)) File.Copy(scriptBeside, AgentPaths.CollectorScript, true);
+                if (File.Exists(scriptBeside))
+                {
+                    File.Copy(scriptBeside, AgentPaths.CollectorScript, true);
+                    // O administrador escolheu instalar este pacote: tira a marca "baixado da
+                    // internet" da copia (o coletor roda com RemoteSigned, sem "Bypass").
+                    NativeMethods.DeleteFile(AgentPaths.CollectorScript + ":Zone.Identifier");
+                }
             }
 
             int enrolled = Enroll(cfg, out error);
@@ -4717,8 +6040,15 @@ namespace NexusITAM
             // Pasta da maquina: so SYSTEM/Administradores alteram; usuarios leem
             // (a bandeja usa a credencial). Logs: usuarios gravam.
             Tool(Sys("icacls.exe"), "\"" + AgentPaths.MachineDir + "\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX");
+            // Arquivo deixado antes da instalacao por um usuario comum (ex.: um
+            // NexusAgent.ps1 para o servico rodar como SYSTEM) perde dono e permissoes.
+            Tool(Sys("icacls.exe"), "\"" + AgentPaths.MachineDir + "\" /setowner *S-1-5-32-544 /T /C /Q");
+            Tool(Sys("icacls.exe"), "\"" + Path.Combine(AgentPaths.MachineDir, "*") + "\" /reset /T /C /Q");
             Directory.CreateDirectory(Path.Combine(AgentPaths.MachineDir, "logs"));
             Tool(Sys("icacls.exe"), "\"" + Path.Combine(AgentPaths.MachineDir, "logs") + "\" /grant *S-1-5-32-545:(OI)(CI)M");
+            TrustedFile.EnsurePrivateDir(AgentPaths.MachineScriptDir);
+            TrustedFile.EnsurePrivateDir(AgentPaths.UpdateDir);
+            EventAudit.EnsureSource();
 
             string binPath = "\"\\\"" + target + "\\\" --service\"";
             string output;
@@ -4780,7 +6110,44 @@ namespace NexusITAM
             }
         }
 
-        private static void KillOthers()
+        internal static bool StopServiceAndWait(int timeoutMs)
+        {
+            try
+            {
+                using (ServiceController sc = new ServiceController(AgentInfo.ServiceName))
+                {
+                    if (sc.Status != ServiceControllerStatus.Stopped && sc.Status != ServiceControllerStatus.StopPending) sc.Stop();
+                    sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromMilliseconds(timeoutMs));
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Parar servico: {0}", ex.Message);
+                return false;
+            }
+        }
+
+        internal static bool StartServiceAndWait(int timeoutMs)
+        {
+            try
+            {
+                using (ServiceController sc = new ServiceController(AgentInfo.ServiceName))
+                {
+                    if (sc.Status != ServiceControllerStatus.Running && sc.Status != ServiceControllerStatus.StartPending) sc.Start();
+                    sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromMilliseconds(timeoutMs));
+                    sc.Refresh();
+                    return sc.Status == ServiceControllerStatus.Running;
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Iniciar servico: {0}", ex.Message);
+                return false;
+            }
+        }
+
+        internal static void KillOthers()
         {
             int self = Process.GetCurrentProcess().Id;
             foreach (Process p in Process.GetProcessesByName("NexusAgent"))
@@ -4861,7 +6228,7 @@ namespace NexusITAM
         protected override void OnStart(string[] args)
         {
             AgentPaths.DataDir = AgentPaths.MachineDir;
-            _engine = new AgentEngine(true, AgentConfig.Load(null), null);
+            _engine = new AgentEngine(true, AgentConfig.Load(null).HardenForService(), null);
             _engine.Start();
         }
 
@@ -5654,6 +7021,15 @@ namespace NexusITAM
                 engine.Start();
                 Thread.Sleep(Timeout.Infinite);
                 return 0;
+            }
+
+            // Executavel NOVO de uma atualizacao verificada (lancado pelo servico, como SYSTEM).
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (!string.Equals(args[i], "--apply-update", StringComparison.OrdinalIgnoreCase)) continue;
+                AgentLog.Init("update");
+                AgentPaths.DataDir = AgentPaths.MachineDir;
+                return AgentUpdater.Apply(i + 1 < args.Length ? args[i + 1] : "");
             }
 
             if (Has(args, "--install") || Has(args, "--enroll"))

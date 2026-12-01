@@ -546,7 +546,7 @@ describe('agente: comandos e acesso remoto (agentControl)', () => {
       tenantId: 'acme',
       deviceKey: 'dev01',
       updatedAt: serverTimestamp(),
-      pendingCommand: { id, type: 'powershell', command: 'ipconfig', requestedByUid: by, issuedAt: serverTimestamp(), ...cmd },
+      pendingCommand: { id, type: 'msgbox', command: 'Reinicie ao final do dia', requestedByUid: by, issuedAt: serverTimestamp(), ...cmd },
     }, { merge: true });
     return batch.commit();
   };
@@ -588,6 +588,21 @@ describe('agente: comandos e acesso remoto (agentControl)', () => {
     await assertFails(sendCommand('op1'));
     await assertFails(sendCommand('betaOwner'));
     await assertFails(sendCommand('master'));
+  });
+
+  it('codigo como SYSTEM (PowerShell, atualizacao, winget) so owner/admin envia', async () => {
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-ps-m', type: 'powershell', command: 'ipconfig' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-up-m', type: 'update_agent', command: '{}' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-wg-m', type: 'install_winget', command: 'Google.Chrome' } }));
+    await assertSucceeds(sendCommand('admin1', { cmd: { id: 'cmd-ps-a', type: 'powershell', command: 'ipconfig' } }));
+  });
+
+  it('tipo desconhecido ou fora da lista da politica da empresa nao passa', async () => {
+    await assertFails(sendCommand('admin1', { cmd: { id: 'cmd-x', type: 'download_and_run' } }));
+    await seedPolicy({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 120, allowedCommands: ['lock_screen', 'force_inventory'] });
+    await assertFails(sendCommand('admin1', { cmd: { id: 'cmd-ps-pol', type: 'powershell', command: 'ipconfig' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-msg-pol', type: 'msgbox' } }));
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-lock-pol', type: 'lock_screen', command: '' } }));
   });
 
   it('sessao com consentimento e o padrao; sem supervisao so se a empresa liberar', async () => {
@@ -649,6 +664,13 @@ describe('agente: politica e trilha de acessos', () => {
     await assertFails(setDoc(doc(as('master'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'master' })));
     await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', remoteAccess: 'sempre' })));
     await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', heartbeatSeconds: 5 })));
+  });
+
+  it('lista de comandos permitidos: so tipos conhecidos', async () => {
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: ['msgbox', 'lock_screen'] })));
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: [] })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: ['msgbox', 'download_and_run'] })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: 'msgbox' })));
   });
 
   it('maquinas da empresa leem a politica; de outra empresa nao', async () => {

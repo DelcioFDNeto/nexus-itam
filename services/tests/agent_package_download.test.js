@@ -80,7 +80,7 @@ describe('Pacote Pré-Configurado do Agente (/api/v1/agent/package)', () => {
     expect(okRes.status).toBe(200);
     const saved = await okRes.json();
     expect(saved.configured).toBe(true);
-    expect(saved.agentVersion).toBe('3.5.0');
+    expect(saved.agentVersion).toBe('3.6.0');
 
     const statusRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/agent-config/status`, {
       headers: { authorization: `Bearer ${colabToken}` },
@@ -122,5 +122,61 @@ describe('Pacote Pré-Configurado do Agente (/api/v1/agent/package)', () => {
       headers: { authorization: `Bearer ${colabToken}` },
     });
     expect(otherRes.status).toBe(403);
+  });
+
+  it('libera GET /api/v1/agent/config (JSON e download) para o colaborador com config do tenant e ativo em custódia', async () => {
+    const jsonRes = await fetch(`${cluster.gatewayUrl}/api/v1/agent/config`, {
+      headers: { authorization: `Bearer ${colabToken}` },
+    });
+    expect(jsonRes.status).toBe(200);
+    const body = await jsonRes.json();
+    expect(body.configured).toBe(true);
+    expect(body.config.tenantId).toBe('tenant-ap3htf6');
+    expect(body.config.agentToken).toBe('agt_tenant_real_token_2026');
+    expect(body.config.patrimony).toMatch(/^SHL-/);
+
+    const dlRes = await fetch(`${cluster.gatewayUrl}/api/v1/agent/config?download=1`, {
+      headers: { authorization: `Bearer ${colabToken}` },
+    });
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get('content-disposition')).toContain('config.json');
+    const parsedDl = JSON.parse(await dlRes.text());
+    expect(parsedDl.tenantId).toBe('tenant-ap3htf6');
+    expect(parsedDl.agentToken).toBe('agt_tenant_real_token_2026');
+
+    const forbidden = await fetch(`${cluster.gatewayUrl}/api/v1/agent/config?patrimony=SHL-OUTRO-999`, {
+      headers: { authorization: `Bearer ${colabToken}` },
+    });
+    expect(forbidden.status).toBe(403);
+  });
+
+  it('suporta rememberMe no POST /api/v1/auth/login estendendo o JWT para 30 dias', async () => {
+    const resRemember = await fetch(`${cluster.gatewayUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'ti@shineraybysabel.com.br',
+        password: 'Shineray@2026!',
+        rememberMe: true,
+      }),
+    });
+    expect(resRemember.status).toBe(200);
+    const bodyRemember = await resRemember.json();
+    expect(bodyRemember.rememberMe).toBe(true);
+    expect(bodyRemember.expiresIn).toBe(30 * 24 * 3600);
+
+    const resSession = await fetch(`${cluster.gatewayUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'ti@shineraybysabel.com.br',
+        password: 'Shineray@2026!',
+        rememberMe: false,
+      }),
+    });
+    expect(resSession.status).toBe(200);
+    const bodySession = await resSession.json();
+    expect(bodySession.rememberMe).toBe(false);
+    expect(bodySession.expiresIn).toBe(8 * 3600);
   });
 });

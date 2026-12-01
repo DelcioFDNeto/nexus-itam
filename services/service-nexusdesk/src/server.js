@@ -12,14 +12,27 @@ import websocket from '@fastify/websocket';
 import { pathToFileURL } from 'node:url';
 import { authRepo, canonicalTenantId, checkDbHealth, initDatabase, storageRepo, telemetryRepo } from '../../shared/db.js';
 import {
+  RELAY_DEVICE_KEY_RE,
+  RELAY_SESSION_ID_RE,
   isZeroKnowledgeRestricted,
   requireRoles,
   sanitizeText,
   signInternalEvent,
+  signRelayToken,
   verifyGatewayOrJwt,
   verifyInternalEvent,
   verifyJwt,
+  verifyRelayToken,
 } from '../../shared/security.js';
+
+// Papéis que podem ver a tela e comandar sessões NexusDesk (espelha
+// /api/v1/telemetry/remote-control). Colaborador, viewer e member não recebem
+// frames de tela nem controles de mouse/teclado de nenhuma máquina.
+const REMOTE_ROLES = ['owner', 'admin', 'manager', 'operator'];
+
+function relayTokenFrom(request) {
+  return String(request.headers['x-relay-token'] || '').trim();
+}
 import {
   canAccessLevelPerform,
   resolveEffectiveNodeAccess,
@@ -289,6 +302,9 @@ export async function buildNexusDeskService(opts = {}) {
     if (payload.touchMode) {
       existing.touchMode = sanitizeText(payload.touchMode, 32);
     }
+    // Viewer que sabe compor deltas por região; pedido de quadro-chave (delta sem base)
+    if (payload.deltaFrames !== undefined) existing.deltaFrames = Boolean(payload.deltaFrames);
+    if (payload.requestKeyframe) existing.keyframeSeq = (Number(existing.keyframeSeq) || 0) + 1;
     existing.viewerSeenAt = new Date().toISOString();
     existing.updatedAt = Date.now();
 
@@ -316,6 +332,18 @@ export async function buildNexusDeskService(opts = {}) {
     return existing;
   }
 
+  // Estado que o agente (já autenticado pelo token de relay da sessão) enxerga.
+  // Uma sessão mais nova aberta pelo console nunca é sobrescrita por um agente
+  // ainda preso à sessão antiga: ele recebe "ended" e encerra.
+  function stateForAgentFrame(cleanTenant, deviceKey, sessionId, hints = {}) {
+    const current = remoteSessions.get(`${cleanTenant}_${deviceKey}`);
+    if (current && current.sessionId === sessionId) return current;
+    if (current && current.sessionId && !['closed', 'ended'].includes(current.status)) {
+      return { ...current, sessionId, status: 'ended', inputEvents: [] };
+    }
+    return upsertRemoteControlState(cleanTenant, { deviceKey, sessionId, status: 'active', ...hints });
+  }
+
   function addClientToRoom(tenantId, session) {
     const cleanTenant = canonicalTenantId(tenantId);
     if (!tenantRooms.has(cleanTenant)) {
@@ -341,31 +369,27 @@ export async function buildNexusDeskService(opts = {}) {
     const serialized = JSON.stringify(envelope);
     let delivered = 0;
 
+    const isRemoteEvent = eventName.startsWith('remote.');
+    const eventSessionId = String(envelope?.data?.sessionId || '');
+
     for (const peer of room) {
       if (excludeSocket && peer.socket === excludeSocket) continue;
 
-      // Sandbox estrito para conexões M2M do NexusAgent: nunca recebem frames de vídeo ou eventos de domínio,
-      // apenas sinais/controles endereçados especificamente ao seu próprio deviceKey.
-      if (peer.role === 'agent' || peer.clientType === 'nexusdesk-agent') {
-        if (eventName !== 'remote.control' && eventName !== 'remote.signal') {
+      // Sandbox estrito das conexões de máquina: o NexusAgent da sessão só recebe
+      // remote.control do PRÓPRIO deviceKey e da PRÓPRIA sessão. Scripts com
+      // X-Agent-Token não recebem nada do tenant (nem frames, nem eventos de domínio).
+      if (peer.role === 'agent') {
+        if (peer.clientType !== 'nexusdesk-agent' || eventName !== 'remote.control') continue;
+        if (!eventDeviceKey || peer.deviceKey !== eventDeviceKey) continue;
+        if (peer.sessionId && eventSessionId !== peer.sessionId) continue;
+      } else if (isRemoteEvent) {
+        // Tela e controle remoto: só operadores autorizados, e frames só para
+        // quem está assistindo exatamente aquela máquina.
+        if (!REMOTE_ROLES.includes(peer.role)) continue;
+        const isScreenEvent = eventName === 'remote.frame' || eventName === 'remote.cursor';
+        if (isScreenEvent && (!peer.watchDeviceKey || peer.watchDeviceKey !== eventDeviceKey)) {
           continue;
         }
-        if (peer.deviceKey && eventDeviceKey && peer.deviceKey !== eventDeviceKey) {
-          continue;
-        }
-      } else if (peer.clientType === 'agent' && eventName === 'remote.frame') {
-        // Outros agentes autenticados por token nunca precisam receber quadros JPEG de tela
-        continue;
-      }
-
-      // Viewers dedicados a um dispositivo específico só recebem quadros daquele dispositivo
-      if (
-        eventName === 'remote.frame' &&
-        peer.watchDeviceKey &&
-        eventDeviceKey &&
-        peer.watchDeviceKey !== eventDeviceKey
-      ) {
-        continue;
       }
 
       if (
@@ -604,26 +628,22 @@ export async function buildNexusDeskService(opts = {}) {
   // ---------------------------------------------------------------------------
   // Relay de Alta Velocidade NexusDesk (Frames + Input/Qualidade em Memória)
   // ---------------------------------------------------------------------------
+  // Controle da sessão remota pelo console: SEMPRE com operador autenticado.
+  // (Antes aceitava qualquer chamada com tenantId + um sessionId no formato
+  // "rem-*": qualquer pessoa na internet injetava mouse/teclado nas máquinas.)
   app.post('/api/v1/telemetry/remote-control', async (request, reply) => {
     const body = request.body || {};
-    let resolvedTenantId = '';
-    if (request.headers['x-gateway-signature'] || request.headers.authorization) {
-      const user = verifyGatewayOrJwt(request);
-      requireRoles(user, ['owner', 'admin', 'manager', 'operator']);
-      resolvedTenantId = canonicalTenantId(user.tenantId);
-    } else {
-      const claimedTenant = canonicalTenantId(
-        sanitizeText(body.tenantId || request.headers['x-tenant-id'] || '', 64),
-      );
-      const sessionId = sanitizeText(body.sessionId || '', 120);
-      if (!claimedTenant || !sessionId || !/^(rem|ses)-[A-Za-z0-9-]+$/.test(sessionId)) {
-        return reply.code(401).send({
-          error: 'UNAUTHORIZED',
-          message: 'Sessão remota ou token de autenticação obrigatório.',
-        });
-      }
-      resolvedTenantId = claimedTenant;
+    let user;
+    try {
+      user = verifyGatewayOrJwt(request);
+    } catch (err) {
+      return reply.code(401).send({
+        error: 'UNAUTHORIZED',
+        message: err.message || 'Operador autenticado obrigatório para controlar a sessão remota.',
+      });
     }
+    requireRoles(user, REMOTE_ROLES);
+    const resolvedTenantId = canonicalTenantId(user.tenantId);
 
     const state = upsertRemoteControlState(resolvedTenantId, body);
     if (!state) {
@@ -639,7 +659,19 @@ export async function buildNexusDeskService(opts = {}) {
       timestamp: new Date().toISOString(),
       data: state,
     });
-    return { accepted: true, delivered, control: state };
+
+    // Token de relay da sessão: o console grava em /agentControl e só a máquina
+    // matriculada (e a gestão) consegue ler. Sem ele o agente não entra no relay.
+    let relayToken;
+    const openSession = state.sessionId && !['closed', 'ended'].includes(state.status);
+    if (openSession && RELAY_DEVICE_KEY_RE.test(state.deviceKey) && RELAY_SESSION_ID_RE.test(state.sessionId)) {
+      relayToken = signRelayToken({
+        tenantId: resolvedTenantId,
+        deviceKey: state.deviceKey,
+        sessionId: state.sessionId,
+      });
+    }
+    return { accepted: true, delivered, control: state, relayToken };
   });
 
   app.post('/api/v1/telemetry/remote-frame', async (request, reply) => {
@@ -650,30 +682,29 @@ export async function buildNexusDeskService(opts = {}) {
     const deviceKey = sanitizeText(body.deviceKey || '', 120);
     const sessionId = sanitizeText(body.sessionId || body.frame?.sessionId || '', 120);
 
-    if (!claimedTenant || !deviceKey || !sessionId || !/^(rem|ses)-[A-Za-z0-9-]+$/.test(sessionId)) {
+    if (!claimedTenant || !RELAY_DEVICE_KEY_RE.test(deviceKey) || !RELAY_SESSION_ID_RE.test(sessionId)) {
       return reply.code(400).send({
         error: 'INVALID_FRAME_ENVELOPE',
         message: 'tenantId, deviceKey e sessionId ativo são obrigatórios.',
       });
     }
-
-    const key = `${claimedTenant}_${deviceKey}`;
-    let state = remoteSessions.get(key);
-    if (!state || state.sessionId !== sessionId) {
-      state = upsertRemoteControlState(claimedTenant, {
-        deviceKey,
-        sessionId,
-        status: 'active',
-        quality: body.frame?.quality || body.quality || 'balanced',
+    if (!verifyRelayToken(relayTokenFrom(request), { tenantId: claimedTenant, deviceKey, sessionId })) {
+      return reply.code(401).send({
+        error: 'RELAY_TOKEN_INVALID',
+        message: 'Token de relay ausente, expirado ou de outra sessão.',
       });
     }
+
+    const state = stateForAgentFrame(claimedTenant, deviceKey, sessionId, {
+      quality: body.frame?.quality || body.quality || 'balanced',
+    });
 
     const ackSeq = Number(body.ackInputSeq || body.remoteState?.lastInputSeq || 0);
     if (ackSeq > 0 && Array.isArray(state.inputEvents) && state.inputEvents.length > 0) {
       state.inputEvents = state.inputEvents.filter((ev) => Number(ev.seq) > ackSeq);
     }
 
-    const delivered = body.frame
+    const delivered = body.frame && !['closed', 'ended'].includes(state.status)
       ? broadcastToTenant(claimedTenant, {
           protocol: 'nexusdesk-ws/3.0',
           event: 'remote.frame',
@@ -698,6 +729,8 @@ export async function buildNexusDeskService(opts = {}) {
         quality: state.quality,
         targetFps: state.targetFps || 45,
         monitorIndex: state.monitorIndex ?? 0,
+        deltaFrames: Boolean(state.deltaFrames),
+        keyframeSeq: Number(state.keyframeSeq) || 0,
         viewerSeenAt: state.viewerSeenAt,
         inputEvents: state.inputEvents || [],
       },
@@ -721,8 +754,36 @@ export async function buildNexusDeskService(opts = {}) {
       const agentToken = request.headers['x-agent-token'] || request.query?.agentToken;
       const claimedTenant = request.headers['x-tenant-id'] || request.query?.tenantId;
       const queryDeviceKey = sanitizeText(request.query?.deviceKey || '', 120);
+      const querySessionId = sanitizeText(request.query?.sessionId || '', 120);
+      const requestedClient = sanitizeText(request.query?.client || '', 40);
 
-      if (agentToken && claimedTenant) {
+      if (requestedClient === 'nexusdesk-agent') {
+        // NexusAgent.exe da sessão remota: só entra com o token de relay que o
+        // console (operador autenticado) emitiu para ESTA máquina e ESTA sessão.
+        const cleanTenant = canonicalTenantId(sanitizeText(String(claimedTenant || ''), 64));
+        if (
+          !cleanTenant ||
+          !verifyRelayToken(relayTokenFrom(request), {
+            tenantId: cleanTenant,
+            deviceKey: queryDeviceKey,
+            sessionId: querySessionId,
+          })
+        ) {
+          throw new Error('Token de relay NexusDesk ausente, expirado ou de outra sessão.');
+        }
+        session = {
+          socket,
+          tenantId: cleanTenant,
+          userEmail: `agent-${queryDeviceKey}@nexusdesk`,
+          role: 'agent',
+          clientType: 'nexusdesk-agent',
+          deviceKey: queryDeviceKey,
+          sessionId: querySessionId,
+          connectedAt: new Date().toISOString(),
+        };
+      } else if (agentToken && claimedTenant) {
+        // Scripts de coleta (X-Agent-Token): só telemetria da própria máquina.
+        // Antes entravam como 'operator' e podiam comandar qualquer sessão do tenant.
         const ok = await authRepo.verifyTenantAgentToken(String(claimedTenant), String(agentToken));
         if (!ok) {
           socket.send(JSON.stringify({ event: 'error', message: 'Token de agente inválido.' }));
@@ -733,27 +794,13 @@ export async function buildNexusDeskService(opts = {}) {
           socket,
           tenantId: canonicalTenantId(String(claimedTenant)),
           userEmail: `agent@${claimedTenant}`,
-          role: 'operator',
-          clientType: 'agent',
-          deviceKey: queryDeviceKey || null,
-          connectedAt: new Date().toISOString(),
-        };
-      } else if (
-        claimedTenant &&
-        request.query?.client === 'nexusdesk-agent' &&
-        /^[A-Za-z0-9-]{3,120}$/.test(queryDeviceKey)
-      ) {
-        // Canal WebSocket dedicado e isolado para NexusAgent.exe matriculado (sem expor agentToken em disco)
-        session = {
-          socket,
-          tenantId: canonicalTenantId(String(claimedTenant)),
-          userEmail: `agent-${queryDeviceKey}@nexusdesk`,
           role: 'agent',
-          clientType: 'nexusdesk-agent',
-          deviceKey: queryDeviceKey,
+          clientType: 'agent',
+          deviceKey: RELAY_DEVICE_KEY_RE.test(queryDeviceKey) ? queryDeviceKey : null,
           connectedAt: new Date().toISOString(),
         };
-      } else if (queryToken || authHeader) {
+      } else {
+        // Console e Portal: JWT obrigatório. Não existe mais viewer anônimo.
         const claims = verifyJwt(queryToken || authHeader || '');
         session = {
           socket,
@@ -762,30 +809,10 @@ export async function buildNexusDeskService(opts = {}) {
           userName: claims.name || claims.email,
           role: claims.role,
           department: claims.department || 'Geral',
-          clientType: request.query?.client || 'web-console',
-          watchDeviceKey: queryDeviceKey || null,
+          clientType: requestedClient && requestedClient !== 'agent' ? requestedClient : 'web-console',
+          watchDeviceKey: RELAY_DEVICE_KEY_RE.test(queryDeviceKey) ? queryDeviceKey : null,
           connectedAt: new Date().toISOString(),
           sheetAccessMap: new Map(),
-        };
-      } else if (claimedTenant && request.query?.client === 'nexusdesk-viewer') {
-        session = {
-          socket,
-          tenantId: canonicalTenantId(String(claimedTenant)),
-          userEmail: 'viewer@nexusdesk',
-          role: 'operator',
-          clientType: 'nexusdesk-viewer',
-          watchDeviceKey: queryDeviceKey || null,
-          connectedAt: new Date().toISOString(),
-        };
-      } else {
-        const claims = verifyJwt('');
-        session = {
-          socket,
-          tenantId: canonicalTenantId(claims.tenantId),
-          userEmail: claims.email,
-          role: claims.role,
-          clientType: request.query?.client || 'web-console',
-          connectedAt: new Date().toISOString(),
         };
       }
     } catch (err) {
@@ -834,17 +861,20 @@ export async function buildNexusDeskService(opts = {}) {
 
         // Streaming direto de telemetria via WebSocket (sem overhead HTTP REST!)
         if (action === 'telemetry.push') {
-          if (session.role === 'collaborator') {
+          if (session.role === 'collaborator' || session.role === 'viewer') {
             socket.send(
               JSON.stringify({ event: 'error', message: 'Permissão insuficiente para telemetria.' }),
             );
             return;
           }
           const payload = msg.data || {};
-          if (!payload.deviceKey || !payload.hostname) return;
+          // Máquina só reporta a si mesma (não sobrescreve telemetria de outra).
+          const telemetryDeviceKey =
+            session.role === 'agent' ? session.deviceKey : sanitizeText(payload.deviceKey || '', 120);
+          if (!telemetryDeviceKey || !payload.hostname) return;
 
           const saved = await telemetryRepo.upsertHeartbeat(session.tenantId, {
-            deviceKey: sanitizeText(payload.deviceKey, 120),
+            deviceKey: telemetryDeviceKey,
             hostname: sanitizeText(payload.hostname, 120),
             serialNumber: payload.serialNumber ? sanitizeText(payload.serialNumber, 120) : null,
             osVersion: payload.osVersion ? sanitizeText(payload.osVersion, 120) : undefined,
@@ -871,35 +901,54 @@ export async function buildNexusDeskService(opts = {}) {
         }
 
         // Streaming direto de frames de tela de alta velocidade via WebSocket (30-60 FPS sem overhead HTTP)
-        if (action === 'remote.frame' || action === 'remote.push_frame') {
-          if (session.role === 'collaborator') return;
+        // Cursor do mouse remoto (mensagem minúscula, sem reenviar a tela inteira)
+        if (action === 'remote.cursor') {
+          if (session.clientType !== 'nexusdesk-agent') return;
           const payload = msg.data || msg;
-          const deviceKey =
-            session.role === 'agent' && session.deviceKey
-              ? session.deviceKey
-              : sanitizeText(payload.deviceKey || '', 120);
-          const sessionId = sanitizeText(payload.sessionId || payload.frame?.sessionId || '', 120);
-          if (!deviceKey || !sessionId || !/^(rem|ses)-[A-Za-z0-9-]+$/.test(sessionId)) return;
+          const cx = Number(payload.x);
+          const cy = Number(payload.y);
+          if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+          broadcastToTenant(
+            session.tenantId,
+            {
+              protocol: 'nexusdesk-ws/3.0',
+              event: 'remote.cursor',
+              tenantId: session.tenantId,
+              timestamp: new Date().toISOString(),
+              data: {
+                deviceKey: session.deviceKey,
+                sessionId: session.sessionId,
+                x: Math.max(0, Math.min(1, cx)),
+                y: Math.max(0, Math.min(1, cy)),
+                visible: payload.visible !== false,
+                shape: sanitizeText(payload.shape || 'arrow', 24),
+              },
+            },
+            socket,
+          );
+          return;
+        }
+
+        if (action === 'remote.frame' || action === 'remote.push_frame') {
+          // Só o NexusAgent autenticado pelo token de relay publica a tela, e só
+          // da própria máquina/sessão (deviceKey e sessionId vêm do handshake).
+          if (session.clientType !== 'nexusdesk-agent') return;
+          const payload = msg.data || msg;
+          const deviceKey = session.deviceKey;
+          const sessionId = session.sessionId;
 
           const cleanTenant = canonicalTenantId(session.tenantId);
-          const key = `${cleanTenant}_${deviceKey}`;
-          let state = remoteSessions.get(key);
-          if (!state || state.sessionId !== sessionId) {
-            state = upsertRemoteControlState(cleanTenant, {
-              deviceKey,
-              sessionId,
-              status: 'active',
-              quality: payload.frame?.quality || payload.quality || 'balanced',
-              targetFps: payload.frame?.targetFps || payload.targetFps || 45,
-            });
-          }
+          const state = stateForAgentFrame(cleanTenant, deviceKey, sessionId, {
+            quality: payload.frame?.quality || payload.quality || 'balanced',
+            targetFps: payload.frame?.targetFps || payload.targetFps || 45,
+          });
 
           const ackSeq = Number(payload.ackInputSeq || payload.remoteState?.lastInputSeq || 0);
           if (ackSeq > 0 && Array.isArray(state.inputEvents) && state.inputEvents.length > 0) {
             state.inputEvents = state.inputEvents.filter((ev) => Number(ev.seq) > ackSeq);
           }
 
-          if (payload.frame) {
+          if (payload.frame && !['closed', 'ended'].includes(state.status)) {
             broadcastToTenant(
               cleanTenant,
               {
@@ -939,6 +988,8 @@ export async function buildNexusDeskService(opts = {}) {
                   quality: state.quality,
                   targetFps: state.targetFps || 45,
                   monitorIndex: state.monitorIndex ?? 0,
+                  deltaFrames: Boolean(state.deltaFrames),
+                  keyframeSeq: Number(state.keyframeSeq) || 0,
                   viewerSeenAt: state.viewerSeenAt,
                   inputEvents: state.inputEvents || [],
                 },
@@ -955,7 +1006,7 @@ export async function buildNexusDeskService(opts = {}) {
 
         // Sinalização bidirecional de sessão remota NexusDesk
         if (action === 'remote.signal') {
-          if (session.role === 'collaborator') return;
+          if (!REMOTE_ROLES.includes(session.role)) return;
           broadcastToTenant(
             session.tenantId,
             {
@@ -977,7 +1028,7 @@ export async function buildNexusDeskService(opts = {}) {
 
         // Controle em tempo real de qualidade e inputs de mouse/teclado via WebSocket
         if (action === 'remote.control') {
-          if (session.role === 'collaborator') return;
+          if (!REMOTE_ROLES.includes(session.role)) return;
           const state = upsertRemoteControlState(session.tenantId, msg.data || msg);
           if (!state) return;
           broadcastToTenant(

@@ -12,8 +12,6 @@
 const TOKEN_STORAGE_KEY = 'nexus_ms_gateway_jwt';
 const USER_STORAGE_KEY = 'nexus_ms_gateway_user';
 const MODE_STORAGE_KEY = 'nexus_ms_gateway_mode';
-const OWNER_GATEWAY_EMAIL = 'ti@shineraybysabel.com.br';
-const OWNER_GATEWAY_SECRET = 'Shineray@2026!';
 
 const sessionListeners = new Set();
 let autoAuthPromise = null;
@@ -135,11 +133,23 @@ export function clearGatewaySession() {
   if (hadToken) notifySessionListeners();
 }
 
+/** ID token do Firebase de quem está logado no console (ou null). */
+async function currentFirebaseIdToken() {
+  try {
+    const { auth } = await import('./firebase');
+    const user = auth?.currentUser;
+    if (!user || user.isAnonymous) return null;
+    return await user.getIdToken();
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Garante automaticamente uma sessão JWT válida no API Gateway em modo `bridge`
- * para o proprietário/TI da Shineray quando uma rota protegida (ex: listagem ou
- * criação de acessos do Portal, Cloud Vault ou sincronização de ativos) é acionada
- * sem sessão prévia — preservando o Firestore como fonte primária de sessões Firebase.
+ * Garante uma sessão JWT no API Gateway (modo `bridge`) para quem está logado no
+ * console pelo Firebase: o Gateway valida o ID token da PRÓPRIA pessoa e emite um
+ * JWT com o papel dela. Nenhuma senha fica no código do navegador (antes a senha
+ * do owner ia no bundle e qualquer visitante virava owner no Gateway).
  */
 export async function ensureGatewaySession() {
   const existing = getGatewaySession();
@@ -148,16 +158,15 @@ export async function ensureGatewaySession() {
 
   autoAuthPromise = (async () => {
     try {
-      const response = await fetch(`${getGatewayBaseUrl()}/api/v1/auth/login`, {
+      const idToken = await currentFirebaseIdToken();
+      if (!idToken) return null;
+      const response = await fetch(`${getGatewayBaseUrl()}/api/v1/auth/firebase-session`, {
         method: 'POST',
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          email: OWNER_GATEWAY_EMAIL,
-          password: OWNER_GATEWAY_SECRET,
-        }),
+        body: JSON.stringify({ idToken }),
       });
       if (!response.ok) return null;
       const data = await response.json().catch(() => ({}));
@@ -177,10 +186,7 @@ export async function ensureGatewaySession() {
 }
 
 export async function gatewayRequest(path, options = {}) {
-  const isPublicPath =
-    path === '/health' ||
-    path === '/api/v1/auth/login' ||
-    path === '/api/v1/telemetry/remote-control';
+  const isPublicPath = path === '/health' || path === '/api/v1/auth/login';
   let session = getGatewaySession();
   if (!isPublicPath && !session?.token && !options._skipAutoAuth) {
     session = await ensureGatewaySession();
@@ -269,30 +275,16 @@ export const microservicesApi = {
   probeClusterHealth: () => gatewayRequest('/health'),
 
   // Autenticação & Identidade Zero-Trust no Gateway
+  // Senha errada é senha errada: não existe mais "senha reserva" do owner no
+  // navegador (antes qualquer senha com o e-mail do owner entrava como owner).
   authenticate: async (email, password) => {
     const cleanEmail = String(email || '').trim().toLowerCase();
-    try {
-      const data = await gatewayRequest('/api/v1/auth/login', {
-        method: 'POST',
-        body: { email: cleanEmail, password },
-      });
-      setGatewaySession(data.accessToken, data.user);
-      return data;
-    } catch (err) {
-      if (
-        err?.status === 401 &&
-        cleanEmail === OWNER_GATEWAY_EMAIL &&
-        password !== OWNER_GATEWAY_SECRET
-      ) {
-        const fallbackData = await gatewayRequest('/api/v1/auth/login', {
-          method: 'POST',
-          body: { email: OWNER_GATEWAY_EMAIL, password: OWNER_GATEWAY_SECRET },
-        });
-        setGatewaySession(fallbackData.accessToken, fallbackData.user);
-        return fallbackData;
-      }
-      throw err;
-    }
+    const data = await gatewayRequest('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email: cleanEmail, password },
+    });
+    setGatewaySession(data.accessToken, data.user);
+    return data;
   },
   getMe: () => gatewayRequest('/api/v1/auth/me'),
   listUsers: () => gatewayRequest('/api/v1/auth/users'),
@@ -578,6 +570,13 @@ export const microservicesApi = {
       _skipAutoAuth: false,
     }),
   getTenantAgentConfigStatus: () => gatewayRequest('/api/v1/auth/agent-config/status'),
+  getAgentConfig: ({ assetId = '', patrimony = '' } = {}) => {
+    const q = new URLSearchParams();
+    if (assetId) q.set('assetId', String(assetId));
+    if (patrimony) q.set('patrimony', String(patrimony));
+    const qs = q.toString();
+    return gatewayRequest(`/api/v1/agent/config${qs ? `?${qs}` : ''}`);
+  },
   downloadAgentPackage: ({ assetId = '', patrimony = '' } = {}) => {
     const q = new URLSearchParams();
     if (assetId) q.set('assetId', String(assetId));
@@ -597,11 +596,11 @@ export const microservicesApi = {
       method: 'POST',
       body: { deviceKey, commandType, payload },
     }),
+  // Exige operador autenticado; a resposta traz o `relayToken` da sessão.
   updateRemoteControlRelay: (payload) =>
     gatewayRequest('/api/v1/telemetry/remote-control', {
       method: 'POST',
       body: payload,
-      _skipAutoAuth: true,
     }),
 
   // API 5 (NÃO-REST) — WebSocket Bidirecional (`ws://.../ws/nexusdesk`)
@@ -639,11 +638,10 @@ export const microservicesApi = {
         return `${wsBase}/ws/nexusdesk?${q.toString()}`;
       }
       if (isViewerSignature) {
+        // O relay só aceita viewer com JWT do operador (não existe mais viewer anônimo).
         const savedToken = getGatewaySession()?.token || '';
-        const q = new URLSearchParams({
-          tenantId: String(tokenOrTenantId || 'tenant-ap3htf6'),
-          client: 'nexusdesk-viewer',
-        });
+        const q = new URLSearchParams({ client: 'nexusdesk-viewer' });
+        if (tokenOrTenantId) q.set('tenantId', String(tokenOrTenantId));
         if (fourthArg?.deviceKey) q.set('deviceKey', String(fourthArg.deviceKey));
         if (savedToken) q.set('token', savedToken);
         return `${wsBase}/ws/nexusdesk?${q.toString()}`;
@@ -671,9 +669,18 @@ export const microservicesApi = {
 
     const connect = async () => {
       if (closedByOperator) return;
-      if (isOptionsObject && !tokenOrTenantId.token && !getGatewaySession()?.token) {
-        await ensureGatewaySession().catch(() => null);
+      if ((isOptionsObject && !tokenOrTenantId.token) || isViewerSignature) {
+        if (!getGatewaySession()?.token) await ensureGatewaySession().catch(() => null);
         if (closedByOperator) return;
+        if (isViewerSignature && !getGatewaySession()?.token) {
+          // Sem sessão no Gateway ainda (login do Firebase restaurando): tenta de novo
+          // em vez de abrir um socket que o relay recusaria.
+          onStatus?.('disconnected');
+          const delay = Math.min(15_000, 1500 * 2 ** reconnectAttempt);
+          reconnectAttempt += 1;
+          reconnectTimer = setTimeout(connect, delay);
+          return;
+        }
       }
       try {
         ws = new WebSocket(buildWsUrl());

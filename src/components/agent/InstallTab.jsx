@@ -206,6 +206,32 @@ const InstallTab = ({ tenantId, agentToken, liveDevices = [], currentUser = null
     }
   };
 
+  const downloadConfigOnly = async () => {
+    try {
+      if (tenantId && agentToken) {
+        await microservicesApi
+          .syncTenantAgentConfig({
+            agentToken,
+            projectId,
+            apiKey,
+            relayBase: getGatewayBaseUrl(),
+          })
+          .catch(() => {});
+      }
+      const cfg = buildAgentConfigJson({
+        projectId,
+        apiKey,
+        tenantId,
+        agentToken,
+        relayBase: getGatewayBaseUrl(),
+      });
+      triggerBlobDownload(cfg.content, cfg.filename, cfg.mime);
+      toast.success('config.json do tenant baixado e sincronizado com o Portal do Colaborador.');
+    } catch (error) {
+      toast.error(error?.message || 'Erro ao gerar config.json.');
+    }
+  };
+
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(build().content.replace(/^\uFEFF/, ''));
@@ -277,6 +303,15 @@ const InstallTab = ({ tenantId, agentToken, liveDevices = [], currentUser = null
           >
             <Cpu size={17} className="text-cyan-300" />
             Baixar NexusAgent (.ZIP) + config.json
+          </button>
+          <button
+            type="button"
+            onClick={downloadConfigOnly}
+            disabled={blocked}
+            className="inline-flex min-h-[44px] items-center gap-2 px-4 py-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-40 border border-emerald-400/35 text-emerald-200 font-bold text-xs md:text-sm transition-colors active:scale-[0.98]"
+          >
+            <FileCode size={16} />
+            config.json do Tenant
           </button>
         </div>
       </div>

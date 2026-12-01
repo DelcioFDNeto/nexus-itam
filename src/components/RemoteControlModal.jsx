@@ -50,6 +50,7 @@ import {
   pingRemoteViewer,
   resolveSupportRequest,
   revokeAgentDevice,
+  newRemoteSessionId,
   sendRemoteInputEvents,
   startRemoteSession,
   stopRemoteSession,
@@ -74,6 +75,7 @@ import {
   trapFocusWithin,
 } from '../utils/focusTrap';
 import { isTopmostModal } from '../utils/modalStack';
+import { keyboardEventToRemote } from '../utils/remoteInput';
 
 const closeBitmapSafely = (bmp) => {
   if (bmp && typeof bmp.close === 'function') {
@@ -103,6 +105,20 @@ const decodeBase64ToBytes = (b64) => {
 const defaultQualityForViewport = () =>
   typeof window !== 'undefined' && window.innerWidth >= 1024 ? 'balanced' : 'low';
 
+/** Decodifica um JPEG/PNG base64 fora da thread principal quando possível. */
+const decodeImage = (b64, mimeType = 'image/jpeg') => {
+  if (typeof createImageBitmap !== 'undefined' && typeof Blob !== 'undefined') {
+    return createImageBitmap(new Blob([decodeBase64ToBytes(b64)], { type: mimeType }));
+  }
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = `data:${mimeType};base64,${b64}`;
+  });
+};
+
+
 export default function RemoteControlModal({
   isOpen,
   onClose,
@@ -127,7 +143,10 @@ export default function RemoteControlModal({
   const [controlEnabled, setControlEnabled] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [textToType, setTextToType] = useState('');
+  // Metadados do stream WS (atualizados ~4x/s; os quadros em si nunca passam pelo estado React)
   const [relayFrame, setRelayFrame] = useState(null);
+  const [wsLive, setWsLive] = useState(false);
+  const [remoteCursorVisible, setRemoteCursorVisible] = useState(false);
   const [streamFps, setStreamFps] = useState(0);
   const [transportMode, setTransportMode] = useState('ws-relay');
   const [latencyMs, setLatencyMs] = useState(18);
@@ -193,6 +212,17 @@ export default function RemoteControlModal({
   const lastDecodedSeqRef = useRef(0);
   const pingStartRef = useRef(Date.now());
 
+  // Pipeline de quadros do relay WS (chave + deltas por região), fora do React
+  const drawQueueRef = useRef([]);
+  const decodeChainRef = useRef(Promise.resolve());
+  const lastAppliedSeqRef = useRef(0);
+  const lastWsSeqRef = useRef(0);
+  const awaitingKeyframeRef = useRef(true);
+  const keyframeRequestedAtRef = useRef(0);
+  const metaFlushAtRef = useRef(0);
+  const wsLiveRef = useRef(false);
+  const remoteCursorRef = useRef(null);
+
   const touchStateRef = useRef({
     startX: 0,
     startY: 0,
@@ -232,7 +262,124 @@ export default function RemoteControlModal({
       closeBitmapSafely(latestBitmapRef.current);
     }
     latestBitmapRef.current = nextBitmap;
+    if (!nextBitmap) {
+      // Fim de sessão / troca: descarta quadros pendentes e volta a exigir quadro-chave
+      for (const op of drawQueueRef.current) {
+        closeBitmapSafely(op.bitmap);
+        (op.patches || []).forEach((p) => closeBitmapSafely(p.bitmap));
+      }
+      drawQueueRef.current = [];
+      lastAppliedSeqRef.current = 0;
+      lastWsSeqRef.current = 0;
+      awaitingKeyframeRef.current = true;
+      wsLiveRef.current = false;
+      setWsLive(false);
+      setRemoteCursorVisible(false);
+    }
   }, []);
+
+  /** Pede ao agente um quadro completo (delta sem base, troca de monitor, reconexão). */
+  const requestKeyframe = useCallback(() => {
+    awaitingKeyframeRef.current = true;
+    const now = Date.now();
+    if (now - keyframeRequestedAtRef.current < 700) return;
+    keyframeRequestedAtRef.current = now;
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    wsClientRef.current?.pushRemoteControl({
+      deviceKey: deviceKeyRef.current,
+      sessionId: sid,
+      status: 'active',
+      deltaFrames: true,
+      requestKeyframe: true,
+    });
+  }, []);
+
+  /** Posição do cursor remoto (0..1) sobre o canvas, sem re-render do React. */
+  const moveRemoteCursor = useCallback((x, y) => {
+    const el = remoteCursorRef.current;
+    const valid = Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 && x <= 1 && y <= 1;
+    if (!el) return valid;
+    if (valid) {
+      el.style.left = `${x * 100}%`;
+      el.style.top = `${y * 100}%`;
+      el.style.opacity = '1';
+    } else {
+      el.style.opacity = '0';
+    }
+    return valid;
+  }, []);
+
+  /** Quadro vindo do relay WS: decodifica em ordem e enfileira para o rAF. */
+  const handleWsFrame = useCallback((frame, remoteState) => {
+    const activeSession = sessionIdRef.current;
+    if (!activeSession || !frame) return;
+    if (frame.sessionId && frame.sessionId !== activeSession) return;
+    const seq = Number(frame.seq) || 0;
+    const isDelta = frame.kind === 'delta' && Array.isArray(frame.patches);
+    if (!isDelta && !frame.data) return;
+    if (isDelta && (awaitingKeyframeRef.current || Number(frame.baseSeq) !== lastWsSeqRef.current)) {
+      requestKeyframe();
+      return;
+    }
+    lastWsSeqRef.current = seq;
+    if (!isDelta) awaitingKeyframeRef.current = false;
+
+    decodeChainRef.current = decodeChainRef.current
+      .then(async () => {
+        if (sessionIdRef.current !== activeSession) return;
+        if (isDelta) {
+          const bitmaps = await Promise.all(frame.patches.map((p) => decodeImage(p.data)));
+          drawQueueRef.current.push({
+            kind: 'delta',
+            seq,
+            w: Number(frame.width) || 0,
+            h: Number(frame.height) || 0,
+            patches: frame.patches.map((p, i) => ({ x: p.x, y: p.y, w: p.w, h: p.h, bitmap: bitmaps[i] })),
+          });
+        } else {
+          const bitmap = await decodeImage(frame.data);
+          drawQueueRef.current.push({
+            kind: 'key',
+            seq,
+            w: Number(frame.width) || bitmap.width,
+            h: Number(frame.height) || bitmap.height,
+            bitmap,
+          });
+        }
+      })
+      .catch(() => requestKeyframe());
+
+    if (frame.cursorX !== undefined) {
+      const shown = moveRemoteCursor(Number(frame.cursorX), Number(frame.cursorY));
+      setRemoteCursorVisible((prev) => (prev === shown ? prev : shown));
+    }
+
+    // FPS e metadados para a interface a ~4 Hz (antes: re-render do modal a cada quadro)
+    const now = performance.now();
+    frameTimestampsRef.current = [...frameTimestampsRef.current.filter((t) => now - t <= 2000), now];
+    if (!wsLiveRef.current || now - metaFlushAtRef.current >= 250) {
+      metaFlushAtRef.current = now;
+      const stamps = frameTimestampsRef.current;
+      const elapsed = stamps.length >= 2 ? (stamps[stamps.length - 1] - stamps[0]) / 1000 : 0;
+      setStreamFps(elapsed > 0.1 ? Number(((stamps.length - 1) / elapsed).toFixed(1)) : 30);
+      setRelayFrame({
+        seq,
+        sessionId: frame.sessionId || activeSession,
+        sharp: Boolean(frame.sharp),
+        kind: frame.kind || 'key',
+        monitorCount: frame.monitorCount,
+        width: frame.width,
+        height: frame.height,
+        remoteState: remoteState || null,
+      });
+      setTransportMode('ws-relay');
+      if (!wsLiveRef.current) {
+        wsLiveRef.current = true;
+        setWsLive(true);
+      }
+    }
+  }, [moveRemoteCursor, requestKeyframe]);
 
   const stopActiveSessionIfNeeded = useCallback(() => {
     const activeId = sessionIdRef.current;
@@ -486,18 +633,27 @@ export default function RemoteControlModal({
         if (packet.event === 'remote.frame') {
           const incomingFrame = packetData.frame || packet.frame || packetData;
           const incomingSessionId = packetData.sessionId || packet.sessionId || incomingFrame?.sessionId;
-          if (incomingFrame?.data) {
-            if (sessionIdRef.current && (!incomingSessionId || incomingSessionId === sessionIdRef.current)) {
-              setTransportMode('ws-relay');
-              setRelayFrame({
-                ...incomingFrame,
-                remoteState: packetData.remoteState || packet.remoteState || null,
-              });
-            }
+          if (sessionIdRef.current && (!incomingSessionId || incomingSessionId === sessionIdRef.current)) {
+            handleWsFrame(
+              { ...incomingFrame, sessionId: incomingFrame?.sessionId || incomingSessionId },
+              packetData.remoteState || packet.remoteState || null,
+            );
           }
+          return;
+        }
+        if (packet.event === 'remote.cursor') {
+          if (packetData.sessionId && packetData.sessionId !== sessionIdRef.current) return;
+          const shown = moveRemoteCursor(
+            packetData.visible === false ? -1 : Number(packetData.x),
+            Number(packetData.y),
+          );
+          setRemoteCursorVisible((prev) => (prev === shown ? prev : shown));
         }
       },
-      () => {},
+      (status) => {
+        // Reconexão do relay: o próximo delta não tem base garantida
+        if (status !== 'connected') awaitingKeyframeRef.current = true;
+      },
       { deviceKey },
     );
     wsClientRef.current = wsClient;
@@ -505,7 +661,7 @@ export default function RemoteControlModal({
       wsClientRef.current = null;
       wsClient.close();
     };
-  }, [isOpen, tenantId, deviceKey]);
+  }, [isOpen, tenantId, deviceKey, handleWsFrame, moveRemoteCursor]);
 
   useEffect(() => {
     if (!isOpen || !tenantId) return undefined;
@@ -532,6 +688,7 @@ export default function RemoteControlModal({
         quality: qualityRef.current,
         monitorIndex: monitorIndexRef.current,
         targetFps: targetFpsForQuality(qualityRef.current),
+        deltaFrames: true,
       });
       wsClientRef.current?.ping?.();
     };
@@ -622,44 +779,42 @@ export default function RemoteControlModal({
     rawFirestoreFrame && (!rawFirestoreFrame.sessionId || rawFirestoreFrame.sessionId === sessionId)
       ? rawFirestoreFrame
       : null;
-  const validRelayFrame =
-    relayFrame && (!relayFrame.sessionId || relayFrame.sessionId === sessionId)
-      ? relayFrame
-      : null;
-  const latestCandidateFrame =
-    (Number(validRelayFrame?.seq) || 0) >= (Number(validFirestoreFrame?.seq) || 0)
-      ? (validRelayFrame || validFirestoreFrame)
-      : validFirestoreFrame;
+  // Quadros do relay WS não passam pelo estado React (ver handleWsFrame); aqui só
+  // o snapshot do Firestore (caminho de contingência, sempre quadro completo).
+  const latestCandidateFrame = validFirestoreFrame;
   const candidateFrameSeq = Number(latestCandidateFrame?.seq) || 0;
   const candidateFrameData = latestCandidateFrame?.data || '';
 
-  // PIPELINE DE DECODIFICAÇÃO E RENDERIZAÇÃO EM CANVAS (30+ FPS com requestAnimationFrame e buffer duplo)
+  // Fim de sessão: limpa o pipeline inteiro
   useEffect(() => {
-    if (!isOpen || !sessionId || !candidateFrameData) {
-      setLatestBitmap(null);
-      setStreamFps(0);
-      frameTimestampsRef.current = [];
-      lastFrameSeqRef.current = 0;
-      lastDecodedSeqRef.current = 0;
-      return undefined;
-    }
+    if (isOpen && sessionId) return;
+    setLatestBitmap(null);
+    setStreamFps(0);
+    frameTimestampsRef.current = [];
+    lastFrameSeqRef.current = 0;
+    lastDecodedSeqRef.current = 0;
+  }, [isOpen, sessionId, setLatestBitmap]);
+
+  // CONTINGÊNCIA FIRESTORE: decodifica o snapshot e entra na mesma fila do canvas
+  useEffect(() => {
+    if (!isOpen || !sessionId || !candidateFrameData) return undefined;
 
     const seq = candidateFrameSeq;
     if (seq > 0 && lastFrameSeqRef.current === seq) return undefined;
     lastFrameSeqRef.current = seq;
+    // Relay WS já mostrou algo mais novo: o snapshot (até 6 s atrasado) não volta a tela no tempo.
+    if (seq > 0 && seq <= Math.max(lastAppliedSeqRef.current, lastWsSeqRef.current)) return undefined;
 
-    // Cálculo instantâneo e contínuo de FPS
-    const now = performance.now();
-    const recent = [...frameTimestampsRef.current.filter((t) => now - t <= 2000), now];
-    frameTimestampsRef.current = recent;
-    if (recent.length >= 2) {
-      const elapsedSec = (recent[recent.length - 1] - recent[0]) / 1000;
-      if (elapsedSec > 0.1) {
-        const measuredFps = Number(((recent.length - 1) / elapsedSec).toFixed(1));
-        setStreamFps(measuredFps);
+    if (!wsLiveRef.current) {
+      const now = performance.now();
+      const recent = [...frameTimestampsRef.current.filter((t) => now - t <= 2000), now];
+      frameTimestampsRef.current = recent;
+      if (recent.length >= 2) {
+        const elapsedSec = (recent[recent.length - 1] - recent[0]) / 1000;
+        if (elapsedSec > 0.1) setStreamFps(Number(((recent.length - 1) / elapsedSec).toFixed(1)));
+      } else {
+        setStreamFps(30);
       }
-    } else {
-      setStreamFps(30);
     }
 
     const rawData = String(candidateFrameData || '');
@@ -681,53 +836,33 @@ export default function RemoteControlModal({
     const activeSessionId = sessionId;
     const currentSeq = seq;
 
-    const loadFallbackImage = () => {
-      if (cancelled || sessionIdRef.current !== activeSessionId) return;
-      const img = new Image();
-      img.onload = () => {
-        if (cancelled || sessionIdRef.current !== activeSessionId) return;
-        if (currentSeq === 0 || currentSeq >= lastDecodedSeqRef.current) {
-          lastDecodedSeqRef.current = Math.max(lastDecodedSeqRef.current, currentSeq);
-          setLatestBitmap(img);
-        }
-      };
-      img.src = rawData.startsWith('data:') ? rawData : `data:${mimeType};base64,${cleanBase64}`;
+    const enqueueSnapshot = (bmp) => {
+      const newestSeen = Math.max(lastAppliedSeqRef.current, lastWsSeqRef.current);
+      if (cancelled || sessionIdRef.current !== activeSessionId || (currentSeq > 0 && currentSeq <= newestSeen)) {
+        closeBitmapSafely(bmp);
+        return;
+      }
+      lastDecodedSeqRef.current = Math.max(lastDecodedSeqRef.current, currentSeq);
+      // O canvas passa a refletir este snapshot: deltas do WS precisam de nova base.
+      awaitingKeyframeRef.current = true;
+      drawQueueRef.current.push({
+        kind: 'key',
+        seq: currentSeq,
+        w: bmp.width || bmp.naturalWidth || 1280,
+        h: bmp.height || bmp.naturalHeight || 720,
+        bitmap: bmp,
+      });
     };
 
-    // Decodificação binária direta (sem fetch dataURI) -> ImageBitmap off-thread para 30-60 FPS sem GC lag
-    if (typeof createImageBitmap !== 'undefined' && typeof Blob !== 'undefined') {
-      try {
-        const bytes = decodeBase64ToBytes(cleanBase64);
-        const blob = new Blob([bytes], { type: mimeType });
-        createImageBitmap(blob)
-          .then((bmp) => {
-            if (
-              cancelled ||
-              sessionIdRef.current !== activeSessionId ||
-              (currentSeq > 0 && currentSeq < lastDecodedSeqRef.current)
-            ) {
-              closeBitmapSafely(bmp);
-              return;
-            }
-            lastDecodedSeqRef.current = Math.max(lastDecodedSeqRef.current, currentSeq);
-            setLatestBitmap(bmp);
-          })
-          .catch(() => {
-            loadFallbackImage();
-          });
-      } catch {
-        loadFallbackImage();
-      }
-    } else {
-      loadFallbackImage();
-    }
+    decodeImage(cleanBase64, mimeType).then(enqueueSnapshot).catch(() => {});
 
     return () => {
       cancelled = true;
     };
-  }, [isOpen, sessionId, candidateFrameSeq, candidateFrameData, setLatestBitmap]);
+  }, [isOpen, sessionId, candidateFrameSeq, candidateFrameData]);
 
-  // Loop requestAnimationFrame no Canvas (desynchronized + dirty-bitmap check: só redesenha quando chega quadro novo)
+  // Loop requestAnimationFrame: aplica a fila em ordem (quadro-chave redimensiona e
+  // pinta tudo; delta pinta só as regiões que mudaram). Sem quadro novo, não desenha.
   useEffect(() => {
     if (!isOpen) {
       lastDrawnBitmapRef.current = null;
@@ -743,23 +878,35 @@ export default function RemoteControlModal({
     const renderLoop = () => {
       if (!running) return;
       const canvas = canvasRef.current;
-      const bitmap = latestBitmapRef.current;
+      const queue = drawQueueRef.current;
 
-      if (canvas && bitmap && bitmap !== lastDrawnBitmapRef.current) {
+      if (canvas && queue.length > 0) {
         const ctx =
           canvas.getContext('2d', { alpha: false, desynchronized: true }) ||
           canvas.getContext('2d');
-        if (ctx) {
-          const w = bitmap.width || bitmap.naturalWidth || 1280;
-          const h = bitmap.height || bitmap.naturalHeight || 720;
-          if (canvas.width !== w || canvas.height !== h) {
-            canvas.width = w;
-            canvas.height = h;
+        while (ctx && queue.length > 0) {
+          const op = queue.shift();
+          if (op.kind === 'key') {
+            if (op.seq === 0 || op.seq >= lastAppliedSeqRef.current) {
+              if (canvas.width !== op.w || canvas.height !== op.h) {
+                canvas.width = op.w;
+                canvas.height = op.h;
+              }
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality = 'high';
+              ctx.drawImage(op.bitmap, 0, 0, op.w, op.h);
+              lastAppliedSeqRef.current = op.seq;
+            }
+            closeBitmapSafely(op.bitmap);
+          } else {
+            if (canvas.width === op.w && canvas.height === op.h) {
+              for (const p of op.patches) ctx.drawImage(p.bitmap, p.x, p.y, p.w, p.h);
+              lastAppliedSeqRef.current = op.seq;
+            } else {
+              requestKeyframe();
+            }
+            op.patches.forEach((p) => closeBitmapSafely(p.bitmap));
           }
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-          ctx.drawImage(bitmap, 0, 0, w, h);
-          lastDrawnBitmapRef.current = bitmap;
         }
       }
       rafIdRef.current = requestAnimationFrame(renderLoop);
@@ -774,7 +921,7 @@ export default function RemoteControlModal({
         rafIdRef.current = null;
       }
     };
-  }, [isOpen]);
+  }, [isOpen, requestKeyframe]);
 
   const queueInputEvent = useCallback((ev) => {
     if (!sessionId || !controlEnabled) return;
@@ -858,6 +1005,28 @@ export default function RemoteControlModal({
       lastDecodedSeqRef.current = 0;
       const currentQuality = qualityRef.current;
       const desiredFps = targetFpsForQuality(currentQuality);
+      // 1) O Gateway (operador autenticado) registra a sessão no relay e devolve o
+      //    token que só ESTA máquina usa para entrar no relay. Sem Gateway, a sessão
+      //    segue pelo Firestore (mais lenta, mas funcional).
+      const presetSessionId = newRemoteSessionId();
+      let relayToken = '';
+      try {
+        const relay = await microservicesApi.updateRemoteControlRelay({
+          tenantId,
+          deviceKey,
+          sessionId: presetSessionId,
+          status: 'active',
+          mode: effectiveMode,
+          quality: currentQuality,
+          targetFps: desiredFps,
+          monitorIndex: monitorIndexRef.current,
+          deltaFrames: true,
+        });
+        relayToken = relay?.relayToken || '';
+      } catch {
+        relayToken = '';
+      }
+      // 2) Sessão auditada no Firestore (consentimento e política valem aqui).
       const newSessionId = await startRemoteSession({
         tenantId,
         deviceKey,
@@ -866,6 +1035,8 @@ export default function RemoteControlModal({
         quality: currentQuality,
         targetFps: desiredFps,
         monitorIndex: monitorIndexRef.current,
+        sessionId: presetSessionId,
+        relayToken,
         user: currentUser,
       });
       if (!isOpenRef.current) {
@@ -883,19 +1054,23 @@ export default function RemoteControlModal({
         quality: currentQuality,
         targetFps: desiredFps,
         monitorIndex: monitorIndexRef.current,
+        deltaFrames: true,
       });
-      microservicesApi
-        .updateRemoteControlRelay({
-          tenantId,
-          deviceKey,
-          sessionId: newSessionId,
-          status: 'active',
-          mode: effectiveMode,
-          quality: currentQuality,
-          targetFps: desiredFps,
-          monitorIndex: monitorIndexRef.current,
-        })
-        .catch(() => {});
+      if (newSessionId !== presetSessionId) {
+        microservicesApi
+          .updateRemoteControlRelay({
+            tenantId,
+            deviceKey,
+            sessionId: newSessionId,
+            status: 'active',
+            mode: effectiveMode,
+            quality: currentQuality,
+            targetFps: desiredFps,
+            monitorIndex: monitorIndexRef.current,
+            deltaFrames: true,
+          })
+          .catch(() => {});
+      }
       toast.success(
         effectiveMode === 'attended'
           ? `Solicitação NexusDesk enviada! Aguardando o colaborador aceitar na tela…`
@@ -1329,9 +1504,11 @@ export default function RemoteControlModal({
       );
       if (interactiveAncestor && interactiveAncestor !== viewportRef.current) return;
     }
-    if (e.key === 'Tab' && !document.fullscreenElement) return;
+    if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !document.fullscreenElement) return;
+    const remoteEvent = keyboardEventToRemote(e);
     e.preventDefault();
-    queueInputEvent({ type: 'key', key: e.key });
+    if (!remoteEvent) return; // Ctrl/Shift/Alt sozinhos seguem junto com a próxima tecla
+    queueInputEvent(remoteEvent);
   };
 
   const handleSendSpecialKey = (keyCombo) => {
@@ -1443,6 +1620,7 @@ export default function RemoteControlModal({
         deviceKey,
         hostname: hostLabel,
         targetVersion: AGENT_VERSION,
+        agentVersion: liveDevice?.agentVersion || asset?.agent?.version || '',
         user: currentUser,
       });
       setRunningCmdId(sent.id);
@@ -1530,9 +1708,10 @@ export default function RemoteControlModal({
 
   const remoteState = relayFrame?.remoteState || liveDevice?.remoteState || {};
   const ownState = sessionId && remoteState.sessionId === sessionId ? remoteState.state : '';
-  const isSessionActive = ownState === 'active' || Boolean(sessionId && latestCandidateFrame?.data);
+  const hasFrames = wsLive || Boolean(latestCandidateFrame?.data);
+  const isSessionActive = ownState === 'active' || Boolean(sessionId && hasFrames);
   const isWaitingConsent = ownState === 'awaiting_consent';
-  const isWaitingAgent = Boolean(sessionId) && !ownState && !latestCandidateFrame?.data;
+  const isWaitingAgent = Boolean(sessionId) && !ownState && !hasFrames;
   const endedState = !sessionId && lastSessionId && remoteState.sessionId === lastSessionId ? remoteState.state : '';
   const isAdmin = can(currentUser, 'agent:manage');
 
@@ -2002,6 +2181,19 @@ export default function RemoteControlModal({
                       }`}
                     />
 
+                    {/* Cursor real da máquina remota: o agente envia só a posição (sem
+                        reenviar a tela a cada movimento do mouse) e ele é desenhado aqui */}
+                    <div
+                      ref={remoteCursorRef}
+                      aria-hidden="true"
+                      className="absolute pointer-events-none"
+                      style={{ left: 0, top: 0, opacity: remoteCursorVisible ? 1 : 0, willChange: 'left, top' }}
+                    >
+                      <svg width="16" height="22" viewBox="0 0 16 22" className="drop-shadow-[0_1px_1px_rgba(0,0,0,0.6)]">
+                        <path d="M1 1 L1 17 L5.2 13.2 L8.2 20 L10.8 18.9 L7.9 12.3 L13.6 12.3 Z" fill="#ffffff" stroke="#09090b" strokeWidth="1.4" strokeLinejoin="round" />
+                      </svg>
+                    </div>
+
                     {/* Cursor Virtual NexusDesk para Modo Trackpad Mobile (oculto ao usar mouse físico) */}
                     {touchMode === 'trackpad' && !usingRealMouse && controlEnabled && (
                       <div
@@ -2027,7 +2219,7 @@ export default function RemoteControlModal({
                       <span className="text-cyan-300">
                         {latencyMs}ms
                       </span>
-                      {latestCandidateFrame?.sharp && (
+                      {(relayFrame?.sharp || latestCandidateFrame?.sharp) && (
                         <span className="px-1.5 py-0.5 rounded font-sans font-bold bg-emerald-500/20 text-emerald-300">
                           HD Nítido
                         </span>

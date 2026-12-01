@@ -33,7 +33,7 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { getGatewayBaseUrl } from './microservicesClient';
-import { AGENT_VERSION } from '../utils/agentInventory';
+import { AGENT_VERSION, compareAgentVersion } from '../utils/agentInventory';
 
 export const ONLINE_THRESHOLD_MS = 65 * 1000;
 
@@ -41,13 +41,6 @@ export const REMOTE_ACCESS_MODES = {
   disabled: 'Desligado',
   consent: 'Com consentimento do colaborador',
   unattended: 'Sem supervisão (servidores e quiosques)',
-};
-
-/** Politica de execucao das maquinas quando a empresa ainda nao gravou a sua. */
-export const DEFAULT_RUNTIME_POLICY = {
-  remoteAccess: 'consent',
-  commandsEnabled: true,
-  heartbeatSeconds: 30,
 };
 
 export const REMOTE_COMMANDS = {
@@ -62,6 +55,33 @@ export const REMOTE_COMMANDS = {
   UNINSTALL_SOFTWARE: 'uninstall_software',
   UPDATE_AGENT: 'update_agent',
 };
+
+export const ALL_REMOTE_COMMANDS = Object.values(REMOTE_COMMANDS);
+
+/**
+ * Comandos que executam codigo arbitrario como SYSTEM. So owner/admin enviam
+ * (firestore.rules, commandOk) e o agente ainda respeita a lista da politica e
+ * a politica local da maquina (GPO).
+ */
+export const HIGH_RISK_COMMANDS = [
+  REMOTE_COMMANDS.POWERSHELL,
+  REMOTE_COMMANDS.UPDATE_AGENT,
+  REMOTE_COMMANDS.INSTALL_WINGET,
+  REMOTE_COMMANDS.UNINSTALL_SOFTWARE,
+];
+
+export const isHighRiskCommand = (type) => HIGH_RISK_COMMANDS.includes(type);
+
+/** Politica de execucao das maquinas quando a empresa ainda nao gravou a sua. */
+export const DEFAULT_RUNTIME_POLICY = {
+  remoteAccess: 'consent',
+  commandsEnabled: true,
+  heartbeatSeconds: 30,
+  allowedCommands: ALL_REMOTE_COMMANDS,
+};
+
+/** Primeira versao do agente com update_agent verificado (SHA-256 + assinatura) e relay com token. */
+export const SECURE_UPDATE_MIN_VERSION = '3.6.0';
 
 /** Limite do agente para o texto de um comando (linha de comando do Windows). */
 export const MAX_COMMAND_LENGTH = 8000;
@@ -152,7 +172,20 @@ export const formatAccessId = (deviceOrKey) => {
 
 export const buildAgentDocId = (tenantId, deviceKey) => `${tenantId}_${deviceKey}`;
 
-const newId = (prefix) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+const randomSuffix = () => {
+  try {
+    const bytes = new Uint8Array(9);
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(36).padStart(2, '0')).join('');
+  } catch {
+    return Math.random().toString(36).slice(2, 10);
+  }
+};
+
+const newId = (prefix) => `${prefix}-${Date.now()}-${randomSuffix()}`;
+
+/** ID da sessao remota gerado antes de pedir o token de relay ao Gateway. */
+export const newRemoteSessionId = () => newId('rem');
 
 const operatorOf = (user) => ({
   uid: user?.uid || '',
@@ -357,7 +390,15 @@ export const resolveRuntimePolicy = (data = {}) => ({
   remoteAccess: ['disabled', 'consent', 'unattended'].includes(data?.remoteAccess) ? data.remoteAccess : DEFAULT_RUNTIME_POLICY.remoteAccess,
   commandsEnabled: typeof data?.commandsEnabled === 'boolean' ? data.commandsEnabled : DEFAULT_RUNTIME_POLICY.commandsEnabled,
   heartbeatSeconds: Math.min(900, Math.max(30, Number(data?.heartbeatSeconds) || DEFAULT_RUNTIME_POLICY.heartbeatSeconds)),
+  // Sem lista gravada (empresas anteriores a 3.6): todos os tipos, como antes.
+  allowedCommands: Array.isArray(data?.allowedCommands)
+    ? ALL_REMOTE_COMMANDS.filter((type) => data.allowedCommands.includes(type))
+    : [...DEFAULT_RUNTIME_POLICY.allowedCommands],
 });
+
+/** O tipo de comando e permitido pela politica da empresa? */
+export const isCommandAllowed = (policy, type) =>
+  Boolean(policy?.commandsEnabled) && resolveRuntimePolicy(policy).allowedCommands.includes(type);
 
 export const subscribeRuntimePolicy = (tenantId, onUpdate) => {
   if (!tenantId) return () => {};
@@ -372,6 +413,7 @@ export const saveRuntimePolicy = (tenantId, policy, user) => {
   const resolved = resolveRuntimePolicy(policy);
   return setDoc(doc(db, 'agentPolicies', tenantId), {
     ...resolved,
+    allowedCommands: [...resolved.allowedCommands],
     heartbeatSeconds: Math.round(resolved.heartbeatSeconds),
     updatedAt: serverTimestamp(),
     updatedBy: operatorOf(user).name,
@@ -446,11 +488,13 @@ export const startRemoteSession = async ({
   quality = 'balanced',
   targetFps = 45,
   monitorIndex = 0,
+  sessionId: presetSessionId = '',
+  relayToken = '',
   user,
 }) => {
   if (!tenantId || !deviceKey) throw new Error('Dispositivo inválido para acesso remoto.');
   const op = operatorOf(user);
-  const sessionId = newId('rem');
+  const sessionId = /^rem-[A-Za-z0-9-]{4,100}$/.test(presetSessionId) ? presetSessionId : newId('rem');
   const relayBase = getGatewayBaseUrl();
   const batch = writeBatch(db);
   batch.set(doc(db, 'agentAudit', sessionId), auditData({
@@ -475,6 +519,9 @@ export const startRemoteSession = async ({
       targetFps,
       monitorIndex,
       relayBase,
+      // Token do relay emitido pelo Gateway para ESTA maquina e ESTA sessao.
+      // So a maquina matriculada e a gestao leem /agentControl.
+      ...(relayToken ? { relayToken: String(relayToken).slice(0, 256) } : {}),
       requestedBy: op.name,
       requestedByUid: op.uid,
       startedAt: new Date().toISOString(),
@@ -503,6 +550,7 @@ export const stopRemoteSession = async ({ tenantId, deviceKey, hostname = '', us
         sessionId: '',
         status: 'closed',
         inputEvents: [],
+        relayToken: deleteField(),
         endedAt: new Date().toISOString(),
       },
     },
@@ -694,12 +742,31 @@ export const buildAgentSelfUpdateScript = (zipUrl) => {
  * Usa o canal PowerShell assinado e auditado com acao 'update_agent' para
  * funcionar tanto nas maquinas v3.1.0 ja em campo quanto nas v3.2.0+.
  */
+/**
+ * Manifesto gerado no build (scripts/build-agent.mjs) ao lado do ZIP:
+ * { version, sha256 } do NexusAgent.exe. O agente 3.6+ so aplica a atualizacao
+ * se o executavel baixado tiver exatamente este SHA-256 (e, quando o agente em
+ * uso e assinado, o mesmo editor na assinatura Authenticode).
+ */
+export const fetchAgentManifest = async (zipUrl) => {
+  const manifestUrl = String(zipUrl).replace(/NexusAgent\.zip(\?.*)?$/i, 'NexusAgent.manifest.json');
+  const res = await fetch(manifestUrl, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`Manifesto do pacote indisponível (HTTP ${res.status}). Rode "npm run build:agent" e publique.`);
+  const manifest = await res.json();
+  if (!/^[a-f0-9]{64}$/i.test(String(manifest?.sha256 || ''))) {
+    throw new Error('Manifesto do pacote sem SHA-256 válido.');
+  }
+  const ps1Sha256 = /^[a-f0-9]{64}$/i.test(String(manifest?.ps1Sha256 || '')) ? String(manifest.ps1Sha256).toLowerCase() : '';
+  return { version: String(manifest.version || ''), sha256: String(manifest.sha256).toLowerCase(), ps1Sha256 };
+};
+
 export const dispatchAgentUpdate = async ({
   tenantId,
   deviceKey,
   hostname = '',
   zipUrl = '',
   targetVersion = AGENT_VERSION,
+  agentVersion = '',
   user,
 }) => {
   if (!tenantId || !deviceKey) throw new Error('Dispositivo inválido para atualização.');
@@ -708,6 +775,31 @@ export const dispatchAgentUpdate = async ({
     (typeof window !== 'undefined' && window.location?.origin
       ? `${window.location.origin}/downloads/NexusAgent.zip`
       : 'https://itam-nexus.web.app/downloads/NexusAgent.zip');
+
+  // Agente 3.6+: comando update_agent verificado (sem PowerShell, URL so de
+  // hosts confiaveis da propria empresa, SHA-256 obrigatorio).
+  if (agentVersion && compareAgentVersion(agentVersion, SECURE_UPDATE_MIN_VERSION) >= 0) {
+    const manifest = await fetchAgentManifest(resolvedZipUrl);
+    return dispatchRemoteCommand({
+      tenantId,
+      deviceKey,
+      hostname,
+      type: REMOTE_COMMANDS.UPDATE_AGENT,
+      command: JSON.stringify({
+        url: resolvedZipUrl,
+        sha256: manifest.sha256,
+        version: manifest.version || targetVersion,
+        ...(manifest.ps1Sha256 ? { ps1Sha256: manifest.ps1Sha256 } : {}),
+      }),
+      title: `Atualização OTA NexusAgent v${manifest.version || targetVersion}`,
+      auditAction: 'update_agent',
+      auditDetail: `Atualização verificada para v${manifest.version || targetVersion} (sha256 ${manifest.sha256.slice(0, 16)}…)`,
+      user,
+    });
+  }
+
+  // Agentes anteriores a 3.6 so sabem atualizar pelo script legado: e o caminho
+  // para trazê-los ate a versao com atualizacao verificada.
   const script = buildAgentSelfUpdateScript(resolvedZipUrl);
   return dispatchRemoteCommand({
     tenantId,
@@ -748,6 +840,7 @@ export const dispatchBatchAgentUpdate = async ({
         hostname: dev.hostname || deviceKey,
         zipUrl,
         targetVersion,
+        agentVersion: dev.agentVersion || '',
         user,
       });
       updated += 1;

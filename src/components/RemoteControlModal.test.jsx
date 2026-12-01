@@ -3,8 +3,10 @@ import React, { act } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import RemoteControlModal from './RemoteControlModal';
+import { keyboardEventToRemote } from '../utils/remoteInput';
 import { getFocusableElements } from '../utils/focusTrap';
-import { sendRemoteInputEvents } from '../services/rmmService';
+import { sendRemoteInputEvents, startRemoteSession } from '../services/rmmService';
+import { microservicesApi } from '../services/microservicesClient';
 import { 
   QUALITY_LABELS, 
   SESSION_END_MESSAGES, 
@@ -36,6 +38,7 @@ vi.mock('../services/rmmService', () => ({
   dispatchRemoteCommand: vi.fn().mockResolvedValue({ id: 'cmd-1' }),
   formatAccessId: vi.fn((_dev) => 'ND-12345'),
   isDeviceOnline: vi.fn(() => true),
+  newRemoteSessionId: vi.fn(() => 'rem-test-preset'),
   pingRemoteViewer: vi.fn().mockResolvedValue(true),
   resolveSupportRequest: vi.fn().mockResolvedValue(true),
   revokeAgentDevice: vi.fn().mockResolvedValue(true),
@@ -127,6 +130,34 @@ describe('RemoteControlModal (NexusDesk PWA Mobile & Desktop)', () => {
       container = res.container;
     });
     expect(container.firstChild).toBeNull();
+  });
+
+  it('maps the physical keyboard: Unicode text for characters, combos with modifiers for shortcuts', () => {
+    const ev = (over) => ({ key: '', code: '', ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, getModifierState: () => false, ...over });
+    expect(keyboardEventToRemote(ev({ key: 'ç', code: 'Semicolon' }))).toEqual({ type: 'text', text: 'ç' });
+    expect(keyboardEventToRemote(ev({ key: 'A', code: 'KeyA', shiftKey: true }))).toEqual({ type: 'text', text: 'A' });
+    expect(keyboardEventToRemote(ev({ key: 'c', code: 'KeyC', ctrlKey: true }))).toMatchObject({ type: 'keycombo', code: 'KeyC', ctrl: true });
+    expect(keyboardEventToRemote(ev({ key: 'ArrowLeft', code: 'ArrowLeft', shiftKey: true }))).toMatchObject({ type: 'keycombo', code: 'ArrowLeft', shift: true });
+    // AltGr do ABNT2 (Ctrl+Alt no navegador) produz caractere: vai como texto
+    expect(keyboardEventToRemote(ev({ key: '/', code: 'KeyQ', ctrlKey: true, altKey: true, getModifierState: (m) => m === 'AltGraph' }))).toEqual({ type: 'text', text: '/' });
+    // Modificador sozinho não gera evento
+    expect(keyboardEventToRemote(ev({ key: 'Control', code: 'ControlLeft', ctrlKey: true }))).toBeNull();
+  });
+
+  it('asks the Gateway for the relay token before writing the audited session', async () => {
+    microservicesApi.updateRemoteControlRelay.mockResolvedValueOnce({ accepted: true, relayToken: 'nxr1.123.abc' });
+    await act(async () => {
+      render(<RemoteControlModal {...defaultProps} />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Conectar NexusDesk/i }));
+    });
+    expect(microservicesApi.updateRemoteControlRelay).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'rem-test-preset', deviceKey: 'dev-001', status: 'active' }),
+    );
+    expect(startRemoteSession).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'rem-test-preset', relayToken: 'nxr1.123.abc' }),
+    );
   });
 
   it('exports quality labels supporting Turbo 30+ FPS and standard modes', () => {

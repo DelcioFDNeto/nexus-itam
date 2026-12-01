@@ -33,7 +33,7 @@ export function classifyPreviewKind(fileName = '', contentType = '') {
     return 'excel';
   }
   if (
-    /\.(docx|doc)$/i.test(name) ||
+    /\.(docx|doc|docm|dotx)$/i.test(name) ||
     ct.includes('wordprocessingml') ||
     ct.includes('application/msword')
   ) {
@@ -287,13 +287,28 @@ export async function parseWordPreview(rawBuffer, fileName = '') {
     };
   }
 
-  let mammothLib;
+  const resolveMammoth = (mod) => {
+    if (typeof mod?.convertToHtml === 'function') return mod;
+    if (typeof mod?.default?.convertToHtml === 'function') return mod.default;
+    if (typeof window !== 'undefined' && typeof window.mammoth?.convertToHtml === 'function') {
+      return window.mammoth;
+    }
+    return null;
+  };
+
+  let mammothLib = null;
   try {
     const mod = await import('mammoth/mammoth.browser');
-    mammothLib = mod.default || mod;
+    mammothLib = resolveMammoth(mod);
   } catch {
+    /* fallback below */
+  }
+  if (!mammothLib) {
     const mod = await import('mammoth');
-    mammothLib = mod.default || mod;
+    mammothLib = resolveMammoth(mod);
+  }
+  if (!mammothLib) {
+    throw new Error('Biblioteca de visualização Word indisponível neste navegador.');
   }
 
   const result = await mammothLib.convertToHtml({ arrayBuffer: ab });

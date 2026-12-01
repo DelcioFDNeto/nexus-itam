@@ -53,6 +53,7 @@ import {
   collectEntriesFromDataTransfer,
   collectFilesFromInputList,
 } from '../../utils/folderUpload';
+import DocumentPreviewModal from './DocumentPreviewModal';
 
 const QUICK_ACCESS_ALIASES = {
   '/Corporativo-Publico': 'Público da Empresa',
@@ -2622,94 +2623,14 @@ export default function WindowsFileExplorer({
         </div>
       )}
 
-      {/* REAL FILE PREVIEW MODAL (IMAGE / PDF / TEXT / AUDIO / VIDEO / SPREADSHEET) */}
-      {previewInfo && (
-        <div
-          data-testid="file-preview-modal"
-          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => onClosePreview?.()}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl max-h-[90vh] rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#111113] shadow-2xl overflow-hidden flex flex-col"
-          >
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3 bg-slate-50 dark:bg-zinc-900">
-              <div className="min-w-0">
-                <span className="text-xs font-black text-slate-900 dark:text-white truncate block">
-                  Visualização Online — {previewInfo.node.name} ({previewInfo.contentType})
-                </span>
-                <span className="text-[11px] font-mono text-slate-500">
-                  {formatBytes(previewInfo.node.sizeBytes ?? previewInfo.node.size_bytes)}
-                </span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {getFileKind(previewInfo.node).isSpreadsheet && onOpenSheet && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = previewInfo.node;
-                      onClosePreview?.();
-                      onOpenSheet(target);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold flex items-center gap-1"
-                  >
-                    <FileSpreadsheet size={13} />
-                    <span>Editar Ao Vivo</span>
-                  </button>
-                )}
-                {previewInfo.node.effectiveAccess !== 'viewer_online' && (
-                  <button
-                    type="button"
-                    onClick={() => onDownloadNode?.(previewInfo.node)}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold flex items-center gap-1"
-                  >
-                    <Download size={13} />
-                    <span>Baixar</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => onClosePreview?.()}
-                  className="px-3 py-1.5 rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-400 text-xs font-bold"
-                >
-                  Fechar Preview
-                </button>
-              </div>
-            </div>
-
-            <div className="p-4 flex-1 overflow-auto bg-slate-100/70 dark:bg-zinc-950 flex items-center justify-center min-h-[280px]">
-              {previewInfo.objectUrl && String(previewInfo.contentType || '').startsWith('image/') ? (
-                <img
-                  src={previewInfo.objectUrl}
-                  alt={previewInfo.node.name}
-                  className="max-w-full max-h-[70vh] rounded-lg object-contain shadow"
-                />
-              ) : previewInfo.objectUrl && String(previewInfo.contentType || '').includes('pdf') ? (
-                <iframe
-                  src={previewInfo.objectUrl}
-                  title={previewInfo.node.name}
-                  className="w-full h-[70vh] rounded-lg bg-white border border-slate-200 dark:border-zinc-800"
-                />
-              ) : previewInfo.objectUrl && String(previewInfo.contentType || '').startsWith('video/') ? (
-                <video src={previewInfo.objectUrl} controls className="max-w-full max-h-[70vh] rounded-lg" />
-              ) : previewInfo.objectUrl && String(previewInfo.contentType || '').startsWith('audio/') ? (
-                <audio src={previewInfo.objectUrl} controls className="w-full max-w-md" />
-              ) : typeof previewInfo.textContent === 'string' ? (
-                <pre className="w-full max-h-[70vh] overflow-auto rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 p-4 text-xs font-mono text-slate-800 dark:text-zinc-200 whitespace-pre-wrap">
-                  {previewInfo.textContent}
-                </pre>
-              ) : (
-                <div className="text-center space-y-2 py-8">
-                  <FileIcon size={36} className="mx-auto text-slate-400" />
-                  <p className="text-xs font-semibold text-slate-600 dark:text-zinc-300">
-                    Pré-visualização visual não disponível para este formato ({previewInfo.contentType}).
-                  </p>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* REAL FILE PREVIEW MODAL (PDF CANVAS / WORD DOCX / EXCEL / IMAGE / VIDEO / AUDIO / TEXT) */}
+      <DocumentPreviewModal
+        previewInfo={previewInfo}
+        onClose={onClosePreview}
+        onDownload={onDownloadNode}
+        onOpenSheet={onOpenSheet}
+        onOpenDesktopEdit={onEditOnDesktop}
+      />
 
       {/* QUICK SHARE LINK MODAL */}
       {shareModalNode && (

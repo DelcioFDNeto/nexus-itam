@@ -251,6 +251,7 @@ const FleetTab = ({
         deviceKey,
         hostname: host,
         targetVersion: AGENT_VERSION,
+        agentVersion: item.liveDevice?.agentVersion || item.agentVersion || '',
         user: currentUser,
       });
       toast.success(`Atualização v${AGENT_VERSION} enviada para ${host}!`);

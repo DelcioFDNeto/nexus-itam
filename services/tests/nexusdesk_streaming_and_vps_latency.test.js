@@ -17,6 +17,17 @@ import { createAgentNodeDriver } from '../service-storage/src/drivers/agentNodeD
 import { resetMemoryStoreWithSeed } from '../shared/db.js';
 import { signJwt } from '../shared/security.js';
 
+async function openRelaySession(cluster, token, deviceKey, sessionId) {
+  const res = await fetch(`${cluster.gatewayUrl}/api/v1/telemetry/remote-control`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ deviceKey, sessionId, status: 'active', quality: 'balanced' }),
+  });
+  const body = await res.json();
+  if (!res.ok || !body.relayToken) throw new Error(`Relay não abriu a sessão (${res.status}).`);
+  return body.relayToken;
+}
+
 function waitForWsEvent(frames, predicate, timeoutMs = 4000) {
   return new Promise((resolve, reject) => {
     const foundNow = frames.find(predicate);
@@ -126,6 +137,11 @@ describe('Otimizações VPS Keep-Alive & NexusDesk Full-Duplex 60 FPS WebSocket'
   it('2. NexusDesk WebSocket transmite frames 60 FPS (ultra + sharp) e inputs push em tempo real isolando viewers e outros agentes', async () => {
     const tenantId = 'tenant-ap3htf6';
     const sessionId = 'rem-ultra-60fps-test';
+    const sessionId2 = 'rem-ultra-60fps-test-2';
+
+    // O operador autenticado abre cada sessão e recebe o token de relay da máquina
+    const relayToken1 = await openRelaySession(cluster, ownerToken, 'dev-win-01', sessionId);
+    const relayToken2 = await openRelaySession(cluster, ownerToken, 'dev-win-02', sessionId2);
 
     const agent1Frames = [];
     const agent2Frames = [];
@@ -133,10 +149,12 @@ describe('Otimizações VPS Keep-Alive & NexusDesk Full-Duplex 60 FPS WebSocket'
     const viewer2Frames = [];
 
     const agent1Ws = new WebSocket(
-      `${cluster.wsUrl}?tenantId=${tenantId}&deviceKey=dev-win-01&client=nexusdesk-agent`,
+      `${cluster.wsUrl}?tenantId=${tenantId}&deviceKey=dev-win-01&sessionId=${sessionId}&client=nexusdesk-agent`,
+      { headers: { 'x-relay-token': relayToken1 } },
     );
     const agent2Ws = new WebSocket(
-      `${cluster.wsUrl}?tenantId=${tenantId}&deviceKey=dev-win-02&client=nexusdesk-agent`,
+      `${cluster.wsUrl}?tenantId=${tenantId}&deviceKey=dev-win-02&sessionId=${sessionId2}&client=nexusdesk-agent`,
+      { headers: { 'x-relay-token': relayToken2 } },
     );
     const viewer1Ws = new WebSocket(
       `${cluster.wsUrl}?token=${encodeURIComponent(ownerToken)}&tenantId=${tenantId}&deviceKey=dev-win-01&client=nexusdesk-viewer`,
@@ -272,5 +290,82 @@ describe('Otimizações VPS Keep-Alive & NexusDesk Full-Duplex 60 FPS WebSocket'
       viewer1Ws.close();
       viewer2Ws.close();
     }
+  });
+
+  it('3. Relay recusa viewer anônimo, agente sem token de relay, controle sem JWT e frame com token de outra sessão', async () => {
+    const tenantId = 'tenant-ap3htf6';
+    const sessionId = 'rem-security-regression';
+    const relayToken = await openRelaySession(cluster, ownerToken, 'dev-sec-01', sessionId);
+
+    const expectRejected = (url, options) =>
+      new Promise((resolve) => {
+        const ws = new WebSocket(url, options);
+        const events = [];
+        ws.on('message', (raw) => events.push(JSON.parse(String(raw))));
+        ws.on('close', () => resolve(events));
+        ws.on('error', () => resolve(events));
+      });
+
+    // Viewer sem JWT (antes: role 'operator' e recebia a tela de todo o tenant)
+    const anonViewer = await expectRejected(
+      `${cluster.wsUrl}?tenantId=${tenantId}&deviceKey=dev-sec-01&client=nexusdesk-viewer`,
+    );
+    expect(anonViewer.some((e) => e.event === 'auth.rejected')).toBe(true);
+    expect(anonViewer.some((e) => e.event === 'welcome')).toBe(false);
+
+    // Agente sem token / com token de outra máquina / de outra sessão
+    for (const [query, headers] of [
+      [`deviceKey=dev-sec-01&sessionId=${sessionId}`, {}],
+      [`deviceKey=dev-sec-02&sessionId=${sessionId}`, { 'x-relay-token': relayToken }],
+      [`deviceKey=dev-sec-01&sessionId=rem-outra-sessao`, { 'x-relay-token': relayToken }],
+    ]) {
+      const events = await expectRejected(`${cluster.wsUrl}?tenantId=${tenantId}&${query}&client=nexusdesk-agent`, { headers });
+      expect(events.some((e) => e.event === 'welcome')).toBe(false);
+    }
+
+    // Controle remoto sem operador autenticado: 401 (antes injetava mouse/teclado)
+    const anonControl = await fetch(`${cluster.gatewayUrl}/api/v1/telemetry/remote-control`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-tenant-id': tenantId },
+      body: JSON.stringify({
+        tenantId,
+        deviceKey: 'dev-sec-01',
+        sessionId,
+        inputEvents: [{ seq: 99, type: 'key', key: 'Win+R' }],
+      }),
+    });
+    expect(anonControl.status).toBe(401);
+
+    // Colaborador autenticado também não controla sessões
+    const collaboratorToken = signJwt({
+      sub: '33333333-3333-4333-8333-333333333302',
+      email: 'colaborador@example.com',
+      name: 'Colaborador',
+      role: 'collaborator',
+      tenantId,
+    });
+    const colabControl = await fetch(`${cluster.gatewayUrl}/api/v1/telemetry/remote-control`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${collaboratorToken}` },
+      body: JSON.stringify({ deviceKey: 'dev-sec-01', sessionId, inputEvents: [{ seq: 1, type: 'click', x: 0.5, y: 0.5 }] }),
+    });
+    expect(colabControl.status).toBe(403);
+
+    // Frame HTTP: sem token 401; com token correto aceito
+    const frameBody = JSON.stringify({ tenantId, deviceKey: 'dev-sec-01', sessionId, frame: null, ackInputSeq: 0 });
+    const noToken = await fetch(`${cluster.gatewayUrl}/api/v1/telemetry/remote-frame`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: frameBody,
+    });
+    expect(noToken.status).toBe(401);
+    const withToken = await fetch(`${cluster.gatewayUrl}/api/v1/telemetry/remote-frame`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-relay-token': relayToken },
+      body: frameBody,
+    });
+    expect(withToken.status).toBe(200);
+    const accepted = await withToken.json();
+    expect(accepted.control.sessionId).toBe(sessionId);
   });
 });

@@ -504,14 +504,29 @@ service cloud.firestore {
       allow delete: if (isAgent() && request.auth.uid == uid) || isTenantAdmin(resource.data.tenantId);
     }
 
+    // Tipos de comando remoto que o NexusAgent conhece (espelha rmmService.REMOTE_COMMANDS).
+    function remoteCommandTypes() {
+      return ['powershell', 'kill_process', 'msgbox', 'lock_screen', 'restart', 'shutdown',
+        'force_inventory', 'install_winget', 'uninstall_software', 'update_agent'];
+    }
+
+    // Executam codigo arbitrario como SYSTEM: so owner/admin enviam.
+    function highRiskCommandTypes() {
+      return ['powershell', 'update_agent', 'install_winget', 'uninstall_software'];
+    }
+
     // Politica de execucao lida pelas maquinas: acesso remoto (desligado,
-    // com consentimento, sem supervisao), comandos remotos e intervalo do sinal.
+    // com consentimento, sem supervisao), comandos remotos (e quais tipos) e
+    // intervalo do sinal.
     match /agentPolicies/{tenantId} {
       allow get: if canManage(tenantId) || agentInTenant(tenantId);
       allow create, update: if isTenantAdmin(tenantId) &&
-        request.resource.data.keys().hasOnly(['remoteAccess', 'commandsEnabled', 'heartbeatSeconds', 'updatedAt', 'updatedBy', 'updatedByUid']) &&
+        request.resource.data.keys().hasOnly(['remoteAccess', 'commandsEnabled', 'heartbeatSeconds', 'allowedCommands', 'updatedAt', 'updatedBy', 'updatedByUid']) &&
         request.resource.data.remoteAccess in ['disabled', 'consent', 'unattended'] &&
         request.resource.data.commandsEnabled is bool &&
+        request.resource.data.get('allowedCommands', []) is list &&
+        request.resource.data.get('allowedCommands', []).size() <= 10 &&
+        request.resource.data.get('allowedCommands', []).hasOnly(remoteCommandTypes()) &&
         request.resource.data.heartbeatSeconds is int &&
         request.resource.data.heartbeatSeconds >= 30 &&
         request.resource.data.heartbeatSeconds <= 900 &&
@@ -640,14 +655,18 @@ service cloud.firestore {
         return resource == null ? {} : resource.data;
       }
 
-      // Comando novo: assinado por quem envia, hora do servidor, auditado e
-      // permitido pela politica da empresa.
+      // Comando novo: assinado por quem envia, hora do servidor, auditado,
+      // tipo conhecido e liberado na politica da empresa. Tipos que executam
+      // codigo como SYSTEM (PowerShell, atualizacao, winget) so owner/admin.
       function commandOk(d) {
         return d.get('pendingCommand', null) == previous().get('pendingCommand', null) || (
           d.pendingCommand is map &&
           d.pendingCommand.get('requestedByUid', '') == request.auth.uid &&
           d.pendingCommand.get('issuedAt', null) == request.time &&
+          d.pendingCommand.get('type', '') in remoteCommandTypes() &&
           policyOf(d.tenantId).get('commandsEnabled', true) == true &&
+          d.pendingCommand.get('type', '') in policyOf(d.tenantId).get('allowedCommands', remoteCommandTypes()) &&
+          (!(d.pendingCommand.get('type', '') in highRiskCommandTypes()) || isTenantAdmin(d.tenantId)) &&
           auditedNow(d.pendingCommand.get('id', ''), d.deviceKey)
         );
       }

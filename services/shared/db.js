@@ -315,6 +315,26 @@ const mem = {
   seqCounter: 0,
 };
 
+// Senha inicial do owner semeado. Com PostgreSQL real ela NUNCA vem do código
+// (o valor de desenvolvimento é público no repositório): usa
+// NEXUS_SEED_OWNER_PASSWORD (>= 12 caracteres) ou uma senha aleatória.
+function resolveSeedOwnerPassword() {
+  const fromEnv = String(process.env.NEXUS_SEED_OWNER_PASSWORD || '').trim();
+  if (fromEnv.length >= 12) return fromEnv;
+  if (USE_PG) return crypto.randomBytes(24).toString('base64url');
+  return 'Shineray@2026!';
+}
+
+// Token de agente do tenant semeado: o valor de demonstração é público no repo.
+// Com PostgreSQL real: NEXUS_SEED_AGENT_TOKEN ou aleatório (o admin define o
+// definitivo em Agente ITAM > Instalar, que grava o hash novo).
+function resolveSeedAgentToken() {
+  const fromEnv = String(process.env.NEXUS_SEED_AGENT_TOKEN || '').trim();
+  if (fromEnv.length >= 24) return fromEnv;
+  if (USE_PG) return `agt_${crypto.randomBytes(24).toString('base64url')}`;
+  return SHINERAY_AGENT_TOKEN;
+}
+
 function buildSeedBundle() {
   const nowIso = new Date().toISOString();
   const yesterdayIso = new Date(Date.now() - 86_400_000).toISOString();
@@ -327,7 +347,7 @@ function buildSeedBundle() {
       cnpj: '14.412.308/0001-90',
       plan: 'enterprise',
       asset_prefix: 'SHL',
-      agent_token_hash: hashAgentToken('agt_shineray_2026_v3_secure_token'),
+      agent_token_hash: hashAgentToken(resolveSeedAgentToken()),
       status: 'active',
       primary_color: '#ed0202',
       created_at: yesterdayIso,
@@ -338,7 +358,7 @@ function buildSeedBundle() {
       cnpj: '14.412.308/0001-90',
       plan: 'enterprise',
       asset_prefix: 'SHL',
-      agent_token_hash: hashAgentToken('agt_shineray_2026_v3_secure_token'),
+      agent_token_hash: hashAgentToken(resolveSeedAgentToken()),
       status: 'active',
       primary_color: '#ed0202',
       created_at: yesterdayIso,
@@ -351,7 +371,7 @@ function buildSeedBundle() {
       tenant_id: 'tenant-ap3htf6',
       name: 'Délcio Farias',
       email: 'ti@shineraybysabel.com.br',
-      password_hash: hashPassword('Shineray@2026!'),
+      password_hash: hashPassword(resolveSeedOwnerPassword()),
       role: 'owner',
       department: 'Tecnologia & Operações',
       job_title: 'Dono & Gestor de TI',
@@ -1128,13 +1148,14 @@ async function reconcileProductionShinerayState(client) {
 
   for (const u of seed.users) {
     await client.query('DELETE FROM auth_svc.users WHERE id = $1 AND email <> $2', [u.id, u.email]);
+    // A senha de quem já existe NUNCA é sobrescrita na reconciliação: antes cada
+    // boot redefinia a senha do owner para o valor fixo do código (público no repo).
     await client.query(
       `INSERT INTO auth_svc.users (id, tenant_id, name, email, password_hash, role, department, job_title, active, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT (email) DO UPDATE SET
          tenant_id = EXCLUDED.tenant_id,
          name = EXCLUDED.name,
-         password_hash = EXCLUDED.password_hash,
          role = EXCLUDED.role,
          department = EXCLUDED.department,
          job_title = EXCLUDED.job_title,
@@ -1769,12 +1790,31 @@ export const authRepo = {
   },
 
   async getTenantAgentConfig(tenantId) {
-    const tenant = await this.findTenantById(tenantId);
-    if (!tenant) return null;
+    const cleanTenantId = canonicalTenantId(tenantId) || tenantId;
+    if (!USE_PG) {
+      const target =
+        mem.tenants.find((t) => matchTenant(t.id, tenantId) && t.agent_config_enc) ||
+        mem.tenants.find((t) => matchTenant(t.id, tenantId));
+      if (!target) return null;
+      return {
+        tenantId: target.id,
+        companyName: target.name,
+        encryptedConfig: target.agent_config_enc || null,
+      };
+    }
+    const { rows } = await pool.query(
+      `SELECT id, name, agent_config_enc
+       FROM auth_svc.tenants
+       WHERE id = $1 OR id = $2
+       ORDER BY (agent_config_enc IS NOT NULL) DESC, (id = $2) DESC
+       LIMIT 1`,
+      [tenantId, cleanTenantId],
+    );
+    if (!rows.length) return null;
     return {
-      tenantId: tenant.id,
-      companyName: tenant.name,
-      encryptedConfig: tenant.agent_config_enc || null,
+      tenantId: rows[0].id,
+      companyName: rows[0].name,
+      encryptedConfig: rows[0].agent_config_enc || null,
     };
   },
 };

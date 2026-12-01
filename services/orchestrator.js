@@ -16,6 +16,7 @@ export async function startAllMicroservices({
   host = process.env.HOST || '127.0.0.1',
   basePort = 8000,
   logger = false,
+  gatewayOptions = {},
 } = {}) {
   const ports = {
     gateway: basePort,
@@ -47,6 +48,7 @@ export async function startAllMicroservices({
   ]);
 
   const gatewayApp = await buildApiGateway({
+    ...gatewayOptions,
     logger,
     assetsUrl: `http://127.0.0.1:${ports.assets}`,
     ticketsUrl: `http://127.0.0.1:${ports.tickets}`,

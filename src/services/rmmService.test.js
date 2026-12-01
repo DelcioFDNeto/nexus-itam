@@ -22,8 +22,12 @@ vi.mock('./firebase', () => ({ db: {} }));
 
 const { deleteDoc, setDoc, updateDoc } = await import('firebase/firestore');
 const {
+  ALL_REMOTE_COMMANDS,
+  HIGH_RISK_COMMANDS,
   MAX_COMMAND_LENGTH,
   buildAgentSelfUpdateScript,
+  isCommandAllowed,
+  newRemoteSessionId,
   clearRemoteInputEvents,
   detectDuplicateLiveDevices,
   dispatchAgentUpdate,
@@ -84,9 +88,54 @@ describe('rmmService', () => {
   });
 
   it('politica: padrao com consentimento e limites do intervalo', () => {
-    expect(resolveRuntimePolicy({})).toEqual({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 30 });
+    expect(resolveRuntimePolicy({})).toEqual({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 30, allowedCommands: ALL_REMOTE_COMMANDS });
     expect(resolveRuntimePolicy({ remoteAccess: 'sempre', heartbeatSeconds: 5 })).toMatchObject({ remoteAccess: 'consent', heartbeatSeconds: 30 });
-    expect(resolveRuntimePolicy({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 5000 })).toEqual({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 900 });
+    expect(resolveRuntimePolicy({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 5000 })).toMatchObject({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 900 });
+  });
+
+  it('politica: lista de comandos permitidos filtra tipos desconhecidos e bloqueia o resto', () => {
+    const policy = resolveRuntimePolicy({ commandsEnabled: true, allowedCommands: ['msgbox', 'lock_screen', 'rm -rf'] });
+    expect(policy.allowedCommands).toEqual(['msgbox', 'lock_screen']);
+    expect(isCommandAllowed(policy, 'msgbox')).toBe(true);
+    expect(isCommandAllowed(policy, 'powershell')).toBe(false);
+    expect(isCommandAllowed({ ...policy, commandsEnabled: false }, 'msgbox')).toBe(false);
+    expect(HIGH_RISK_COMMANDS).toEqual(expect.arrayContaining(['powershell', 'update_agent']));
+  });
+
+  it('sessao remota leva o token do relay e usa o ID pre-gerado', async () => {
+    const preset = newRemoteSessionId();
+    expect(preset).toMatch(/^rem-[A-Za-z0-9-]{4,100}$/);
+    const sessionId = await startRemoteSession({ tenantId: 'acme', deviceKey: 'k1', sessionId: preset, relayToken: 'nxr1.1.sig', user });
+    expect(sessionId).toBe(preset);
+    expect(writes()['agentControl/acme_k1'].remoteSession).toMatchObject({ sessionId: preset, relayToken: 'nxr1.1.sig' });
+    // Encerrar apaga o token do relay junto com a sessao
+    await stopRemoteSession({ tenantId: 'acme', deviceKey: 'k1' });
+    expect(setDoc).toHaveBeenCalledWith(
+      { path: 'agentControl/acme_k1', id: 'acme_k1' },
+      expect.objectContaining({ remoteSession: expect.objectContaining({ status: 'closed', relayToken: '__delete__' }) }),
+      { merge: true },
+    );
+  });
+
+  it('agente 3.6+ recebe update_agent verificado (URL + SHA-256 do manifesto), sem PowerShell', async () => {
+    const sha = 'a'.repeat(64);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => ({ version: '3.6.0', sha256: sha }) });
+    try {
+      const cmd = await dispatchAgentUpdate({
+        tenantId: 'acme',
+        deviceKey: 'k1',
+        hostname: 'PC-01',
+        agentVersion: '3.6.0',
+        zipUrl: 'https://itam-nexus.web.app/downloads/NexusAgent.zip',
+        user,
+      });
+      expect(fetchSpy).toHaveBeenCalledWith('https://itam-nexus.web.app/downloads/NexusAgent.manifest.json', { cache: 'no-store' });
+      expect(cmd.type).toBe('update_agent');
+      expect(JSON.parse(cmd.command)).toEqual({ url: 'https://itam-nexus.web.app/downloads/NexusAgent.zip', sha256: sha, version: '3.6.0' });
+      expect(writes()[`agentAudit/${cmd.id}`]).toMatchObject({ action: 'update_agent' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('mascara senhas, tokens e segredos no detalhe da auditoria para evitar vazamentos', () => {
