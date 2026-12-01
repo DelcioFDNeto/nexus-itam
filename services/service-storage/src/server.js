@@ -755,7 +755,8 @@ export async function buildStorageService(opts = {}) {
     }
 
     const driver = getCachedStorageDriver(conn);
-    const probe = await driver.testConnection();
+    const forceRefresh = String(request.query?.fresh || '') === '1';
+    const probe = await driver.testConnection({ forceRefresh });
     const updated = await storageRepo.updateConnectionStatus(user.tenantId, {
       status: probe.ok ? 'connected' : 'error',
       lastCheckAt: new Date().toISOString(),

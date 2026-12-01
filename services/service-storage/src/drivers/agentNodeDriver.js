@@ -237,50 +237,119 @@ export function createAgentNodeDriver(connection, credentials = {}) {
     };
   }
 
+  const HEALTH_DISK_CACHE_TTL_MS = 60_000;
+  let cachedDiskTelemetry = null;
+
   return {
     providerType: 'agent_node',
 
-    async testConnection() {
+    async testConnection({ forceRefresh = false } = {}) {
       const coldStart = Date.now();
       try {
-        let res = await signedRequest('GET', '/health');
-        const coldLatencyMs = Date.now() - coldStart;
-        if (!res.ok) {
-          return {
-            ok: false,
-            status: 'error',
-            latencyMs: coldLatencyMs,
-            error: res.data?.message || res.data?.error || `HTTP ${res.status}`,
-          };
+        // 1. Sonda ultraleve (GET /stat?path=/): valida HMAC-SHA256 + acesso ao chroot
+        //    sem disparar varredura recursiva de disco em nós Storage Node legados.
+        let rttMs = null;
+        let coldLatencyMs = null;
+        let reusedSocket = false;
+        let statSupported = false;
+
+        try {
+          const statStart = Date.now();
+          let statRes = await signedRequest('GET', '/stat?path=%2F', { timeoutMs: 4000 });
+          coldLatencyMs = Date.now() - statStart;
+          if (statRes.ok) {
+            statSupported = true;
+            rttMs = coldLatencyMs;
+            reusedSocket = Boolean(statRes.reusedSocket);
+            if (!reusedSocket) {
+              const warmStart = Date.now();
+              const warmStat = await signedRequest('GET', '/stat?path=%2F', { timeoutMs: 4000 });
+              if (warmStat.ok) {
+                rttMs = Date.now() - warmStart;
+                reusedSocket = Boolean(warmStat.reusedSocket);
+              }
+            }
+          } else if (statRes.status === 401 || statRes.status === 403) {
+            return {
+              ok: false,
+              status: 'error',
+              latencyMs: coldLatencyMs,
+              error: statRes.data?.message || statRes.data?.error || `HTTP ${statRes.status}`,
+            };
+          }
+        } catch (statErr) {
+          if (statErr?.code === 'UPSTREAM_UNAVAILABLE') {
+            throw statErr;
+          }
         }
 
-        // Quando a primeira chamada abriu socket TCP frio, mede o RTT real sobre o socket Keep-Alive já aquecido
-        let latencyMs = coldLatencyMs;
-        if (!res.reusedSocket) {
-          const warmStart = Date.now();
-          try {
-            const warmRes = await signedRequest('GET', '/health', { timeoutMs: 4000 });
-            if (warmRes.ok) {
-              latencyMs = Date.now() - warmStart;
-              res = warmRes;
-            }
-          } catch {
-            // Mantém medição inicial se a sonda de aquecimento falhar
+        // 2. Telemetria de espaço em disco (/health) com cache de 60s para evitar
+        //    varredura recursiva bloqueante em nós com centenas/milhares de arquivos.
+        const now = Date.now();
+        const cacheFresh =
+          !forceRefresh &&
+          cachedDiskTelemetry &&
+          now - cachedDiskTelemetry.at < HEALTH_DISK_CACHE_TTL_MS;
+
+        let diskTelemetry = cacheFresh ? cachedDiskTelemetry : null;
+        let diskScanMs = cachedDiskTelemetry?.diskScanMs ?? null;
+
+        if (!diskTelemetry) {
+          const healthStart = Date.now();
+          const res = await signedRequest('GET', '/health');
+          diskScanMs = Date.now() - healthStart;
+          if (!res.ok) {
+            return {
+              ok: false,
+              status: 'error',
+              latencyMs: rttMs ?? diskScanMs,
+              error: res.data?.message || res.data?.error || `HTTP ${res.status}`,
+            };
           }
+
+          if (!statSupported) {
+            coldLatencyMs = diskScanMs;
+            rttMs = diskScanMs;
+            reusedSocket = Boolean(res.reusedSocket);
+            if (!reusedSocket) {
+              const warmStart = Date.now();
+              try {
+                const warmRes = await signedRequest('GET', '/health', { timeoutMs: 4000 });
+                if (warmRes.ok) {
+                  rttMs = Date.now() - warmStart;
+                  reusedSocket = Boolean(warmRes.reusedSocket);
+                }
+              } catch {
+                // Mantém medição inicial
+              }
+            }
+          }
+
+          diskTelemetry = {
+            at: Date.now(),
+            freeBytes: Number(res.data?.freeBytes ?? 0),
+            totalBytes: Number(res.data?.totalBytes ?? res.data?.quotaBytes ?? 0),
+            usedBytes: Number(res.data?.usedBytes ?? 0),
+            diskScanMs,
+            storageNodeOutdated: res.data?.keepAlive !== true && diskScanMs > 120,
+          };
+          cachedDiskTelemetry = diskTelemetry;
         }
 
         return {
           ok: true,
           status: 'connected',
           driver: 'agent_node',
-          latencyMs,
-          freeBytes: Number(res.data?.freeBytes ?? 0),
-          totalBytes: Number(res.data?.totalBytes ?? res.data?.quotaBytes ?? 0),
-          usedBytes: Number(res.data?.usedBytes ?? 0),
+          latencyMs: Math.max(1, rttMs ?? diskScanMs ?? 1),
+          freeBytes: diskTelemetry.freeBytes,
+          totalBytes: diskTelemetry.totalBytes,
+          usedBytes: diskTelemetry.usedBytes,
           transportDetails: {
             keepAlive: true,
-            reusedSocket: Boolean(res.reusedSocket),
-            coldLatencyMs,
+            reusedSocket,
+            coldLatencyMs: coldLatencyMs ?? rttMs ?? 0,
+            diskScanMs: diskTelemetry.diskScanMs,
+            storageNodeOutdated: Boolean(diskTelemetry.storageNodeOutdated),
           },
         };
       } catch (err) {

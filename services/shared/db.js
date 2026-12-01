@@ -3745,23 +3745,48 @@ export const storageRepo = {
       for (const n of mem.storageNodes) {
         if (!matchTenant(n.tenant_id, clean)) continue;
         const dept = n.department_scope || 'Geral';
-        deptMap.set(dept, (deptMap.get(dept) || 0) + Number(n.size_bytes || 0));
+        const cur = deptMap.get(dept) || { bytes: 0, activeBytes: 0, trashedBytes: 0, fileCount: 0 };
+        const sz = Number(n.size_bytes || 0);
+        cur.bytes += sz;
+        if (n.is_trashed) cur.trashedBytes += sz;
+        else cur.activeBytes += sz;
+        if (n.node_type !== 'folder' && !n.is_trashed) cur.fileCount += 1;
+        deptMap.set(dept, cur);
       }
-      byDepartment = Array.from(deptMap.entries()).map(([department, bytes]) => ({
-        department,
-        bytes,
-      }));
+      byDepartment = Array.from(deptMap.entries())
+        .map(([department, info]) => ({
+          department,
+          bytes: info.bytes,
+          usedBytes: info.bytes,
+          activeBytes: info.activeBytes,
+          trashedBytes: info.trashedBytes,
+          fileCount: info.fileCount,
+        }))
+        .sort((a, b) => b.bytes - a.bytes || a.department.localeCompare(b.department));
     } else {
       const { rows } = await pool.query(
         `SELECT COALESCE(department_scope, 'Geral') AS department,
-                COALESCE(SUM(size_bytes), 0) AS bytes
+                COALESCE(SUM(size_bytes), 0) AS bytes,
+                COALESCE(SUM(CASE WHEN is_trashed = false THEN size_bytes ELSE 0 END), 0) AS active_bytes,
+                COALESCE(SUM(CASE WHEN is_trashed = true THEN size_bytes ELSE 0 END), 0) AS trashed_bytes,
+                COUNT(*) FILTER (WHERE node_type <> 'folder' AND is_trashed = false)::int AS file_count
          FROM storage_svc.storage_nodes
          WHERE tenant_id = $1
          GROUP BY COALESCE(department_scope, 'Geral')
-         ORDER BY bytes DESC`,
+         ORDER BY bytes DESC, department ASC`,
         [clean],
       );
-      byDepartment = rows.map((r) => ({ department: r.department, bytes: Number(r.bytes || 0) }));
+      byDepartment = rows.map((r) => {
+        const bytes = Number(r.bytes || 0);
+        return {
+          department: r.department,
+          bytes,
+          usedBytes: bytes,
+          activeBytes: Number(r.active_bytes || 0),
+          trashedBytes: Number(r.trashed_bytes || 0),
+          fileCount: Number(r.file_count || 0),
+        };
+      });
     }
 
     return {

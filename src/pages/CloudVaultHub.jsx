@@ -1849,19 +1849,66 @@ const CloudVaultHub = () => {
                 <span className="text-slate-500">Driver Ativo:</span>
                 <span className="font-mono uppercase">{connForm.providerType}</span>
               </div>
+              {healthInfo?.transportDetails?.storageNodeOutdated && (
+                <div className="pt-2 mt-1 border-t border-slate-200/70 dark:border-zinc-800 text-[11px] text-amber-700 dark:text-amber-300 leading-snug">
+                  <strong>Dica de performance:</strong> o agente na VPS de Storage ainda está na versão sem cache de disco ({healthInfo.transportDetails.diskScanMs} ms por varredura). Re-execute o <em>Script 1-Click Linux</em> lá para acelerar também os uploads.
+                </div>
+              )}
             </div>
 
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <h4 className="text-xs font-bold uppercase text-slate-500">Consumo por Departamento</h4>
               {quotaInfo.byDepartment.length === 0 ? (
                 <p className="text-xs text-slate-500">Sem consumo setorial registrado.</p>
               ) : (
-                quotaInfo.byDepartment.map((d) => (
-                  <div key={d.department} className="flex items-center justify-between text-xs py-1 border-b border-slate-100 dark:border-zinc-800">
-                    <span className="font-semibold text-slate-700 dark:text-zinc-200">{d.department}</span>
-                    <span className="font-mono">{formatBytes(d.usedBytes)}</span>
-                  </div>
-                ))
+                quotaInfo.byDepartment.map((d) => {
+                  const deptBytes = Number(d.usedBytes ?? d.bytes ?? 0);
+                  const trashedBytes = Number(d.trashedBytes ?? 0);
+                  const fileCount = Number(d.fileCount ?? 0);
+                  const sharePct =
+                    quotaInfo.usedBytes > 0
+                      ? Math.min(100, Math.round((deptBytes / quotaInfo.usedBytes) * 100))
+                      : 0;
+                  return (
+                    <div key={d.department} className="py-1.5 border-b border-slate-100 dark:border-zinc-800 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span className="font-semibold text-slate-700 dark:text-zinc-200 truncate">
+                            {d.department}
+                          </span>
+                          {fileCount > 0 && (
+                            <span className="text-[10px] font-mono text-slate-500 dark:text-zinc-400">
+                              ({fileCount} arq.)
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-right shrink-0">
+                          <span className="font-mono font-semibold text-slate-900 dark:text-zinc-100 tabular-nums">
+                            {formatBytes(deptBytes)}
+                          </span>
+                          {deptBytes > 0 && (
+                            <span className="ml-1.5 text-[10px] font-mono text-slate-500 dark:text-zinc-400 tabular-nums">
+                              {sharePct}%
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {deptBytes > 0 && (
+                        <div className="w-full h-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-brand transition-[width] duration-300"
+                            style={{ width: `${Math.max(2, sharePct)}%` }}
+                          />
+                        </div>
+                      )}
+                      {trashedBytes > 0 && (
+                        <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                          Inclui {formatBytes(trashedBytes)} na lixeira
+                        </p>
+                      )}
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
