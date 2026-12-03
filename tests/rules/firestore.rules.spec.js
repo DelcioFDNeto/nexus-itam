@@ -605,6 +605,27 @@ describe('agente: comandos e acesso remoto (agentControl)', () => {
     await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-lock-pol', type: 'lock_screen', command: '' } }));
   });
 
+  it('gestor envia wake_lan e wake_display sob politica padrao; operador e outra empresa nao', async () => {
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-wol-m', type: 'wake_lan', command: '{"macs":["AA:BB:CC:DD:EE:FF"]}' } }));
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-wd-m', type: 'wake_display', command: '{"holdMinutes":15}' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-wol-noaudit', type: 'wake_lan', command: '{}' }, audit: false }));
+    await assertFails(sendCommand('op1', { cmd: { id: 'cmd-wol-op', type: 'wake_lan', command: '{}' } }));
+    await assertFails(sendCommand('op1', { cmd: { id: 'cmd-wd-op', type: 'wake_display', command: '{}' } }));
+    await assertFails(sendCommand('betaOwner', { cmd: { id: 'cmd-wol-beta', type: 'wake_lan', command: '{}' } }));
+    await assertFails(sendCommand('betaOwner', { cmd: { id: 'cmd-wd-beta', type: 'wake_display', command: '{}' } }));
+  });
+
+  it('wake_lan e wake_display sao bloqueados quando excluidos de allowedCommands', async () => {
+    await seedPolicy({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 120, allowedCommands: ['lock_screen', 'force_inventory'] });
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-wol-blocked', type: 'wake_lan', command: '{}' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-wd-blocked', type: 'wake_display', command: '{}' } }));
+    await assertFails(sendCommand('admin1', { cmd: { id: 'cmd-wol-blocked-a', type: 'wake_lan', command: '{}' } }));
+    await assertFails(sendCommand('admin1', { cmd: { id: 'cmd-wd-blocked-a', type: 'wake_display', command: '{}' } }));
+    await seedPolicy({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 120, allowedCommands: ['wake_lan', 'wake_display'] });
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-wol-ok', type: 'wake_lan', command: '{}' } }));
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-wd-ok', type: 'wake_display', command: '{}' } }));
+  });
+
   it('sessao com consentimento e o padrao; sem supervisao so se a empresa liberar', async () => {
     await assertSucceeds(openSession('manager1', { mode: 'attended', sessionId: 'rem-1' }));
     await assertFails(openSession('manager1', { mode: 'unattended', sessionId: 'rem-2' }));
@@ -671,6 +692,20 @@ describe('agente: politica e trilha de acessos', () => {
     await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: [] })));
     await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: ['msgbox', 'download_and_run'] })));
     await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: 'msgbox' })));
+  });
+
+  it('admin e owner gravam keepAwakeOnAc booleano e todos os 12 comandos permitidos; nao-booleano falha', async () => {
+    const all12 = [
+      'powershell', 'kill_process', 'msgbox', 'lock_screen', 'restart', 'shutdown',
+      'force_inventory', 'install_winget', 'uninstall_software', 'update_agent',
+      'wake_lan', 'wake_display',
+    ];
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: true, allowedCommands: all12 })));
+    await assertSucceeds(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', keepAwakeOnAc: false, allowedCommands: all12 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: 'yes', allowedCommands: all12 })));
+    await assertFails(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', keepAwakeOnAc: 1, allowedCommands: all12 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: null, allowedCommands: all12 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: [...all12, 'wake_lan'] })));
   });
 
   it('maquinas da empresa leem a politica; de outra empresa nao', async () => {

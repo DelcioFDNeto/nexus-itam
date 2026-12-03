@@ -14,6 +14,7 @@ import {
   Trash2,
   Wifi,
   WifiOff,
+  Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useConfirm } from '../ConfirmDialog';
@@ -24,6 +25,8 @@ import {
   detectDuplicateLiveDevices,
   dispatchAgentUpdate,
   dispatchBatchAgentUpdate,
+  dispatchWakeDevice,
+  extractDeviceMacs,
   findLiveDeviceForAsset,
   formatAccessId,
   isDeviceOnline,
@@ -68,6 +71,7 @@ const FleetTab = ({
   const [search, setSearch] = useState('');
   const [quickConnectInput, setQuickConnectInput] = useState('');
   const [updatingKey, setUpdatingKey] = useState('');
+  const [wakingKey, setWakingKey] = useState('');
   const [batchUpdating, setBatchUpdating] = useState(false);
   const [unifyingDuplicates, setUnifyingDuplicates] = useState(false);
   const [removingKey, setRemovingKey] = useState('');
@@ -259,6 +263,39 @@ const FleetTab = ({
       toast.error(e?.message || 'Erro ao enviar atualização para a máquina.');
     } finally {
       setUpdatingKey('');
+    }
+  };
+
+  const handleWakeMachine = async (item, devicePayload) => {
+    const key = item.liveDevice?.deviceKey || item.agent?.deviceKey || item.id;
+    if (!tenantId) return;
+    setWakingKey(key);
+    try {
+      const res = await dispatchWakeDevice({
+        tenantId,
+        targetDevice: item.liveDevice || devicePayload,
+        targetAsset: item,
+        liveDevices,
+        assets,
+        user: currentUser,
+        holdMinutes: 15,
+      });
+      if (res.mode === 'wake_lan') {
+        const peerNames = res.relayedBy.map((p) => p.hostname).join(', ');
+        toast.success(
+          `Wake-on-LAN enviado para ${res.targetHostname} via ${peerNames}${res.sameSubnet ? ' (mesma sub-rede)' : ''}. Aguarde 15–30s para a máquina subir.`
+        );
+      } else if (res.mode === 'wake_display') {
+        toast.success(`Tela despertada e ${res.targetHostname} mantido acordado por ${res.holdMinutes} min.`);
+      } else {
+        toast.info(
+          `Sinal de atenção enviado para ${res.targetHostname}. Atualize para v${AGENT_VERSION} para despertar tela automaticamente.`
+        );
+      }
+    } catch (e) {
+      toast.error(e?.message || 'Não foi possível acordar a máquina.');
+    } finally {
+      setWakingKey('');
     }
   };
 
@@ -699,6 +736,18 @@ const FleetTab = ({
                     )}
 
                     <div className="flex items-center gap-2 pt-1">
+                      {!a.onlineNow && (devKey || extractDeviceMacs(a.liveDevice, a).length > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => handleWakeMachine(a, devicePayload)}
+                          disabled={wakingKey === (devKey || a.id)}
+                          className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-300 font-bold text-xs transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+                          title="Enviar Wake-on-LAN pela rede local para acordar a máquina em standby"
+                        >
+                          <Zap size={14} className={wakingKey === (devKey || a.id) ? 'animate-pulse' : ''} />
+                          {wakingKey === (devKey || a.id) ? 'Acordando…' : 'Acordar'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onOpenRemote?.(devicePayload, a, 'screen')}
@@ -882,6 +931,18 @@ const FleetTab = ({
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {!a.onlineNow && (devKey || extractDeviceMacs(a.liveDevice, a).length > 0) && (
+                              <button
+                                type="button"
+                                onClick={() => handleWakeMachine(a, devicePayload)}
+                                disabled={wakingKey === (devKey || a.id)}
+                                className="min-h-[44px] inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-300 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 disabled:opacity-50"
+                                title="Acordar máquina em standby via Wake-on-LAN (Magic Packet na LAN)"
+                              >
+                                <Zap size={13} className={wakingKey === (devKey || a.id) ? 'animate-pulse' : ''} />
+                                {wakingKey === (devKey || a.id) ? 'Acordando…' : 'Acordar'}
+                              </button>
+                            )}
                             {a.outdated && devKey && (
                               <button
                                 type="button"

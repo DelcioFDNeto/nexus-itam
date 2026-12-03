@@ -483,6 +483,8 @@ const AgentManager = () => {
         asset={remoteModal.asset}
         currentUser={currentUser}
         initialTab={remoteModal.tab}
+        liveDevices={liveDevices}
+        assets={assets}
       />
     </div>
   );

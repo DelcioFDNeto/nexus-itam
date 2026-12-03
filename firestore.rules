@@ -507,7 +507,8 @@ service cloud.firestore {
     // Tipos de comando remoto que o NexusAgent conhece (espelha rmmService.REMOTE_COMMANDS).
     function remoteCommandTypes() {
       return ['powershell', 'kill_process', 'msgbox', 'lock_screen', 'restart', 'shutdown',
-        'force_inventory', 'install_winget', 'uninstall_software', 'update_agent'];
+        'force_inventory', 'install_winget', 'uninstall_software', 'update_agent',
+        'wake_lan', 'wake_display'];
     }
 
     // Executam codigo arbitrario como SYSTEM: so owner/admin enviam.
@@ -516,16 +517,17 @@ service cloud.firestore {
     }
 
     // Politica de execucao lida pelas maquinas: acesso remoto (desligado,
-    // com consentimento, sem supervisao), comandos remotos (e quais tipos) e
-    // intervalo do sinal.
+    // com consentimento, sem supervisao), comandos remotos (e quais tipos),
+    // manter acordado na energia e intervalo do sinal.
     match /agentPolicies/{tenantId} {
       allow get: if canManage(tenantId) || agentInTenant(tenantId);
       allow create, update: if isTenantAdmin(tenantId) &&
-        request.resource.data.keys().hasOnly(['remoteAccess', 'commandsEnabled', 'heartbeatSeconds', 'allowedCommands', 'updatedAt', 'updatedBy', 'updatedByUid']) &&
+        request.resource.data.keys().hasOnly(['remoteAccess', 'commandsEnabled', 'heartbeatSeconds', 'allowedCommands', 'keepAwakeOnAc', 'updatedAt', 'updatedBy', 'updatedByUid']) &&
         request.resource.data.remoteAccess in ['disabled', 'consent', 'unattended'] &&
         request.resource.data.commandsEnabled is bool &&
+        request.resource.data.get('keepAwakeOnAc', false) is bool &&
         request.resource.data.get('allowedCommands', []) is list &&
-        request.resource.data.get('allowedCommands', []).size() <= 10 &&
+        request.resource.data.get('allowedCommands', []).size() <= 12 &&
         request.resource.data.get('allowedCommands', []).hasOnly(remoteCommandTypes()) &&
         request.resource.data.heartbeatSeconds is int &&
         request.resource.data.heartbeatSeconds >= 30 &&

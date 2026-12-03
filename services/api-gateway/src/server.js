@@ -145,7 +145,7 @@ import { buildZipArchive } from '../../service-storage/src/services/zipBuilder.j
 import { buildOpenApiSpec, renderDocsHtml } from './openapiSpec.js';
 
 const GATEWAY_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CURRENT_AGENT_VERSION = '3.6.0';
+const CURRENT_AGENT_VERSION = '3.7.0';
 const COMPUTER_ASSET_TYPES_RE = /note|laptop|comp|desk|serv|workstation|all-in-one|pc/i;
 
 function loadBundledAgentBinary() {

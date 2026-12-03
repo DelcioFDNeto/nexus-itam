@@ -80,7 +80,7 @@ describe('Pacote Pré-Configurado do Agente (/api/v1/agent/package)', () => {
     expect(okRes.status).toBe(200);
     const saved = await okRes.json();
     expect(saved.configured).toBe(true);
-    expect(saved.agentVersion).toBe('3.6.0');
+    expect(saved.agentVersion).toBe('3.7.0');
 
     const statusRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/agent-config/status`, {
       headers: { authorization: `Bearer ${colabToken}` },

@@ -80,14 +80,14 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Nexus ITAM")]
 [assembly: AssemblyProduct("Nexus ITAM - NexusDesk & Vault Sync")]
 [assembly: AssemblyCopyright("Nexus ITAM")]
-[assembly: AssemblyVersion("3.6.0.0")]
-[assembly: AssemblyFileVersion("3.6.0.0")]
+[assembly: AssemblyVersion("3.7.0.0")]
+[assembly: AssemblyFileVersion("3.7.0.0")]
 
 namespace NexusITAM
 {
     internal static class AgentInfo
     {
-        public const string Version = "3.6.0";
+        public const string Version = "3.7.0";
         public const string DefaultRelayBase = "https://itam-api-164-152-195-199.sslip.io";
         public const string ServiceName = "NexusITAMAgent";
         public const string ServiceDisplayName = "Nexus ITAM Agent";
@@ -152,11 +152,43 @@ namespace NexusITAM
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern bool DeleteFile(string path);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint SetThreadExecutionState(uint esFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessageTimeout(
+            IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam,
+            uint flags, uint timeoutMs, out UIntPtr result);
+
+        public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+        public const uint ES_DISPLAY_REQUIRED = 0x00000002;
+        public const uint ES_CONTINUOUS = 0x80000000;
+
         public const uint INPUT_MOUSE = 0;
+        public const uint MOUSEEVENTF_MOVE = 0x0001;
         public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
         public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
         public const uint MOUSEEVENTF_HWHEEL = 0x1000;
         public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+        public const uint WM_SYSCOMMAND = 0x0112;
+        public const uint SC_MONITORPOWER = 0xF170;
+        public const uint SMTO_ABORTIFHUNG = 0x0002;
+        public static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public uint BatteryLifeTime;
+            public uint BatteryFullLifeTime;
+        }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -506,6 +538,7 @@ namespace NexusITAM
         public static bool DisableRemoteAccess { get { return Flag("DisableRemoteAccess"); } }
         public static bool RequireConsent { get { return Flag("RequireConsent"); } }
         public static bool DisableAgentUpdate { get { return Flag("DisableAgentUpdate"); } }
+        public static bool DisableKeepAwake { get { return Flag("DisableKeepAwake"); } }
 
         /// <summary>Resumo enviado no sinal de vida: o console mostra o que a maquina travou.</summary>
         public static Dictionary<string, object> Snapshot()
@@ -516,6 +549,7 @@ namespace NexusITAM
             s["disableRemoteAccess"] = DisableRemoteAccess;
             s["requireConsent"] = RequireConsent;
             s["disableAgentUpdate"] = DisableAgentUpdate;
+            s["disableKeepAwake"] = DisableKeepAwake;
             return s;
         }
     }
@@ -1931,6 +1965,7 @@ namespace NexusITAM
         public string RemoteAccess = "consent";
         public bool CommandsEnabled = true;
         public int HeartbeatSeconds = 30;
+        public bool KeepAwakeOnAc = false;
         /// <summary>Tipos de comando liberados pela empresa (null = todos, empresas anteriores a 3.6).</summary>
         public HashSet<string> AllowedCommands;
 
@@ -1947,6 +1982,7 @@ namespace NexusITAM
             if (mode == "disabled" || mode == "consent" || mode == "unattended") p.RemoteAccess = mode;
             p.CommandsEnabled = Json.Bool(fields, "commandsEnabled", true);
             p.HeartbeatSeconds = (int)Math.Max(30, Math.Min(900, Json.Long(fields, "heartbeatSeconds", 30)));
+            p.KeepAwakeOnAc = Json.Bool(fields, "keepAwakeOnAc", false);
             object allowed;
             if (fields.TryGetValue("allowedCommands", out allowed) && allowed is List<object>)
             {
@@ -2111,6 +2147,78 @@ namespace NexusITAM
                 }
             }
             catch { }
+        }
+
+        private static readonly string[] VirtualNicMarkers =
+        {
+            "virtual", "vmware", "hyper-v", "vethernet", "loopback", "tap-", "wintun",
+            "zerotier", "tailscale", "hamachi", "radmin", "bluetooth", "teredo", "isatap", "wireguard"
+        };
+
+        private static bool IsLikelyVirtualNic(NetworkInterface ni)
+        {
+            string desc = ((ni.Description ?? "") + " " + (ni.Name ?? "")).ToLowerInvariant();
+            for (int i = 0; i < VirtualNicMarkers.Length; i++)
+            {
+                if (desc.Contains(VirtualNicMarkers[i])) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Coleta todos os MACs fisicos ativos e enderecos de broadcast IPv4 de sub-rede
+        /// para permitir Wake-on-LAN confiavel mesmo em maquinas com Ethernet + Wi-Fi.
+        /// </summary>
+        public static void CollectWakeNetwork(out List<string> macs, out List<string> broadcasts)
+        {
+            macs = new List<string>();
+            broadcasts = new List<string>();
+            HashSet<string> seenMacs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> seenBcast = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (IsLikelyVirtualNic(ni)) continue;
+
+                    byte[] bytes = ni.GetPhysicalAddress().GetAddressBytes();
+                    if (bytes.Length == 6)
+                    {
+                        string mac = string.Format(CultureInfo.InvariantCulture, "{0:X2}:{1:X2}:{2:X2}:{3:X2}:{4:X2}:{5:X2}",
+                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
+                        if (mac != "00:00:00:00:00:00" && mac != "FF:FF:FF:FF:FF:FF" && seenMacs.Add(mac) && macs.Count < 6)
+                        {
+                            macs.Add(mac);
+                        }
+                    }
+
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    if (props == null || props.UnicastAddresses == null) continue;
+                    foreach (UnicastIPAddressInformation addr in props.UnicastAddresses)
+                    {
+                        if (addr.Address == null || addr.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        if (IPAddress.IsLoopback(addr.Address)) continue;
+                        if (addr.IPv4Mask == null) continue;
+                        byte[] ipBytes = addr.Address.GetAddressBytes();
+                        byte[] maskBytes = addr.IPv4Mask.GetAddressBytes();
+                        if (ipBytes.Length != 4 || maskBytes.Length != 4) continue;
+                        byte[] bcastBytes = new byte[4];
+                        for (int i = 0; i < 4; i++) bcastBytes[i] = (byte)(ipBytes[i] | (byte)(~maskBytes[i]));
+                        string bcast = new IPAddress(bcastBytes).ToString();
+                        if (seenBcast.Add(bcast) && broadcasts.Count < 6) broadcasts.Add(bcast);
+                    }
+                }
+            }
+            catch { }
+
+            if (macs.Count == 0)
+            {
+                string pIp, pMac;
+                PrimaryNetwork(out pIp, out pMac);
+                if (!string.IsNullOrEmpty(pMac)) macs.Add(pMac);
+            }
         }
 
         public static DateTime BootTimeUtc
@@ -3215,6 +3323,449 @@ namespace NexusITAM
         }
     }
 
+    /// <summary>
+    /// Gerenciamento de energia e despertar do sistema/monitor (Modern Standby / S0ix / tela desligada).
+    /// SetThreadExecutionState com ES_CONTINUOUS e por-thread no Windows: ApplyExecutionState
+    /// deve ser chamado sempre da thread principal do AgentEngine.
+    /// </summary>
+    internal static class PowerManager
+    {
+        private static uint _appliedFlags = NativeMethods.ES_CONTINUOUS;
+        private static DateTime _lastApplyUtc = DateTime.MinValue;
+
+        public static bool IsOnAcPower()
+        {
+            try
+            {
+                NativeMethods.SYSTEM_POWER_STATUS st;
+                if (NativeMethods.GetSystemPowerStatus(out st)) return st.ACLineStatus == 1;
+            }
+            catch { }
+            return false;
+        }
+
+        public static string PowerSourceLabel()
+        {
+            try
+            {
+                NativeMethods.SYSTEM_POWER_STATUS st;
+                if (NativeMethods.GetSystemPowerStatus(out st))
+                {
+                    if (st.ACLineStatus == 1) return "ac";
+                    if (st.ACLineStatus == 0) return "battery";
+                }
+            }
+            catch { }
+            return "unknown";
+        }
+
+        public static void ApplyExecutionState(bool keepSystem, bool keepDisplay)
+        {
+            uint desired = NativeMethods.ES_CONTINUOUS;
+            if (keepSystem || keepDisplay) desired |= NativeMethods.ES_SYSTEM_REQUIRED;
+            if (keepDisplay) desired |= NativeMethods.ES_DISPLAY_REQUIRED;
+            DateTime now = DateTime.UtcNow;
+            if (desired == _appliedFlags && (desired == NativeMethods.ES_CONTINUOUS || (now - _lastApplyUtc).TotalSeconds < 25))
+            {
+                return;
+            }
+            try
+            {
+                NativeMethods.SetThreadExecutionState(desired);
+                _appliedFlags = desired;
+                _lastApplyUtc = now;
+            }
+            catch { }
+        }
+
+        public static void ReleaseExecutionState()
+        {
+            try
+            {
+                NativeMethods.SetThreadExecutionState(NativeMethods.ES_CONTINUOUS);
+                _appliedFlags = NativeMethods.ES_CONTINUOUS;
+                _lastApplyUtc = DateTime.MinValue;
+            }
+            catch { }
+        }
+
+        /// <summary>Reinicia o contador de inatividade do Windows (chamada pontual, sem travar estado).</summary>
+        public static void PulseSystemWake()
+        {
+            try
+            {
+                NativeMethods.SetThreadExecutionState(NativeMethods.ES_SYSTEM_REQUIRED);
+            }
+            catch { }
+        }
+
+        /// <summary>Acorda o sistema e o monitor (sem mover o ponteiro do colaborador).</summary>
+        public static void PulseWakeDisplay(bool interactiveDesktop)
+        {
+            try
+            {
+                NativeMethods.SetThreadExecutionState(NativeMethods.ES_SYSTEM_REQUIRED | NativeMethods.ES_DISPLAY_REQUIRED);
+            }
+            catch { }
+            if (!interactiveDesktop) return;
+            try
+            {
+                NativeMethods.INPUT[] inputs = new NativeMethods.INPUT[1];
+                inputs[0].type = NativeMethods.INPUT_MOUSE;
+                inputs[0].u.mi.dx = 0;
+                inputs[0].u.mi.dy = 0;
+                inputs[0].u.mi.dwFlags = NativeMethods.MOUSEEVENTF_MOVE;
+                NativeMethods.SendInput(1, inputs, Marshal.SizeOf(typeof(NativeMethods.INPUT)));
+            }
+            catch { }
+            try
+            {
+                UIntPtr ignored;
+                NativeMethods.SendMessageTimeout(
+                    NativeMethods.HWND_BROADCAST,
+                    NativeMethods.WM_SYSCOMMAND,
+                    new UIntPtr(NativeMethods.SC_MONITORPOWER),
+                    new IntPtr(-1),
+                    NativeMethods.SMTO_ABORTIFHUNG,
+                    500,
+                    out ignored);
+                if (ignored == UIntPtr.Zero) { }
+            }
+            catch { }
+        }
+
+        private static readonly string[] NicWakeInclude =
+        {
+            "ethernet", "gigabit", "gbe", "lan", "network", "realtek", "intel", "broadcom",
+            "marvell", "killer", "qualcomm", "wi-fi", "wifi", "wireless", "nic", "pci"
+        };
+
+        private static readonly string[] NicWakeExclude =
+        {
+            "hid", "keyboard", "teclado", "mouse", "hub", "audio", "camera", "bluetooth", "fingerprint", "biometric", "touch"
+        };
+
+        /// <summary>
+        /// Melhor esforco na instalacao (como admin): habilita o despertar pelo adaptador de rede
+        /// no Windows via powercfg /deviceenablewake. Nunca falha a instalacao.
+        /// </summary>
+        public static void EnableNicWakeBestEffort()
+        {
+            try
+            {
+                string powercfg = Path.Combine(Environment.SystemDirectory, "powercfg.exe");
+                if (!File.Exists(powercfg)) return;
+                ProcessStartInfo queryPsi = new ProcessStartInfo(powercfg, "/devicequery wake_programmable")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                string listing = "";
+                using (Process p = Process.Start(queryPsi))
+                {
+                    listing = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(5000);
+                }
+                if (string.IsNullOrEmpty(listing)) return;
+                int enabled = 0;
+                string[] lines = listing.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < lines.Length && enabled < 8; i++)
+                {
+                    string dev = lines[i].Trim();
+                    if (dev.Length < 4 || dev.IndexOf('"') >= 0) continue;
+                    string lower = dev.ToLowerInvariant();
+                    bool excluded = false;
+                    for (int e = 0; e < NicWakeExclude.Length; e++)
+                    {
+                        if (lower.Contains(NicWakeExclude[e])) { excluded = true; break; }
+                    }
+                    if (excluded) continue;
+                    bool included = false;
+                    for (int k = 0; k < NicWakeInclude.Length; k++)
+                    {
+                        if (lower.Contains(NicWakeInclude[k])) { included = true; break; }
+                    }
+                    if (!included) continue;
+                    try
+                    {
+                        ProcessStartInfo enPsi = new ProcessStartInfo(powercfg, "/deviceenablewake \"" + dev + "\"")
+                        {
+                            CreateNoWindow = true,
+                            UseShellExecute = false,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true
+                        };
+                        using (Process ep = Process.Start(enPsi))
+                        {
+                            ep.WaitForExit(4000);
+                            if (ep.ExitCode == 0) enabled++;
+                        }
+                    }
+                    catch { }
+                }
+                if (enabled > 0) AgentLog.Write("Wake-on-LAN habilitado no Windows para {0} adaptador(es) de rede.", enabled);
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Aviso ao habilitar Wake-on-LAN via powercfg: {0}", ex.Message);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Envio de Magic Packet Wake-on-LAN (102 bytes: 6x 0xFF + 16x MAC) por um agente online
+    /// na mesma rede local para acordar notebooks/PCs em standby (S3/S4/S5).
+    /// Seguranca: aceita apenas MACs validos (ate 8) e destinos estritamente de rede local
+    /// (255.255.255.255, RFC1918 ou link-local 169.254.0.0/16) — nunca IPs publicos.
+    /// </summary>
+    internal static class WakeOnLan
+    {
+        private const int MaxMacs = 8;
+        private const int MaxBroadcasts = 8;
+        private static readonly Regex MacPattern = new Regex(@"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$");
+
+        private static byte[] ParseMac(string raw, out string normalized)
+        {
+            normalized = "";
+            if (string.IsNullOrEmpty(raw)) return null;
+            string s = raw.Trim();
+            if (!MacPattern.IsMatch(s)) return null;
+            string[] parts = s.Split(':', '-');
+            if (parts.Length != 6) return null;
+            byte[] mac = new byte[6];
+            bool allZero = true;
+            bool allFf = true;
+            for (int i = 0; i < 6; i++)
+            {
+                byte b;
+                if (!byte.TryParse(parts[i], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out b)) return null;
+                mac[i] = b;
+                if (b != 0x00) allZero = false;
+                if (b != 0xFF) allFf = false;
+            }
+            if (allZero || allFf) return null;
+            normalized = string.Format(CultureInfo.InvariantCulture, "{0:X2}:{1:X2}:{2:X2}:{3:X2}:{4:X2}:{5:X2}",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            return mac;
+        }
+
+        private static bool IsAllowedLanBroadcast(IPAddress ip)
+        {
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = ip.GetAddressBytes();
+            if (b.Length != 4) return false;
+            if (b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 255) return true;
+            if (b[0] == 10) return true;
+            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+            if (b[0] == 192 && b[1] == 168) return true;
+            if (b[0] == 169 && b[1] == 254) return true;
+            return false;
+        }
+
+        private static byte[] BuildMagicPacket(byte[] mac)
+        {
+            byte[] packet = new byte[102];
+            for (int i = 0; i < 6; i++) packet[i] = 0xFF;
+            for (int i = 0; i < 16; i++) Buffer.BlockCopy(mac, 0, packet, 6 + (i * 6), 6);
+            return packet;
+        }
+
+        private static void CollectStrings(object raw, List<string> target)
+        {
+            if (raw == null) return;
+            string single = raw as string;
+            if (single != null)
+            {
+                if (!string.IsNullOrEmpty(single.Trim())) target.Add(single.Trim());
+                return;
+            }
+            System.Collections.IEnumerable seq = raw as System.Collections.IEnumerable;
+            if (seq == null) return;
+            foreach (object item in seq)
+            {
+                string s = item as string;
+                if (!string.IsNullOrEmpty(s) && !string.IsNullOrEmpty(s.Trim())) target.Add(s.Trim());
+            }
+        }
+
+        public static string Send(string payload, out int exitCode)
+        {
+            exitCode = 0;
+            List<string> rawMacs = new List<string>();
+            List<string> rawBroadcasts = new List<string>();
+            string targetHostname = "";
+
+            string trimmed = (payload ?? "").Trim();
+            if (trimmed.StartsWith("{", StringComparison.Ordinal))
+            {
+                Dictionary<string, object> obj = Json.ParseObject(trimmed);
+                if (obj != null)
+                {
+                    object v;
+                    if (obj.TryGetValue("macs", out v)) CollectStrings(v, rawMacs);
+                    if (obj.TryGetValue("mac", out v)) CollectStrings(v, rawMacs);
+                    if (obj.TryGetValue("broadcasts", out v)) CollectStrings(v, rawBroadcasts);
+                    if (obj.TryGetValue("broadcast", out v)) CollectStrings(v, rawBroadcasts);
+                    targetHostname = Json.Str(obj, "targetHostname").Trim();
+                }
+            }
+            else if (trimmed.Length > 0)
+            {
+                string[] parts = trimmed.Split(new char[] { ',', ';', ' ', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < parts.Length; i++) rawMacs.Add(parts[i]);
+            }
+
+            List<byte[]> macBytesList = new List<byte[]>();
+            List<string> validMacs = new List<string>();
+            HashSet<string> seenMacs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < rawMacs.Count && validMacs.Count < MaxMacs; i++)
+            {
+                string norm;
+                byte[] mb = ParseMac(rawMacs[i], out norm);
+                if (mb != null && seenMacs.Add(norm))
+                {
+                    macBytesList.Add(mb);
+                    validMacs.Add(norm);
+                }
+            }
+            if (validMacs.Count == 0)
+            {
+                exitCode = 2;
+                return "Nenhum endereco MAC valido informado para Wake-on-LAN.";
+            }
+
+            List<IPAddress> targetIps = new List<IPAddress>();
+            HashSet<string> seenIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            targetIps.Add(IPAddress.Broadcast);
+            seenIps.Add("255.255.255.255");
+            for (int i = 0; i < rawBroadcasts.Count && targetIps.Count < MaxBroadcasts; i++)
+            {
+                IPAddress ip;
+                if (IPAddress.TryParse(rawBroadcasts[i], out ip) && IsAllowedLanBroadcast(ip) && seenIps.Add(ip.ToString()))
+                {
+                    targetIps.Add(ip);
+                }
+            }
+
+            // Descobre interfaces IPv4 ativas locais e os respectivos broadcasts de sub-rede
+            List<IPAddress> localIps = new List<IPAddress>();
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    if (props == null || props.UnicastAddresses == null) continue;
+                    foreach (UnicastIPAddressInformation addr in props.UnicastAddresses)
+                    {
+                        if (addr.Address == null || addr.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        if (IPAddress.IsLoopback(addr.Address)) continue;
+                        localIps.Add(addr.Address);
+                        if (addr.IPv4Mask != null && targetIps.Count < MaxBroadcasts + 4)
+                        {
+                            byte[] ipB = addr.Address.GetAddressBytes();
+                            byte[] maskB = addr.IPv4Mask.GetAddressBytes();
+                            if (ipB.Length == 4 && maskB.Length == 4)
+                            {
+                                byte[] bcB = new byte[4];
+                                for (int k = 0; k < 4; k++) bcB[k] = (byte)(ipB[k] | (byte)(~maskB[k]));
+                                IPAddress bcIp = new IPAddress(bcB);
+                                if (IsAllowedLanBroadcast(bcIp) && seenIps.Add(bcIp.ToString())) targetIps.Add(bcIp);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            int[] ports = { 9, 7 };
+            int packetsSent = 0;
+            int interfacesUsed = 0;
+
+            for (int burst = 0; burst < 3; burst++)
+            {
+                if (burst > 0) Thread.Sleep(250);
+                int burstInterfaces = 0;
+                for (int l = 0; l < localIps.Count; l++)
+                {
+                    try
+                    {
+                        using (UdpClient client = new UdpClient(new IPEndPoint(localIps[l], 0)))
+                        {
+                            client.EnableBroadcast = true;
+                            burstInterfaces++;
+                            for (int m = 0; m < macBytesList.Count; m++)
+                            {
+                                byte[] packet = BuildMagicPacket(macBytesList[m]);
+                                for (int t = 0; t < targetIps.Count; t++)
+                                {
+                                    for (int p = 0; p < ports.Length; p++)
+                                    {
+                                        try
+                                        {
+                                            client.Send(packet, packet.Length, new IPEndPoint(targetIps[t], ports[p]));
+                                            packetsSent++;
+                                        }
+                                        catch { }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                if (burstInterfaces == 0)
+                {
+                    try
+                    {
+                        using (UdpClient client = new UdpClient())
+                        {
+                            client.EnableBroadcast = true;
+                            burstInterfaces = 1;
+                            for (int m = 0; m < macBytesList.Count; m++)
+                            {
+                                byte[] packet = BuildMagicPacket(macBytesList[m]);
+                                for (int t = 0; t < targetIps.Count; t++)
+                                {
+                                    for (int p = 0; p < ports.Length; p++)
+                                    {
+                                        try
+                                        {
+                                            client.Send(packet, packet.Length, new IPEndPoint(targetIps[t], ports[p]));
+                                            packetsSent++;
+                                        }
+                                        catch { }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                if (burst == 0) interfacesUsed = burstInterfaces;
+            }
+
+            if (packetsSent == 0)
+            {
+                exitCode = 1;
+                return "Falha ao transmitir pacotes Wake-on-LAN nas interfaces locais.";
+            }
+
+            List<string> destNames = new List<string>();
+            for (int i = 0; i < targetIps.Count; i++) destNames.Add(targetIps[i].ToString());
+            string label = string.IsNullOrEmpty(targetHostname) ? string.Join(", ", validMacs.ToArray()) : targetHostname + " (" + string.Join(", ", validMacs.ToArray()) + ")";
+            string summary = string.Format(CultureInfo.InvariantCulture,
+                "Wake-on-LAN enviado para {0}: {1} pacotes UDP (portas 7/9, 3 rajadas) em {2} interface(s) -> {3}.",
+                label, packetsSent, interfacesUsed, string.Join(", ", destNames.ToArray()));
+            AgentLog.Write(summary);
+            return summary;
+        }
+    }
+
     internal static class Commands
     {
         public const int MaxCommandLength = 8000;
@@ -3222,7 +3773,7 @@ namespace NexusITAM
 
         public static bool NeedsUserSession(string type)
         {
-            return type == "msgbox" || type == "lock_screen";
+            return type == "msgbox" || type == "lock_screen" || type == "wake_display";
         }
 
         /// <summary>Executa codigo arbitrario como SYSTEM (bloqueavel por GPO: DisableRemoteShell).</summary>
@@ -3291,6 +3842,8 @@ namespace NexusITAM
                         " --silent --accept-source-agreements --disable-interactivity 2>&1", 600000, out exitCode);
                 case "update_agent":
                     return AgentUpdater.Stage(command, cfg, out exitCode);
+                case "wake_lan":
+                    return WakeOnLan.Send(command, out exitCode);
                 default:
                     exitCode = 1;
                     return "Tipo de comando desconhecido: " + type;
@@ -3576,6 +4129,7 @@ namespace NexusITAM
         private DateTime _lastTraySpawnAttempt = DateTime.MinValue;
         private DateTime _awakeUntil = DateTime.MinValue;
         private DateTime _localAwakeUntil = DateTime.MinValue;
+        private DateTime _displayWakeUntil = DateTime.MinValue;
         private DateTime _retryAt = DateTime.MinValue;
         private DateTime _inventoryDueAt = DateTime.MinValue;
         private int _failures;
@@ -3647,13 +4201,14 @@ namespace NexusITAM
                 }
                 CleanupMachineWorkDirs();
                 EventAudit.Write(EventAudit.AgentStarted, EventLogEntryType.Information, string.Format(CultureInfo.InvariantCulture,
-                    "Nexus ITAM Agent {0} iniciado. Politica local: comandos {1}, PowerShell {2}, acesso remoto {3}, sem supervisao {4}, atualizacao remota {5}.",
+                    "Nexus ITAM Agent {0} iniciado. Politica local: comandos {1}, PowerShell {2}, acesso remoto {3}, sem supervisao {4}, atualizacao remota {5}, manter acordado AC {6}.",
                     AgentInfo.Version,
                     LocalPolicy.DisableRemoteCommands ? "BLOQUEADOS" : "conforme nuvem",
                     LocalPolicy.DisableRemoteShell ? "BLOQUEADO" : "conforme nuvem",
                     LocalPolicy.DisableRemoteAccess ? "BLOQUEADO" : "conforme nuvem",
                     LocalPolicy.RequireConsent ? "BLOQUEADO" : "conforme nuvem",
-                    LocalPolicy.DisableAgentUpdate ? "BLOQUEADA" : "conforme nuvem"));
+                    LocalPolicy.DisableAgentUpdate ? "BLOQUEADA" : "conforme nuvem",
+                    LocalPolicy.DisableKeepAwake ? "BLOQUEADO" : "conforme nuvem"));
             }
             _thread = new Thread(Loop);
             _thread.IsBackground = true;
@@ -3829,30 +4384,45 @@ namespace NexusITAM
         private void Loop()
         {
             AgentLog.Write("Agente {0} iniciado ({1}).", AgentInfo.Version, _isService ? "servico" : "bandeja");
-            while (_running)
+            try
             {
-                int waitMs = 500;
-                try
+                while (_running)
                 {
-                    waitMs = Tick();
-                }
-                catch (Exception ex)
-                {
-                    AgentLog.Write("Erro no laco: {0}", ex);
-                    waitMs = 5000;
-                }
-                if (_syncEvent != null)
-                {
-                    if (WaitHandle.WaitAny(new WaitHandle[] { _kick, _syncEvent }, waitMs) == 1)
+                    int waitMs = 500;
+                    try
                     {
-                        _forceInventory = true;
+                        waitMs = Tick();
+                    }
+                    catch (Exception ex)
+                    {
+                        AgentLog.Write("Erro no laco: {0}", ex);
+                        waitMs = 5000;
+                    }
+                    if (_syncEvent != null)
+                    {
+                        if (WaitHandle.WaitAny(new WaitHandle[] { _kick, _syncEvent }, waitMs) == 1)
+                        {
+                            _forceInventory = true;
+                        }
+                    }
+                    else
+                    {
+                        _kick.WaitOne(waitMs);
                     }
                 }
-                else
-                {
-                    _kick.WaitOne(waitMs);
-                }
             }
+            finally
+            {
+                PowerManager.ReleaseExecutionState();
+            }
+        }
+
+        private void ApplyPowerPolicy(DateTime now)
+        {
+            bool holdDisplay = _session.Active || now < _displayWakeUntil;
+            bool holdSystem = holdDisplay ||
+                (DoesTelemetry() && _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake && PowerManager.IsOnAcPower());
+            PowerManager.ApplyExecutionState(holdSystem, holdDisplay);
         }
 
         private int Tick()
@@ -3874,6 +4444,7 @@ namespace NexusITAM
             if (!_verified) VerifyEnrollment();
             if (_revoked) return 1000;
             RefreshPolicy(false);
+            ApplyPowerPolicy(now);
 
             if (_isService && (now - _lastTraySpawnAttempt).TotalSeconds >= 20)
             {
@@ -4022,6 +4593,9 @@ namespace NexusITAM
             f["updatedAt"] = _cloud.ServerNowUtc;
             f["heartbeatSeconds"] = _policy.HeartbeatSeconds;
             Dictionary<string, object> caps = new Dictionary<string, object>();
+            List<string> wolMacs;
+            List<string> wolBroadcasts;
+            MachineIdentity.CollectWakeNetwork(out wolMacs, out wolBroadcasts);
             caps["service"] = _isService || ServiceRunning();
             caps["remoteAccess"] = _policy.RemoteAccess;
             caps["commands"] = _policy.CommandsEnabled;
@@ -4032,6 +4606,12 @@ namespace NexusITAM
             caps["deltaFrames"] = true;
             caps["keyCombos"] = true;
             caps["verifiedUpdate"] = true;
+            caps["wakeOnLan"] = true;
+            caps["wakeDisplay"] = true;
+            caps["keepAwakeOnAc"] = _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake;
+            caps["powerSource"] = PowerManager.PowerSourceLabel();
+            caps["wolMacs"] = wolMacs.ToArray();
+            caps["wolBroadcasts"] = wolBroadcasts.ToArray();
             caps["localPolicy"] = LocalPolicy.Snapshot();
             f["capabilities"] = caps;
             f["metrics"] = Telemetry.Metrics();
@@ -4059,6 +4639,7 @@ namespace NexusITAM
             bool wasAwake = DateTime.UtcNow < _awakeUntil;
             _awakeUntil = until;
             if (!wasAwake) AgentLog.Write("Console pediu atencao: canal de controle ativo ate {0:HH:mm:ss}.", _awakeUntil.ToLocalTime());
+            PowerManager.PulseSystemWake();
             if (_isService)
             {
                 try { File.WriteAllText(AgentPaths.WakeFile, _awakeUntil.ToString("o", CultureInfo.InvariantCulture)); } catch { }
@@ -4183,6 +4764,35 @@ namespace NexusITAM
                             Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "tsdiscon.exe")) { CreateNoWindow = true, UseShellExecute = false });
                             output = "Estacao de trabalho bloqueada pelo servico.";
                         }
+                    }
+                    else if (type == "wake_display")
+                    {
+                        int holdMinutes = 15;
+                        string rawWake = (command ?? "").Trim();
+                        if (rawWake.StartsWith("{", StringComparison.Ordinal))
+                        {
+                            Dictionary<string, object> wobj = Json.ParseObject(rawWake);
+                            holdMinutes = (int)Json.Long(wobj, "holdMinutes", 15);
+                        }
+                        else if (rawWake.Length > 0)
+                        {
+                            int parsedMin;
+                            if (int.TryParse(rawWake, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedMin)) holdMinutes = parsedMin;
+                        }
+                        holdMinutes = Math.Max(1, Math.Min(120, holdMinutes));
+                        DateTime wakeNow = DateTime.UtcNow;
+                        _displayWakeUntil = wakeNow.AddMinutes(holdMinutes);
+                        DateTime localUntil = wakeNow.AddMinutes(Math.Max(holdMinutes, 15));
+                        if (localUntil > _localAwakeUntil) _localAwakeUntil = localUntil;
+                        PowerManager.PulseWakeDisplay(!_isService);
+                        if (_isService && !TrayRunning())
+                        {
+                            NativeMethods.LaunchTrayInActiveUserSession(AgentPaths.InstalledExe);
+                        }
+                        _kick.Set();
+                        output = string.Format(CultureInfo.InvariantCulture,
+                            "Tela e sistema despertados; maquina mantida acordada por {0} min ({1}).",
+                            holdMinutes, _isService ? "servico" : "sessao ativa");
                     }
                     else if (type == "force_inventory")
                     {
@@ -4547,9 +5157,15 @@ namespace NexusITAM
                 // mesmo que a nuvem libere "sem supervisao".
                 string decision;
                 if (LocalPolicy.DisableRemoteAccess || _policy.RemoteAccess == "disabled") decision = "refused_policy";
-                else if (_session.Mode == "unattended" && _policy.RemoteAccess == "unattended" && !LocalPolicy.RequireConsent) decision = "active";
+                else if (_session.Mode == "unattended" && _policy.RemoteAccess == "unattended" && !LocalPolicy.RequireConsent)
+                {
+                    PowerManager.PulseWakeDisplay(!_isService);
+                    decision = "active";
+                }
                 else
                 {
+                    // Acorda o monitor antes de exibir o dialogo para o colaborador ver o pedido.
+                    PowerManager.PulseWakeDisplay(!_isService);
                     // O console mostra "aguardando o colaborador" enquanto o dialogo esta aberto.
                     lock (_sync)
                     {
@@ -4576,7 +5192,11 @@ namespace NexusITAM
                         sessionId, _session.Operator, _session.Mode, MachineIdentity.LoggedUser(false)));
                 if (_ui != null) _ui.ShowSession(_session.Active, _session.Operator);
                 _forceHeartbeat = true;
-                if (_session.Active) _streamKick.Set();
+                if (_session.Active)
+                {
+                    _kick.Set();
+                    _streamKick.Set();
+                }
             }
 
             if (!_session.Active || sessionId != _session.Id) return;
@@ -6049,6 +6669,7 @@ namespace NexusITAM
             TrustedFile.EnsurePrivateDir(AgentPaths.MachineScriptDir);
             TrustedFile.EnsurePrivateDir(AgentPaths.UpdateDir);
             EventAudit.EnsureSource();
+            PowerManager.EnableNicWakeBestEffort();
 
             string binPath = "\"\\\"" + target + "\\\" --service\"";
             string output;

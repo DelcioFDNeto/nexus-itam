@@ -1,7 +1,7 @@
 // src/components/assets/AgentInventoryCard.jsx
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Activity, AlertTriangle, Battery, CheckCircle2, Cpu, Download, HardDrive, Monitor, Network, Package, Search, ShieldAlert, ShieldCheck, Terminal, UserCheck, Users, Wifi,
+  Activity, AlertTriangle, Battery, CheckCircle2, Cpu, Download, HardDrive, Monitor, Network, Package, Search, ShieldAlert, ShieldCheck, Terminal, UserCheck, Users, Wifi, Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '../../contexts/AuthContext';
@@ -12,6 +12,7 @@ import { firebaseConfig } from '../../services/firebase';
 import { getGatewayBaseUrl, microservicesApi } from '../../services/microservicesClient';
 import { getAgentToken } from '../../services/tenantSecretService';
 import {
+  dispatchWakeDevice,
   findLiveDeviceForAsset,
   formatAccessId,
   isDeviceOnline,
@@ -63,6 +64,7 @@ const AgentInventoryCard = ({ asset }) => {
   const [showAllSoftware, setShowAllSoftware] = useState(false);
   const [busy, setBusy] = useState(false);
   const [downloadingPkg, setDownloadingPkg] = useState(false);
+  const [waking, setWaking] = useState(false);
   const [liveDevices, setLiveDevices] = useState([]);
   const [remoteModal, setRemoteModal] = useState({ open: false, tab: 'screen' });
   const lastSeenKey = String(asset.agent?.collectedAt || '');
@@ -249,7 +251,40 @@ const AgentInventoryCard = ({ asset }) => {
     internalId: asset.internalId,
     loggedUser: asset.agent?.loggedUser || asset.assignedTo,
     ipAddress: asset.agent?.ip,
+    macAddress: asset.agent?.mac,
     osCaption: asset.agent?.os,
+  };
+
+  const handleWakeAsset = async () => {
+    const tenantId = currentUser?.tenantId;
+    if (!tenantId) return;
+    setWaking(true);
+    try {
+      const res = await dispatchWakeDevice({
+        tenantId,
+        targetDevice: remoteDevicePayload,
+        targetAsset: asset,
+        liveDevices,
+        user: currentUser,
+        holdMinutes: 15,
+      });
+      if (res.mode === 'wake_lan') {
+        const peerNames = res.relayedBy.map((p) => p.hostname).join(', ');
+        toast.success(
+          `Wake-on-LAN enviado para ${res.targetHostname} via ${peerNames}${res.sameSubnet ? ' (mesma sub-rede)' : ''}. Aguarde 15–30s.`
+        );
+      } else if (res.mode === 'wake_display') {
+        toast.success(`Tela despertada e ${res.targetHostname} mantido acordado por ${res.holdMinutes} min.`);
+      } else {
+        toast.info(
+          `Sinal de atenção enviado para ${res.targetHostname}. Atualize para v${AGENT_VERSION} para despertar tela automaticamente.`
+        );
+      }
+    } catch (error) {
+      toast.error(error?.message || 'Não foi possível acordar o equipamento.');
+    } finally {
+      setWaking(false);
+    }
   };
 
   return (
@@ -270,6 +305,24 @@ const AgentInventoryCard = ({ asset }) => {
           {healthBadge}
           {canRemote && (
             <>
+              <button
+                type="button"
+                onClick={handleWakeAsset}
+                disabled={waking}
+                title={
+                  onlineNow
+                    ? 'Acordar a tela e manter o computador acordado por 15 minutos'
+                    : 'Enviar pacote Wake-on-LAN via outro agente online na rede para acordar o computador em standby'
+                }
+                className={`min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl font-bold text-xs transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
+                  onlineNow
+                    ? 'border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                    : 'bg-amber-500 hover:bg-amber-600 text-slate-950 font-black shadow-sm'
+                }`}
+              >
+                <Zap size={13} className={waking ? 'animate-pulse' : ''} aria-hidden="true" />
+                {waking ? 'Acordando…' : onlineNow ? 'Acordar Tela' : 'Acordar (WoL)'}
+              </button>
               <button
                 type="button"
                 onClick={() => setRemoteModal({ open: true, tab: 'screen' })}
@@ -486,6 +539,7 @@ const AgentInventoryCard = ({ asset }) => {
         asset={asset}
         currentUser={currentUser}
         initialTab={remoteModal.tab}
+        liveDevices={liveDevices}
       />
     </section>
   );

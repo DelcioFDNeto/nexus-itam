@@ -29,11 +29,17 @@ const {
   isCommandAllowed,
   newRemoteSessionId,
   clearRemoteInputEvents,
+  computeSubnetPrefix24,
   detectDuplicateLiveDevices,
   dispatchAgentUpdate,
   dispatchBatchAgentUpdate,
+  dispatchWakeDevice,
+  extractDeviceBroadcasts,
+  extractDeviceMacs,
   findLiveDeviceForAsset,
+  normalizeMacAddress,
   sanitizeAuditDetail,
+  selectWakeRelayPeers,
   stopRemoteSession,
   dispatchRemoteCommand,
   isDeviceOnline,
@@ -88,9 +94,24 @@ describe('rmmService', () => {
   });
 
   it('politica: padrao com consentimento e limites do intervalo', () => {
-    expect(resolveRuntimePolicy({})).toEqual({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 30, allowedCommands: ALL_REMOTE_COMMANDS });
-    expect(resolveRuntimePolicy({ remoteAccess: 'sempre', heartbeatSeconds: 5 })).toMatchObject({ remoteAccess: 'consent', heartbeatSeconds: 30 });
-    expect(resolveRuntimePolicy({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 5000 })).toMatchObject({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 900 });
+    expect(resolveRuntimePolicy({})).toEqual({
+      remoteAccess: 'consent',
+      commandsEnabled: true,
+      heartbeatSeconds: 30,
+      keepAwakeOnAc: false,
+      allowedCommands: ALL_REMOTE_COMMANDS,
+    });
+    expect(resolveRuntimePolicy({ remoteAccess: 'sempre', heartbeatSeconds: 5, keepAwakeOnAc: true })).toMatchObject({
+      remoteAccess: 'consent',
+      heartbeatSeconds: 30,
+      keepAwakeOnAc: true,
+    });
+    expect(resolveRuntimePolicy({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 5000 })).toMatchObject({
+      remoteAccess: 'disabled',
+      commandsEnabled: false,
+      heartbeatSeconds: 900,
+      keepAwakeOnAc: false,
+    });
   });
 
   it('politica: lista de comandos permitidos filtra tipos desconhecidos e bloqueia o resto', () => {
@@ -247,5 +268,98 @@ describe('rmmService', () => {
       path: 'agentDevices/acme_old-key-154',
       id: 'acme_old-key-154',
     });
+  });
+
+  it('extrai e normaliza MACs e broadcasts privados, descartando invalidos e IPs publicos', () => {
+    expect(normalizeMacAddress('aa-bb-cc-dd-ee-ff')).toBe('AA:BB:CC:DD:EE:FF');
+    expect(normalizeMacAddress('00:00:00:00:00:00')).toBe('');
+    expect(normalizeMacAddress('FF:FF:FF:FF:FF:FF')).toBe('');
+    expect(normalizeMacAddress('invalido')).toBe('');
+    expect(computeSubnetPrefix24('192.168.15.42')).toBe('192.168.15');
+    expect(computeSubnetPrefix24('8.8.8.8')).toBe('');
+
+    const macs = extractDeviceMacs(
+      { macAddress: 'aa:bb:cc:00:00:01', capabilities: { wolMacs: ['AA:BB:CC:00:00:01', '11-22-33-44-55-66'] } },
+      { agent: { mac: '77:88:99:aa:bb:cc' } }
+    );
+    expect(macs).toEqual(['AA:BB:CC:00:00:01', '11:22:33:44:55:66', '77:88:99:AA:BB:CC']);
+
+    const bcasts = extractDeviceBroadcasts(
+      { ipAddress: '192.168.15.42', capabilities: { wolBroadcasts: ['192.168.15.255', '8.8.8.255'] } },
+      null
+    );
+    expect(bcasts).toEqual(['192.168.15.255']);
+  });
+
+  it('seleciona agentes online da mesma sub-rede /24 com v3.7+ para retransmitir Wake-on-LAN', () => {
+    const now = Date.parse('2026-12-03T12:00:00Z');
+    const seenNow = new Date(now - 5000).toISOString();
+    const target = { deviceKey: 'dev-sleep', hostname: 'NTB-SLEEP', ipAddress: '192.168.15.88', macAddress: 'AA:BB:CC:11:22:33', lastSeenAt: new Date(now - 3600_000).toISOString() };
+    const peerOldVer = { deviceKey: 'peer-old', hostname: 'PC-OLD', ipAddress: '192.168.15.10', agentVersion: '3.6.0', lastSeenAt: seenNow };
+    const peerOtherNet = { deviceKey: 'peer-other', hostname: 'PC-FILIAL', ipAddress: '10.20.1.5', agentVersion: '3.7.0', lastSeenAt: seenNow };
+    const peerSameNet = { deviceKey: 'peer-lan', hostname: 'PC-MATRIZ', ipAddress: '192.168.15.20', agentVersion: '3.7.0', capabilities: { wakeOnLan: true }, lastSeenAt: seenNow };
+
+    const sel = selectWakeRelayPeers({
+      targetDevice: target,
+      liveDevices: [target, peerOldVer, peerOtherNet, peerSameNet],
+      nowMs: now,
+    });
+    expect(sel.sameSubnetCount).toBe(1);
+    expect(sel.totalOnlinePeers).toBe(3);
+    expect(sel.totalOnlineWolPeers).toBe(2);
+    expect(sel.peers.map((p) => p.peer.deviceKey)).toEqual(['peer-lan']);
+  });
+
+  it('dispatchWakeDevice envia wake_lan via peer online para maquina em standby e wake_display para maquina online', async () => {
+    const now = Date.parse('2026-12-03T12:00:00Z');
+    const seenNow = new Date(now - 5000).toISOString();
+    const sleeping = {
+      deviceKey: 'dev-sleep',
+      hostname: 'SHL-BEL-NTB-013',
+      ipAddress: '192.168.15.88',
+      macAddress: 'AA:BB:CC:11:22:33',
+      lastSeenAt: new Date(now - 3600_000).toISOString(),
+    };
+    const peer = {
+      deviceKey: 'dev-peer',
+      hostname: 'SHL-BEL-NTB-001',
+      ipAddress: '192.168.15.20',
+      agentVersion: '3.7.0',
+      capabilities: { wakeOnLan: true, wakeDisplay: true },
+      lastSeenAt: seenNow,
+    };
+
+    const wolRes = await dispatchWakeDevice({
+      tenantId: 'acme',
+      targetDevice: sleeping,
+      liveDevices: [sleeping, peer],
+      user,
+      nowMs: now,
+    });
+    expect(wolRes.mode).toBe('wake_lan');
+    expect(wolRes.sameSubnet).toBe(true);
+    expect(wolRes.relayedBy[0].deviceKey).toBe('dev-peer');
+    const allWol = writes();
+    expect(allWol['agentControl/acme_dev-peer'].pendingCommand.type).toBe('wake_lan');
+    expect(JSON.parse(allWol['agentControl/acme_dev-peer'].pendingCommand.command)).toMatchObject({
+      macs: ['AA:BB:CC:11:22:33'],
+      broadcasts: ['192.168.15.255'],
+      targetHostname: 'SHL-BEL-NTB-013',
+    });
+
+    batch.set.mockClear();
+    const dispRes = await dispatchWakeDevice({
+      tenantId: 'acme',
+      targetDevice: peer,
+      liveDevices: [sleeping, peer],
+      user,
+      holdMinutes: 20,
+      nowMs: now,
+    });
+    expect(dispRes.mode).toBe('wake_display');
+    expect(dispRes.holdMinutes).toBe(20);
+    const allDisp = writes();
+    expect(allDisp['agentControl/acme_dev-peer'].pendingCommand.type).toBe('wake_display');
+    expect(JSON.parse(allDisp['agentControl/acme_dev-peer'].pendingCommand.command)).toEqual({ holdMinutes: 20 });
   });
 });

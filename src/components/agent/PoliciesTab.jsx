@@ -30,6 +30,8 @@ const COMMAND_LABELS = {
   kill_process: 'Finalizar processo',
   restart: 'Reiniciar',
   shutdown: 'Desligar',
+  wake_lan: 'Acordar máquinas na rede (Wake-on-LAN)',
+  wake_display: 'Acordar tela / manter acordado',
   powershell: 'PowerShell (terminal remoto)',
   install_winget: 'Instalar programa (winget)',
   uninstall_software: 'Desinstalar programa (winget)',
@@ -347,23 +349,42 @@ const PoliciesTab = ({ tenantId, currentUser, agentToken, onTokenChange }) => {
           ))}
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
-          <label htmlFor="agent-commands-enabled" className="min-h-[44px] flex items-start gap-2.5 text-sm font-bold text-gray-700 dark:text-[#fafafa] cursor-pointer">
-            <input
-              id="agent-commands-enabled"
-              name="commandsEnabled"
-              type="checkbox"
-              checked={runtime.commandsEnabled}
-              onChange={(e) => setRuntime((prev) => ({ ...prev, commandsEnabled: e.target.checked }))}
-              className="h-5 w-5 mt-0.5 accent-[var(--color-brand)] rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-              disabled={!loaded}
-            />
-            <span>
-              Permitir comandos remotos
-              <span className="block text-xs font-normal text-gray-500 dark:text-zinc-400">
-                PowerShell, finalizar processo, reiniciar, instalar via winget. Rodam como SYSTEM; cada envio fica no registro abaixo.
+          <div className="space-y-3">
+            <label htmlFor="agent-commands-enabled" className="min-h-[44px] flex items-start gap-2.5 text-sm font-bold text-gray-700 dark:text-[#fafafa] cursor-pointer">
+              <input
+                id="agent-commands-enabled"
+                name="commandsEnabled"
+                type="checkbox"
+                checked={runtime.commandsEnabled}
+                onChange={(e) => setRuntime((prev) => ({ ...prev, commandsEnabled: e.target.checked }))}
+                className="h-5 w-5 mt-0.5 accent-[var(--color-brand)] rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                disabled={!loaded}
+              />
+              <span>
+                Permitir comandos remotos
+                <span className="block text-xs font-normal text-gray-500 dark:text-zinc-400">
+                  PowerShell, finalizar processo, reiniciar, acordar máquinas (WoL), instalar via winget. Cada envio fica registrado abaixo.
+                </span>
               </span>
-            </span>
-          </label>
+            </label>
+            <label htmlFor="agent-keep-awake-ac" className="min-h-[44px] flex items-start gap-2.5 text-sm font-bold text-gray-700 dark:text-[#fafafa] cursor-pointer">
+              <input
+                id="agent-keep-awake-ac"
+                name="keepAwakeOnAc"
+                type="checkbox"
+                checked={Boolean(runtime.keepAwakeOnAc)}
+                onChange={(e) => setRuntime((prev) => ({ ...prev, keepAwakeOnAc: e.target.checked }))}
+                className="h-5 w-5 mt-0.5 accent-[var(--color-brand)] rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                disabled={!loaded}
+              />
+              <span>
+                Evitar repouso quando ligado na tomada (AC)
+                <span className="block text-xs font-normal text-gray-500 dark:text-zinc-400">
+                  Mantém desktops e notebooks conectados à energia acessíveis para o NexusDesk sem entrar em standby (a tela continua desligando normalmente; na bateria o repouso funciona normal). Requer agente v3.7+.
+                </span>
+              </span>
+            </label>
+          </div>
           <div>
             <label htmlFor="agent-heartbeat" className={label}>Tempo de resposta das máquinas</label>
             <select

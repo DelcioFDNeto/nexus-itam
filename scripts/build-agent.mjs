@@ -161,7 +161,7 @@ Seguranca: cada comando, acesso remoto e atualizacao fica registrado no
 Visualizador de Eventos (Logs do Windows > Aplicativo, origem "Nexus ITAM Agent").
 A TI pode travar recursos localmente por GPO em
 HKLM\\SOFTWARE\\Policies\\NexusITAM (DisableRemoteCommands, DisableRemoteShell,
-DisableRemoteAccess, RequireConsent, DisableAgentUpdate).
+DisableRemoteAccess, RequireConsent, DisableAgentUpdate, DisableKeepAwake).
 
 Para remover: NexusAgent.exe --uninstall (como administrador) ou o script
 "Desinstalar" do painel.

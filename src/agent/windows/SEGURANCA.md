@@ -1,4 +1,4 @@
-# NexusAgent — segurança, confiança e controle local (3.6)
+# NexusAgent — segurança, confiança e controle local (3.7)
 
 ## Por que o Windows bloqueava o agente
 
@@ -51,6 +51,7 @@ travado. Chave `HKLM\SOFTWARE\Policies\NexusITAM` (GPO/Intune), valores DWORD
 | `DisableRemoteAccess` | Recusa qualquer sessão NexusDesk. |
 | `RequireConsent` | Sessão "sem supervisão" vira "com consentimento" (o colaborador precisa aceitar). |
 | `DisableAgentUpdate` | Recusa atualização remota. |
+| `DisableKeepAwake` | Impede o agente de manter o computador acordado na tomada (AC) pela política da empresa. |
 | `TrustedHosts` (REG_MULTI_SZ) | Hosts extras da empresa (ex.: domínio próprio do gateway). |
 
 Exemplo (`.reg`):

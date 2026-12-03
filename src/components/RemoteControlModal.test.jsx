@@ -5,7 +5,7 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import RemoteControlModal from './RemoteControlModal';
 import { keyboardEventToRemote } from '../utils/remoteInput';
 import { getFocusableElements } from '../utils/focusTrap';
-import { sendRemoteInputEvents, startRemoteSession } from '../services/rmmService';
+import { dispatchWakeDevice, isDeviceOnline, sendRemoteInputEvents, startRemoteSession } from '../services/rmmService';
 import { microservicesApi } from '../services/microservicesClient';
 import { 
   QUALITY_LABELS, 
@@ -36,6 +36,12 @@ vi.mock('../services/rmmService', () => ({
   clearRemoteInputEvents: vi.fn().mockResolvedValue(true),
   dispatchAgentUpdate: vi.fn().mockResolvedValue({ id: 'upd-1' }),
   dispatchRemoteCommand: vi.fn().mockResolvedValue({ id: 'cmd-1' }),
+  dispatchWakeDevice: vi.fn().mockResolvedValue({
+    mode: 'wake_lan',
+    targetHostname: 'NTB-TI-01',
+    relayedBy: [{ deviceKey: 'peer-1', hostname: 'PC-RECEPCAO', ipAddress: '192.168.15.10', reason: 'same_subnet' }],
+    sameSubnet: true,
+  }),
   formatAccessId: vi.fn((_dev) => 'ND-12345'),
   isDeviceOnline: vi.fn(() => true),
   newRemoteSessionId: vi.fn(() => 'rem-test-preset'),
@@ -483,6 +489,35 @@ describe('RemoteControlModal (NexusDesk PWA Mobile & Desktop)', () => {
       expect(defaultProps.onClose).toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('shows Wake-on-LAN standby button when device is offline and dispatches wake via liveDevices', async () => {
+    isDeviceOnline.mockReturnValue(false);
+    const peerList = [
+      { deviceKey: 'peer-1', hostname: 'PC-RECEPCAO', ipAddress: '192.168.15.10', agentVersion: '3.7.0' },
+    ];
+    try {
+      await act(async () => {
+        render(<RemoteControlModal {...defaultProps} liveDevices={peerList} />);
+      });
+
+      const wakeBtn = screen.getByRole('button', { name: /Acordar Máquina \(Wake-on-LAN\)/i });
+      expect(wakeBtn).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(wakeBtn);
+      });
+
+      expect(dispatchWakeDevice).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: 'tenant-test-itam',
+          liveDevices: peerList,
+          holdMinutes: 15,
+        }),
+      );
+    } finally {
+      isDeviceOnline.mockReturnValue(true);
     }
   });
 });

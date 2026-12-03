@@ -45,6 +45,7 @@ import {
   clearRemoteInputEvents,
   dispatchAgentUpdate,
   dispatchRemoteCommand,
+  dispatchWakeDevice,
   formatAccessId,
   isDeviceOnline,
   pingRemoteViewer,
@@ -127,6 +128,8 @@ export default function RemoteControlModal({
   asset,
   currentUser,
   initialTab = 'screen',
+  liveDevices = [],
+  assets = [],
 }) {
   const confirm = useConfirm();
   const [activeTab, setActiveTab] = useState(initialTab);
@@ -179,6 +182,7 @@ export default function RemoteControlModal({
   const [msgBody, setMsgBody] = useState('');
   const [wingetPkg, setWingetPkg] = useState('');
   const [uninstallName, setUninstallName] = useState('');
+  const [wakingDevice, setWakingDevice] = useState(false);
 
   const [usingRealMouse, setUsingRealMouse] = useState(false);
 
@@ -1667,6 +1671,38 @@ export default function RemoteControlModal({
     await handleSendCommand(actionType, label, label);
   };
 
+  const handleWakeDevice = async (holdMinutes = 15) => {
+    if (!tenantId) return;
+    setWakingDevice(true);
+    try {
+      const res = await dispatchWakeDevice({
+        tenantId,
+        targetDevice: liveDevice || initialDevice,
+        targetAsset: asset,
+        liveDevices,
+        assets,
+        user: currentUser,
+        holdMinutes,
+      });
+      if (res.mode === 'wake_lan') {
+        const peerNames = res.relayedBy.map((p) => p.hostname).join(', ');
+        toast.success(
+          `Wake-on-LAN enviado para ${res.targetHostname} via ${peerNames}${res.sameSubnet ? ' (mesma sub-rede)' : ''}. Aguarde 15–30s para a máquina ficar Online.`
+        );
+      } else if (res.mode === 'wake_display') {
+        toast.success(`Tela despertada e ${res.targetHostname} mantido acordado por ${res.holdMinutes} min.`);
+      } else {
+        toast.info(
+          `Sinal de atenção enviado para ${res.targetHostname}. Atualize para v${AGENT_VERSION} para despertar tela automaticamente.`
+        );
+      }
+    } catch (e) {
+      toast.error(e?.message || 'Não foi possível acordar o dispositivo.');
+    } finally {
+      setWakingDevice(false);
+    }
+  };
+
   const handleRevoke = async () => {
     const ok = await confirm({
       title: `Revogar agente de ${hostLabel}?`,
@@ -2269,21 +2305,60 @@ export default function RemoteControlModal({
                     ) : (
                       <>
                         <h3 className="font-bold text-lg text-[#fafafa] mb-1 tabular-nums">
-                          NexusDesk Pronto ({accessId})
+                          {online ? `NexusDesk Pronto (${accessId})` : `Equipamento em Standby (${accessId})`}
                         </h3>
                         <p className="text-xs text-zinc-400 mb-5 leading-relaxed">
-                          Controle remoto corporativo a <strong>30+ FPS</strong> otimizado para celulares e computadores com buffer duplo e aceleração gráfica.
+                          {online ? (
+                            <>
+                              Controle remoto corporativo a <strong>30+ FPS</strong> otimizado para celulares e computadores com buffer duplo e aceleração gráfica.
+                            </>
+                          ) : (
+                            <>
+                              A máquina aparenta estar em <strong>repouso / standby</strong>. Envie um pacote <strong>Wake-on-LAN</strong> através de um agente online na mesma rede para acordá-la e liberar o acesso remoto.
+                            </>
+                          )}
                         </p>
-                        
-                        <button
-                          type="button"
-                          onClick={handleStartRemote}
-                          disabled={connecting}
-                          className="inline-flex items-center gap-2 px-6 py-3 min-h-[44px] rounded-xl bg-brand hover:bg-brand-dark text-brand-fg font-bold text-xs shadow-lg shadow-brand/25 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          <Play className="w-4 h-4 fill-current" />
-                          Iniciar Controle Remoto Agora
-                        </button>
+
+                        <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5">
+                          {!online && (
+                            <button
+                              type="button"
+                              onClick={() => handleWakeDevice(15)}
+                              disabled={wakingDevice}
+                              className="inline-flex items-center justify-center gap-2 px-5 py-3 min-h-[44px] rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs shadow-lg shadow-amber-500/20 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              {wakingDevice ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Zap className="w-4 h-4" />}
+                              {wakingDevice ? 'Enviando Wake-on-LAN…' : 'Acordar Máquina (Wake-on-LAN)'}
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={handleStartRemote}
+                            disabled={connecting}
+                            className={`inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[44px] rounded-xl font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:opacity-50 disabled:cursor-not-allowed ${
+                              online
+                                ? 'bg-brand hover:bg-brand-dark text-brand-fg shadow-lg shadow-brand/25'
+                                : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700'
+                            }`}
+                          >
+                            <Play className="w-4 h-4 fill-current" />
+                            {online ? 'Iniciar Controle Remoto Agora' : 'Tentar Conectar'}
+                          </button>
+
+                          {online && (
+                            <button
+                              type="button"
+                              onClick={() => handleWakeDevice(15)}
+                              disabled={wakingDevice}
+                              title="Desperta o monitor se a tela estiver desligada e mantém a máquina acordada por 15 min"
+                              className="inline-flex items-center justify-center gap-1.5 px-4 py-3 min-h-[44px] rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-amber-300 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-50"
+                            >
+                              {wakingDevice ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                              Acordar Tela
+                            </button>
+                          )}
+                        </div>
                       </>
                     )}
                   </div>
@@ -2685,6 +2760,21 @@ export default function RemoteControlModal({
                   </h3>
                 </div>
                 <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => handleWakeDevice(15)}
+                    disabled={wakingDevice}
+                    className="col-span-2 p-3 min-h-[44px] rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                  >
+                    {wakingDevice ? <RefreshCw size={14} className="animate-spin" /> : <Zap size={14} />}
+                    <span>
+                      {wakingDevice
+                        ? 'Enviando comando de despertar…'
+                        : online
+                        ? 'Acordar Tela e Manter Ativo (15 min)'
+                        : 'Acordar Máquina em Standby (Wake-on-LAN)'}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => handlePowerAction(REMOTE_COMMANDS.LOCK_SCREEN, 'Bloquear Tela')}

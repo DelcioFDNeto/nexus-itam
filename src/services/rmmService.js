@@ -54,6 +54,8 @@ export const REMOTE_COMMANDS = {
   INSTALL_WINGET: 'install_winget',
   UNINSTALL_SOFTWARE: 'uninstall_software',
   UPDATE_AGENT: 'update_agent',
+  WAKE_LAN: 'wake_lan',
+  WAKE_DISPLAY: 'wake_display',
 };
 
 export const ALL_REMOTE_COMMANDS = Object.values(REMOTE_COMMANDS);
@@ -77,11 +79,15 @@ export const DEFAULT_RUNTIME_POLICY = {
   remoteAccess: 'consent',
   commandsEnabled: true,
   heartbeatSeconds: 30,
+  keepAwakeOnAc: false,
   allowedCommands: ALL_REMOTE_COMMANDS,
 };
 
 /** Primeira versao do agente com update_agent verificado (SHA-256 + assinatura) e relay com token. */
 export const SECURE_UPDATE_MIN_VERSION = '3.6.0';
+
+/** Primeira versao do agente com Wake-on-LAN proxy (wake_lan), wake_display e keepAwakeOnAc. */
+export const WOL_MIN_VERSION = '3.7.0';
 
 /** Limite do agente para o texto de um comando (linha de comando do Windows). */
 export const MAX_COMMAND_LENGTH = 8000;
@@ -390,6 +396,7 @@ export const resolveRuntimePolicy = (data = {}) => ({
   remoteAccess: ['disabled', 'consent', 'unattended'].includes(data?.remoteAccess) ? data.remoteAccess : DEFAULT_RUNTIME_POLICY.remoteAccess,
   commandsEnabled: typeof data?.commandsEnabled === 'boolean' ? data.commandsEnabled : DEFAULT_RUNTIME_POLICY.commandsEnabled,
   heartbeatSeconds: Math.min(900, Math.max(30, Number(data?.heartbeatSeconds) || DEFAULT_RUNTIME_POLICY.heartbeatSeconds)),
+  keepAwakeOnAc: typeof data?.keepAwakeOnAc === 'boolean' ? data.keepAwakeOnAc : DEFAULT_RUNTIME_POLICY.keepAwakeOnAc,
   // Sem lista gravada (empresas anteriores a 3.6): todos os tipos, como antes.
   allowedCommands: Array.isArray(data?.allowedCommands)
     ? ALL_REMOTE_COMMANDS.filter((type) => data.allowedCommands.includes(type))
@@ -466,6 +473,316 @@ export const listAgentAudit = async (tenantId, max = 50) => {
 export const wakeAgentDevice = async ({ tenantId, deviceKey }) => {
   if (!tenantId || !deviceKey) return;
   await updateDoc(doc(db, 'agentDevices', buildAgentDocId(tenantId, deviceKey)), { consoleWakeAt: serverTimestamp() });
+};
+
+const MAC_REGEX = /^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/;
+const IPV4_REGEX = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+/** Normaliza um endereco MAC para AA:BB:CC:DD:EE:FF, descartando invalidos e zeros/broadcast. */
+export const normalizeMacAddress = (raw) => {
+  const clean = String(raw || '').trim();
+  if (!MAC_REGEX.test(clean)) return '';
+  const upper = clean.replace(/-/g, ':').toUpperCase();
+  if (upper === '00:00:00:00:00:00' || upper === 'FF:FF:FF:FF:FF:FF') return '';
+  return upper;
+};
+
+const parsePrivateIpv4 = (raw) => {
+  const m = String(raw || '').trim().match(IPV4_REGEX);
+  if (!m) return null;
+  const parts = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (parts.some((n) => n < 0 || n > 255)) return null;
+  const isPrivate =
+    parts[0] === 10 ||
+    (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+    (parts[0] === 192 && parts[1] === 168) ||
+    (parts[0] === 169 && parts[1] === 254);
+  return isPrivate ? parts : null;
+};
+
+/** Retorna o prefixo /24 (ex.: "192.168.15") de um IPv4 privado para casar maquinas na mesma LAN. */
+export const computeSubnetPrefix24 = (ip) => {
+  const parts = parsePrivateIpv4(ip);
+  return parts ? `${parts[0]}.${parts[1]}.${parts[2]}` : '';
+};
+
+/** Extrai todos os enderecos MAC fisicos conhecidos de um dispositivo/ativo para Wake-on-LAN. */
+export const extractDeviceMacs = (device = null, asset = null) => {
+  const candidates = [];
+  if (Array.isArray(device?.capabilities?.wolMacs)) candidates.push(...device.capabilities.wolMacs);
+  if (device?.macAddress) candidates.push(device.macAddress);
+  if (asset?.agent?.mac) candidates.push(asset.agent.mac);
+  if (asset?.macAddress) candidates.push(asset.macAddress);
+  if (Array.isArray(asset?.network)) {
+    for (const nic of asset.network) {
+      if (nic?.mac) candidates.push(nic.mac);
+    }
+  }
+  const seen = new Set();
+  const result = [];
+  for (const raw of candidates) {
+    const mac = normalizeMacAddress(raw);
+    if (mac && !seen.has(mac)) {
+      seen.add(mac);
+      result.push(mac);
+      if (result.length >= 8) break;
+    }
+  }
+  return result;
+};
+
+/** Extrai enderecos de broadcast IPv4 privados da sub-rede do dispositivo alvo. */
+export const extractDeviceBroadcasts = (device = null, asset = null) => {
+  const seen = new Set();
+  const result = [];
+  const pushValid = (ipStr) => {
+    const clean = String(ipStr || '').trim();
+    if (!clean) return;
+    if (clean === '255.255.255.255' || parsePrivateIpv4(clean)) {
+      if (!seen.has(clean) && result.length < 8) {
+        seen.add(clean);
+        result.push(clean);
+      }
+    }
+  };
+  if (Array.isArray(device?.capabilities?.wolBroadcasts)) {
+    device.capabilities.wolBroadcasts.forEach(pushValid);
+  }
+  const ipCandidates = [device?.ipAddress, asset?.agent?.ip];
+  for (const ip of ipCandidates) {
+    const parts = parsePrivateIpv4(ip);
+    if (parts) pushValid(`${parts[0]}.${parts[1]}.${parts[2]}.255`);
+  }
+  return result;
+};
+
+/** Verifica se o agente instalado na maquina suporta Wake-on-LAN / wake_display (v3.7.0+). */
+export const deviceSupportsWolRelay = (device) => {
+  if (!device) return false;
+  if (device.capabilities?.wakeOnLan === true) return true;
+  if (device.agentVersion && compareAgentVersion(device.agentVersion, WOL_MIN_VERSION) >= 0) return true;
+  return false;
+};
+
+const normLocation = (loc) =>
+  String(loc || '')
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .trim()
+    .toLowerCase();
+
+/**
+ * Seleciona os melhores agentes online da mesma empresa para retransmitir o pacote
+ * Wake-on-LAN (Magic Packet UDP) na rede local do equipamento em standby.
+ * Prioridade: mesma sub-rede /24 -> mesmo local fisico -> qualquer agente online v3.7+.
+ */
+export const selectWakeRelayPeers = ({
+  targetDevice = null,
+  targetAsset = null,
+  liveDevices = [],
+  assets = [],
+  nowMs = Date.now(),
+  maxPeers = 2,
+} = {}) => {
+  const targetKey = normDeviceStr(targetDevice?.deviceKey || targetAsset?.agent?.deviceKey);
+  const targetPrefix = computeSubnetPrefix24(targetDevice?.ipAddress || targetAsset?.agent?.ip);
+  const targetLoc = normLocation(targetAsset?.location || targetDevice?.location);
+
+  const locationByKey = new Map();
+  for (const a of Array.isArray(assets) ? assets : []) {
+    const loc = normLocation(a?.location);
+    if (!loc) continue;
+    const dk = normDeviceStr(a?.agent?.deviceKey || a?.agentDeviceKey);
+    const host = normDeviceStr(a?.agent?.hostname || a?.internalId);
+    if (dk) locationByKey.set(`k:${dk}`, loc);
+    if (host) locationByKey.set(`h:${host}`, loc);
+  }
+
+  const otherOnline = (Array.isArray(liveDevices) ? liveDevices : []).filter((d) => {
+    if (!d?.deviceKey) return false;
+    if (targetKey && normDeviceStr(d.deviceKey) === targetKey) return false;
+    return isDeviceOnline(d, nowMs);
+  });
+
+  const ranked = otherOnline
+    .filter((d) => deviceSupportsWolRelay(d))
+    .map((peer) => {
+      const peerPrefix = computeSubnetPrefix24(peer.ipAddress);
+      const sameSubnet = Boolean(targetPrefix && peerPrefix && peerPrefix === targetPrefix);
+      const peerLoc =
+        normLocation(peer.location) ||
+        locationByKey.get(`k:${normDeviceStr(peer.deviceKey)}`) ||
+        locationByKey.get(`h:${normDeviceStr(peer.hostname || peer.internalId)}`) ||
+        '';
+      const sameLocation = Boolean(targetLoc && peerLoc && peerLoc === targetLoc);
+      const score = (sameSubnet ? 100 : 0) + (sameLocation ? 40 : 0) + 10;
+      const reason = sameSubnet ? 'same_subnet' : sameLocation ? 'same_location' : 'same_tenant';
+      return { peer, score, sameSubnet, sameLocation, reason, seenMs: toMs(peer.lastSeenAt || peer.updatedAt) };
+    })
+    .sort((a, b) => (b.score - a.score) || (b.seenMs - a.seenMs));
+
+  const sameSubnetPeers = ranked.filter((r) => r.sameSubnet);
+  const chosenPool = sameSubnetPeers.length > 0 ? sameSubnetPeers : ranked;
+  const chosen = chosenPool.slice(0, Math.max(1, maxPeers));
+
+  return {
+    peers: chosen,
+    sameSubnetCount: sameSubnetPeers.length,
+    totalOnlinePeers: otherOnline.length,
+    totalOnlineWolPeers: ranked.length,
+  };
+};
+
+/**
+ * Acorda um computador ou notebook em standby/repouso para facilitar o acesso remoto:
+ *  - Se a maquina esta online (ou em Modern Standby acessivel): envia wake_display
+ *    (acorda monitor, sai de ociosidade e mantem acordada por `holdMinutes`).
+ *  - Se a maquina esta offline/em repouso profundo (S3/S4/S5): seleciona 1-2 agentes
+ *    online na mesma rede/empresa e despacha Magic Packets Wake-on-LAN (wake_lan),
+ *    alem de registrar consoleWakeAt no alvo para resposta imediata ao subir.
+ */
+export const dispatchWakeDevice = async ({
+  tenantId,
+  targetDevice = null,
+  targetAsset = null,
+  liveDevices = [],
+  assets = [],
+  user,
+  holdMinutes = 15,
+  nowMs = Date.now(),
+}) => {
+  if (!tenantId) throw new Error('Empresa inválida para acordar o dispositivo.');
+  const targetKey = targetDevice?.deviceKey || targetAsset?.agent?.deviceKey || '';
+  const targetHostname =
+    targetDevice?.hostname || targetAsset?.agent?.hostname || targetAsset?.internalId || targetKey || 'Equipamento';
+  const clampedHold = Math.min(120, Math.max(1, Math.round(Number(holdMinutes) || 15)));
+
+  const wrapPermError = (err, commandLabel) => {
+    const code = String(err?.code || '').toLowerCase();
+    const msg = String(err?.message || '').toLowerCase();
+    if (code.includes('permission-denied') || msg.includes('missing or insufficient permissions')) {
+      return new Error(
+        `Permissão negada ao enviar "${commandLabel}". Verifique se o comando está habilitado em Agente ITAM → Políticas e se as regras do Firestore estão atualizadas.`
+      );
+    }
+    return err;
+  };
+
+  if (targetKey && isDeviceOnline(targetDevice, nowMs)) {
+    await wakeAgentDevice({ tenantId, deviceKey: targetKey }).catch(() => {});
+    const supportsDisplayWake =
+      targetDevice?.capabilities?.wakeDisplay === true ||
+      (targetDevice?.agentVersion && compareAgentVersion(targetDevice.agentVersion, WOL_MIN_VERSION) >= 0);
+
+    if (!supportsDisplayWake) {
+      return {
+        mode: 'console_wake',
+        targetHostname,
+        holdMinutes: clampedHold,
+        needsUpdate: true,
+      };
+    }
+
+    try {
+      const command = await dispatchRemoteCommand({
+        tenantId,
+        deviceKey: targetKey,
+        hostname: targetHostname,
+        type: REMOTE_COMMANDS.WAKE_DISPLAY,
+        command: JSON.stringify({ holdMinutes: clampedHold }),
+        title: `Acordar tela e manter ativo (${clampedHold} min)`,
+        auditDetail: `wake_display: despertar tela e manter ${targetHostname} acordado por ${clampedHold} min`,
+        user,
+      });
+      return {
+        mode: 'wake_display',
+        targetHostname,
+        holdMinutes: clampedHold,
+        command,
+      };
+    } catch (err) {
+      throw wrapPermError(err, 'Acordar tela / manter acordado');
+    }
+  }
+
+  // Maquina em standby/offline: sinaliza consoleWakeAt (caso acorde via Modern Standby)
+  // e dispara Magic Packet Wake-on-LAN atraves de um agente online na mesma LAN.
+  if (targetKey) {
+    await wakeAgentDevice({ tenantId, deviceKey: targetKey }).catch(() => {});
+  }
+
+  const macs = extractDeviceMacs(targetDevice, targetAsset);
+  if (!macs.length) {
+    throw new Error(
+      `Nenhum endereço MAC encontrado para ${targetHostname}. Faça ao menos uma coleta do agente para habilitar o Wake-on-LAN.`
+    );
+  }
+  const broadcasts = extractDeviceBroadcasts(targetDevice, targetAsset);
+  const { peers, sameSubnetCount, totalOnlinePeers } = selectWakeRelayPeers({
+    targetDevice,
+    targetAsset,
+    liveDevices,
+    assets,
+    nowMs,
+    maxPeers: 2,
+  });
+
+  if (!peers.length) {
+    if (totalOnlinePeers > 0) {
+      throw new Error(
+        `Existem ${totalOnlinePeers} máquina(s) online, mas nenhuma ainda está na v${WOL_MIN_VERSION}+ com suporte a Wake-on-LAN. Atualize pelo menos 1 agente online da mesma rede.`
+      );
+    }
+    throw new Error(
+      'Nenhuma outra máquina com NexusAgent online foi encontrada na rede para enviar o pacote Wake-on-LAN.'
+    );
+  }
+
+  const payload = JSON.stringify({
+    macs,
+    broadcasts,
+    targetHostname,
+    targetDeviceKey: targetKey,
+  });
+
+  const relayedBy = [];
+  let lastError = null;
+  for (const item of peers) {
+    const peer = item.peer;
+    try {
+      await dispatchRemoteCommand({
+        tenantId,
+        deviceKey: peer.deviceKey,
+        hostname: peer.hostname || peer.deviceKey,
+        type: REMOTE_COMMANDS.WAKE_LAN,
+        command: payload,
+        title: `Wake-on-LAN → ${targetHostname}`,
+        auditDetail: `wake_lan: despertar ${targetHostname} (${macs[0]}) via ${peer.hostname || peer.deviceKey}`,
+        user,
+      });
+      relayedBy.push({
+        deviceKey: peer.deviceKey,
+        hostname: peer.hostname || peer.internalId || peer.deviceKey,
+        ipAddress: peer.ipAddress || '',
+        reason: item.reason,
+      });
+    } catch (err) {
+      lastError = wrapPermError(err, 'Acordar máquinas na rede (Wake-on-LAN)');
+    }
+  }
+
+  if (!relayedBy.length) {
+    throw lastError || new Error('Não foi possível enviar o pacote Wake-on-LAN.');
+  }
+
+  return {
+    mode: 'wake_lan',
+    targetHostname,
+    macs,
+    broadcasts,
+    relayedBy,
+    sameSubnet: sameSubnetCount > 0,
+  };
 };
 
 /** Mantem a transmissao: sem este sinal por 35 s o agente pausa e limpa a tela; por 90 s, encerra. */
