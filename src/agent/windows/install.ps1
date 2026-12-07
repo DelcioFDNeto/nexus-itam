@@ -57,7 +57,8 @@ $tempExe = Join-Path $env:TEMP ('NexusAgent_' + $buildId + '.exe')
 try {
   [System.IO.File]::WriteAllText($tempCs, $AgentCs, $Utf8Bom)
   $refs = @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll',
-    'System.Management.dll', 'System.Security.dll', 'System.ServiceProcess.dll') | ForEach-Object { '/r:' + $_ }
+    'System.Management.dll', 'System.Security.dll', 'System.ServiceProcess.dll',
+    'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll') | ForEach-Object { '/r:' + $_ }
   $buildLog = & $csc /nologo /target:winexe /optimize+ ('/out:' + $tempExe) $refs $tempCs 2>&1
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tempExe)) { throw ('Falha ao compilar o NexusAgent.exe: ' + ($buildLog -join ' ')) }
   Move-Item -Path $tempExe -Destination $ExePath -Force
@@ -66,6 +67,7 @@ try {
 }
 
 [System.IO.File]::WriteAllText($ScriptPath, $Collector, $Utf8Bom)
+Unblock-File -Path $ScriptPath -ErrorAction SilentlyContinue
 
 # O token so fica no config.json ate a matricula: o NexusAgent.exe apaga.
 $patrimony = ''
@@ -78,10 +80,18 @@ $config = [ordered]@{
   tenantId   = '__TENANT_ID__'
   agentToken = '__AGENT_TOKEN__'
   patrimony  = $patrimony
+  relayBase  = '__RELAY_BASE__'
 }
 [System.IO.File]::WriteAllText($ConfigPath, ($config | ConvertTo-Json), $Utf8)
 
-$proc = Start-Process -FilePath $ExePath -ArgumentList '--install', '--quiet' -Wait -PassThru -WindowStyle Hidden
+try {
+  $proc = Start-Process -FilePath $ExePath -ArgumentList '--install', '--quiet' -Wait -PassThru -WindowStyle Hidden
+} catch {
+  $config.agentToken = ''
+  [System.IO.File]::WriteAllText($ConfigPath, ($config | ConvertTo-Json), $Utf8)
+  Write-Host ('Falha ao executar NexusAgent.exe: ' + $_.Exception.Message)
+  exit 1
+}
 if ($proc.ExitCode -ne 0) {
   # Falhou antes da matricula: o token nao pode ficar para tras.
   $config.agentToken = ''

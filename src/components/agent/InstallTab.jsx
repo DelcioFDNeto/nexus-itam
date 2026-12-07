@@ -108,6 +108,7 @@ const InstallTab = ({ tenantId, agentToken, liveDevices = [], currentUser = null
       apiKey,
       tenantId,
       agentToken,
+      relayBase: getGatewayBaseUrl(),
     });
 
   const needsToken = mode !== 'uninstall';
@@ -139,9 +140,11 @@ const InstallTab = ({ tenantId, agentToken, liveDevices = [], currentUser = null
         apiKey,
         tenantId,
         agentToken,
+        relayBase: getGatewayBaseUrl(),
+        downloadBaseUrl: typeof window !== 'undefined' ? window.location.origin : undefined,
       });
       triggerBlobDownload(content, filename, mime);
-      toast.success('Instalador .CMD baixado! Dê dois cliques nele no computador de destino.');
+      toast.success('Instalador 1-Clique (.CMD) baixado! Dê dois cliques nele no computador de destino.');
     } catch (error) {
       toast.error(error.message);
     }
