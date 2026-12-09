@@ -1,7 +1,7 @@
 {
-  "version": "3.7.0",
-  "sha256": "edca652beff5031fc4ed215e3fea7caee9057b550b6d1255b008c7c443161d95",
-  "ps1Sha256": "f2edf5be345cf81afd3a34a69a7255c1a37750b5b802cd0552ddfc132fcce8a8",
+  "version": "3.8.0",
+  "sha256": "08e2e094ece6d2f289ef08961fc4f7d2ec3e35955eabd0c0c1a3c3d1c1852980",
+  "ps1Sha256": "f7eb83ce6d7d071c80886cb69cd9b6e382bf9cdfe0789874fa27adae978d3286",
   "signed": false,
-  "builtAt": "2026-12-03T15:28:31.945Z"
+  "builtAt": "2026-12-09T13:48:55.282Z"
 }

@@ -80,14 +80,14 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Nexus ITAM")]
 [assembly: AssemblyProduct("Nexus ITAM - NexusDesk & Vault Sync")]
 [assembly: AssemblyCopyright("Nexus ITAM")]
-[assembly: AssemblyVersion("3.7.0.0")]
-[assembly: AssemblyFileVersion("3.7.0.0")]
+[assembly: AssemblyVersion("3.8.0.0")]
+[assembly: AssemblyFileVersion("3.8.0.0")]
 
 namespace NexusITAM
 {
     internal static class AgentInfo
     {
-        public const string Version = "3.7.0";
+        public const string Version = "3.8.0";
         public const string DefaultRelayBase = "https://itam-api-164-152-195-199.sslip.io";
         public const string ServiceName = "NexusITAMAgent";
         public const string ServiceDisplayName = "Nexus ITAM Agent";
@@ -410,6 +410,7 @@ namespace NexusITAM
         public static string ConfigFile { get { return Path.Combine(DataDir, "config.json"); } }
         public static string CredentialFile { get { return Path.Combine(DataDir, "device.dat"); } }
         public static string WakeFile { get { return Path.Combine(DataDir, "wake.json"); } }
+        public static string StatusFile { get { return Path.Combine(DataDir, "status.json"); } }
         public static string CollectorScript { get { return Path.Combine(DataDir, "NexusAgent.ps1"); } }
         public static string LogDir { get { return Path.Combine(DataDir, "logs"); } }
         public static string InstalledExe { get { return Path.Combine(MachineDir, "NexusAgent.exe"); } }
@@ -1194,6 +1195,84 @@ namespace NexusITAM
                 }
                 catch { }
             }
+        }
+    }
+
+    /// <summary>
+    /// Estado de saude publicado pelo servico (ProgramData\NexusITAM\status.json)
+    /// e lido pela bandeja para refletir conexao, ultimo sinal e inventario em tempo real.
+    /// </summary>
+    public class ServiceHealthSnapshot
+    {
+        public bool connected;
+        public bool serviceMode;
+        public bool inventoryRunning;
+        public string serviceVersion = "";
+        public int heartbeatSeconds = 30;
+        public string remoteAccess = "consent";
+        public bool keepAwakeOnAc;
+        public string powerSource = "unknown";
+        public string ipAddress = "";
+        public string macAddress = "";
+        public string lastHeartbeatUtc = "";
+        public string lastInventoryUtc = "";
+        public string lastError = "";
+        public string updatedUtc = "";
+
+        public ServiceHealthSnapshot Clone()
+        {
+            ServiceHealthSnapshot c = new ServiceHealthSnapshot();
+            c.connected = connected;
+            c.serviceMode = serviceMode;
+            c.inventoryRunning = inventoryRunning;
+            c.serviceVersion = serviceVersion;
+            c.heartbeatSeconds = heartbeatSeconds;
+            c.remoteAccess = remoteAccess;
+            c.keepAwakeOnAc = keepAwakeOnAc;
+            c.powerSource = powerSource;
+            c.ipAddress = ipAddress;
+            c.macAddress = macAddress;
+            c.lastHeartbeatUtc = lastHeartbeatUtc;
+            c.lastInventoryUtc = lastInventoryUtc;
+            c.lastError = lastError;
+            c.updatedUtc = updatedUtc;
+            return c;
+        }
+
+        public bool IsFreshOnline(DateTime nowUtc)
+        {
+            if (!connected) return false;
+            DateTime? hb = Json.Time(lastHeartbeatUtc);
+            if (!hb.HasValue) return false;
+            double maxAge = Math.Max(75.0, Math.Max(30, heartbeatSeconds) * 2.5);
+            return (nowUtc - hb.Value).TotalSeconds <= maxAge;
+        }
+
+        public static ServiceHealthSnapshot Load(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return null;
+                return Json.Serializer.Deserialize<ServiceHealthSnapshot>(File.ReadAllText(path, Encoding.UTF8));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public void Save(string path)
+        {
+            try
+            {
+                string dir = System.IO.Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, Json.Serializer.Serialize(this), new UTF8Encoding(false));
+                File.Copy(tmp, path, true);
+                try { File.Delete(tmp); } catch { }
+            }
+            catch { }
         }
     }
 
@@ -4177,6 +4256,150 @@ namespace NexusITAM
         public bool Revoked { get { return _revoked; } }
         public string TenantId { get { return _cred != null ? _cred.tenantId : _cfg.tenantId; } }
         public bool SessionActive { get { return _session.Active; } }
+        public string SessionOperator { get { return _session.Operator; } }
+        public string RemoteAccessPolicy { get { return _policy != null ? _policy.RemoteAccess : "consent"; } }
+        public bool KeepAwakeOnAcEnabled { get { return _policy != null && _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake; } }
+        public int HeartbeatIntervalSeconds { get { return _policy != null ? _policy.HeartbeatSeconds : 30; } }
+        public string LastErrorMessage { get { return _cloud != null ? _cloud.LastError : ""; } }
+
+        private DateTime _lastServiceSyncRead = DateTime.MinValue;
+        private ServiceHealthSnapshot _serviceHealth = new ServiceHealthSnapshot();
+        private bool _networkHooksAttached;
+
+        public ServiceHealthSnapshot CurrentHealth
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _serviceHealth.Clone();
+                }
+            }
+        }
+
+        private void WriteHealthSnapshot(bool connected, bool inventoryRunning, string lastError)
+        {
+            if (!DoesTelemetry()) return;
+            try
+            {
+                ServiceHealthSnapshot snap;
+                lock (_sync)
+                {
+                    snap = _serviceHealth.Clone();
+                    snap.connected = connected;
+                    snap.serviceMode = _isService;
+                    snap.serviceVersion = AgentInfo.Version;
+                    snap.heartbeatSeconds = _policy.HeartbeatSeconds;
+                    snap.remoteAccess = _policy.RemoteAccess;
+                    snap.keepAwakeOnAc = _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake;
+                    snap.powerSource = PowerManager.PowerSourceLabel();
+                    snap.inventoryRunning = inventoryRunning;
+                    snap.lastError = lastError ?? "";
+                    snap.updatedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                    if (connected && _lastHeartbeat != DateTime.MinValue)
+                    {
+                        snap.lastHeartbeatUtc = _lastHeartbeat.ToString("o", CultureInfo.InvariantCulture);
+                    }
+                    if (!string.IsNullOrEmpty(_state.lastInventoryUtc))
+                    {
+                        snap.lastInventoryUtc = _state.lastInventoryUtc;
+                    }
+                    string ip, mac;
+                    MachineIdentity.PrimaryNetwork(out ip, out mac);
+                    snap.ipAddress = ip;
+                    snap.macAddress = mac;
+                    _serviceHealth = snap;
+                }
+                snap.Save(AgentPaths.StatusFile);
+            }
+            catch { }
+        }
+
+        private void SyncHealthFromService(DateTime now)
+        {
+            if (DoesTelemetry()) return;
+            if ((now - _lastServiceSyncRead).TotalSeconds < 2) return;
+            _lastServiceSyncRead = now;
+            ServiceHealthSnapshot snap = ServiceHealthSnapshot.Load(AgentPaths.StatusFile);
+            if (snap == null) return;
+            lock (_sync) _serviceHealth = snap;
+
+            if (_ui != null)
+            {
+                if (snap.inventoryRunning)
+                {
+                    _ui.SetSyncText("Coletando inventario...");
+                }
+                else
+                {
+                    DateTime? invUtc = Json.Time(snap.lastInventoryUtc);
+                    if (invUtc.HasValue)
+                    {
+                        DateTime local = invUtc.Value.ToLocalTime();
+                        string when = local.Date == DateTime.Now.Date
+                            ? "hoje as " + local.ToString("HH:mm", CultureInfo.InvariantCulture)
+                            : local.ToString("dd/MM HH:mm", CultureInfo.InvariantCulture);
+                        _ui.SetSyncText("Inventario atualizado " + when);
+                    }
+                }
+            }
+
+            // Se o servico do Windows esta online e enviando heartbeats recentes,
+            // a bandeja nunca deve ficar presa em "SEM CONEXAO" ou "INICIANDO".
+            if (snap.IsFreshOnline(now))
+            {
+                if (_failures > 0 && now < _retryAt && (_retryAt - now).TotalSeconds > 8)
+                {
+                    _retryAt = now.AddSeconds(5);
+                }
+                if (!_session.Active)
+                {
+                    DateTime? hb = Json.Time(snap.lastHeartbeatUtc);
+                    string suffix = hb.HasValue
+                        ? "Ultimo sinal as " + hb.Value.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "."
+                        : "Servico ativo e conectado.";
+                    SetStatus("CONECTADO", Color.FromArgb(52, 211, 153), "Servico NexusITAMAgent online. " + suffix);
+                }
+            }
+        }
+
+        public void ReconnectNow()
+        {
+            _failures = 0;
+            _retryAt = DateTime.MinValue;
+            _verified = false;
+            _policyAt = DateTime.MinValue;
+            _forceHeartbeat = true;
+            _lastControlPoll = DateTime.MinValue;
+            SetStatus("RECONECTANDO", Color.FromArgb(251, 191, 36), "Verificando conexao com a nuvem...");
+            _kick.Set();
+        }
+
+        private void OnNetworkAvailabilityChanged(object sender, NetworkAvailabilityEventArgs e)
+        {
+            if (e != null && e.IsAvailable && _running)
+            {
+                AgentLog.Write("Rede disponivel novamente: acelerando reconexao.");
+                _failures = 0;
+                _retryAt = DateTime.MinValue;
+                _forceHeartbeat = true;
+                _lastControlPoll = DateTime.MinValue;
+                _kick.Set();
+            }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e != null && e.Mode == PowerModes.Resume && _running)
+            {
+                AgentLog.Write("Sistema retomado do standby: acelerando reconexao.");
+                _failures = 0;
+                _retryAt = DateTime.MinValue;
+                _forceHeartbeat = true;
+                _lastControlPoll = DateTime.MinValue;
+                _kick.Set();
+            }
+        }
 
         // ---- ciclo de vida -------------------------------------------------
 
@@ -4215,6 +4438,13 @@ namespace NexusITAM
             _thread.Name = "NexusAgentEngine";
             _thread.Start();
 
+            if (!_networkHooksAttached)
+            {
+                _networkHooksAttached = true;
+                try { NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged; } catch { }
+                try { SystemEvents.PowerModeChanged += OnPowerModeChanged; } catch { }
+            }
+
             if (!_isService)
             {
                 _streamThread = new Thread(StreamLoop);
@@ -4251,11 +4481,18 @@ namespace NexusITAM
         public void Stop()
         {
             _running = false;
+            if (_networkHooksAttached)
+            {
+                _networkHooksAttached = false;
+                try { NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged; } catch { }
+                try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
+            }
             _kick.Set();
             _streamKick.Set();
             CloseRelayWebSocket();
             if (_streamThread != null) _streamThread.Join(2500);
             if (_thread != null) _thread.Join(5000);
+            WriteHealthSnapshot(false, false, "Agente encerrado.");
             if (_cloud != null && !_revoked && DoesTelemetry())
             {
                 // Melhor esforco: o console mostra "offline" na hora, sem esperar o limite.
@@ -4439,7 +4676,9 @@ namespace NexusITAM
             }
 
             DateTime now = DateTime.UtcNow;
-            if (now < _retryAt) return (int)Math.Min(5000, (_retryAt - now).TotalMilliseconds + 10);
+            bool telemetry = DoesTelemetry();
+            if (!telemetry) SyncHealthFromService(now);
+            if (now < _retryAt) return (int)Math.Min(2000, (_retryAt - now).TotalMilliseconds + 10);
 
             if (!_verified) VerifyEnrollment();
             if (_revoked) return 1000;
@@ -4458,7 +4697,6 @@ namespace NexusITAM
                 }
             }
 
-            bool telemetry = DoesTelemetry();
             if (!telemetry) ReadWakeFile();
             bool awake = now < _awakeUntil || now < _localAwakeUntil || _session.Active;
 
@@ -4495,10 +4733,24 @@ namespace NexusITAM
         private void NoteFailure(int status)
         {
             _failures++;
-            int seconds = (int)Math.Min(300, 5 * Math.Pow(2, Math.Min(6, _failures - 1)));
+            bool serviceOnline = !DoesTelemetry() && CurrentHealth.IsFreshOnline(DateTime.UtcNow);
+            int maxBackoff = serviceOnline ? 15 : 120;
+            int seconds = (int)Math.Min(maxBackoff, 5 * Math.Pow(2, Math.Min(5, _failures - 1)));
             _retryAt = DateTime.UtcNow.AddSeconds(seconds);
-            SetStatus("SEM CONEXAO", Color.FromArgb(248, 113, 113),
-                "Sem comunicacao com a nuvem (" + (status == 0 ? "rede" : status.ToString(CultureInfo.InvariantCulture)) + "). Nova tentativa em " + seconds + " s.");
+            if (DoesTelemetry())
+            {
+                WriteHealthSnapshot(false, _inventoryRunning, _cloud != null ? _cloud.LastError : "Erro de rede");
+            }
+            if (serviceOnline)
+            {
+                SetStatus("CONECTADO", Color.FromArgb(52, 211, 153),
+                    "Servico online; sincronizando canal da bandeja em " + seconds + " s.");
+            }
+            else
+            {
+                SetStatus("SEM CONEXAO", Color.FromArgb(248, 113, 113),
+                    "Sem comunicacao com a nuvem (" + (status == 0 ? "rede" : status.ToString(CultureInfo.InvariantCulture)) + "). Nova tentativa em " + seconds + " s.");
+            }
             AgentLog.Write("Falha {0} ({1}); nova tentativa em {2} s. {3}", _failures, status, seconds, _cloud.LastError);
         }
 
@@ -4506,8 +4758,18 @@ namespace NexusITAM
         {
             if (_failures > 0) AgentLog.Write("Conexao restabelecida.");
             _failures = 0;
+            if (DoesTelemetry())
+            {
+                WriteHealthSnapshot(true, _inventoryRunning, "");
+            }
             if (_session.Active) SetStatus("EM ACESSO REMOTO", Color.FromArgb(216, 180, 254), "Sessao remota em andamento.");
-            else SetStatus("CONECTADO", Color.FromArgb(52, 211, 153), "Conectado a nuvem do Nexus ITAM.");
+            else
+            {
+                string detail = DoesTelemetry()
+                    ? "Conectado a nuvem do Nexus ITAM (ultimo sinal " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ")."
+                    : "Conectado a nuvem do Nexus ITAM (servico e bandeja sincronizados).";
+                SetStatus("CONECTADO", Color.FromArgb(52, 211, 153), detail);
+            }
         }
 
         private void VerifyEnrollment()
@@ -4517,6 +4779,7 @@ namespace NexusITAM
             if (status == 200)
             {
                 _verified = true;
+                NoteSuccess();
                 return;
             }
             if (status == 404)
@@ -4553,6 +4816,7 @@ namespace NexusITAM
             {
                 _policy = AgentPolicy.From(doc != null ? doc.Fields : null);
                 _policyAt = DateTime.UtcNow;
+                if (!DoesTelemetry() && _failures > 0) NoteSuccess();
             }
             else if (status == 403)
             {
@@ -4669,13 +4933,18 @@ namespace NexusITAM
             _lastControlPoll = DateTime.UtcNow;
             int status;
             RemoteDoc doc = _cloud.Get("agentControl", DocId(), out status);
-            if (status == 404) return;
+            if (status == 404)
+            {
+                if (!DoesTelemetry()) NoteSuccess();
+                return;
+            }
             if (doc == null)
             {
                 if (status == 403) _verified = false;
                 else if (status == 0) NoteFailure(status);
                 return;
             }
+            if (!DoesTelemetry()) NoteSuccess();
             HandleCommand(Json.Map(doc.Fields, "pendingCommand"));
             if (!_isService) HandleSession(Json.Map(doc.Fields, "remoteSession"), Json.Time(Json.Str(doc.Fields, "viewerSeenAt")));
         }
@@ -4890,6 +5159,7 @@ namespace NexusITAM
                 NoteFailure(status);
                 return;
             }
+            NoteSuccess();
             lock (_sync)
             {
                 if (ReferenceEquals(_lastCommandResult, result)) _lastCommandResult = null;
@@ -5667,6 +5937,7 @@ namespace NexusITAM
         private string RunInventory()
         {
             if (_ui != null) _ui.SetSyncText("Coletando inventario...");
+            WriteHealthSnapshot(_failures == 0, true, "");
             Dictionary<string, object> payload = null;
             string source;
             if (File.Exists(AgentPaths.CollectorScript))
@@ -5704,6 +5975,7 @@ namespace NexusITAM
                 _state.lastInventoryUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
                 _state.Save();
                 _inventoryDueAt = DateTime.UtcNow.AddHours(InventoryHours);
+                WriteHealthSnapshot(true, false, "");
                 AgentLog.Write("Inventario enviado ({0}).", source);
                 if (_ui != null) _ui.SetSyncText("Inventario enviado as " + DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture));
                 return string.Format(
@@ -5720,6 +5992,7 @@ namespace NexusITAM
             else
             {
                 _inventoryDueAt = DateTime.UtcNow.AddMinutes(30);
+                WriteHealthSnapshot(_failures == 0, false, _cloud != null ? _cloud.LastError : "Falha no inventario");
                 AgentLog.Write("Falha ao enviar inventario ({0}): {1}", status, _cloud.LastError);
                 if (_ui != null) _ui.SetSyncText("Falha ao enviar inventario; nova tentativa em 30 min.");
                 return string.Format(CultureInfo.InvariantCulture, "Falha ao enviar inventario ({0}): {1}", status, _cloud.LastError);
@@ -6009,6 +6282,25 @@ namespace NexusITAM
         public string SummaryLine
         {
             get { lock (_lock) return _lastStatusLine; }
+        }
+
+        public List<string> GetActiveFileLines()
+        {
+            List<string> lines = new List<string>();
+            lock (_lock)
+            {
+                foreach (VaultEditJob job in _jobs)
+                {
+                    string syncInfo = job.Uploading
+                        ? "enviando..."
+                        : (job.LastSyncedLocal != DateTime.MinValue
+                            ? "salvo as " + job.LastSyncedLocal.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
+                            : "aguardando salvamento");
+                    lines.Add(string.Format(CultureInfo.InvariantCulture, "{0}  (v{1} · {2} salvamento(s) · {3})",
+                        job.FileName, job.CurrentVersion, job.SyncCount, syncInfo));
+                }
+            }
+            return lines;
         }
 
         public void ForceSyncAll()
@@ -6865,14 +7157,94 @@ namespace NexusITAM
     }
 
     // -------------------------------------------------------------------------
-    // Interface (bandeja)
+    // Interface (bandeja e aplicativo desktop DPI-aware)
     // -------------------------------------------------------------------------
+    internal sealed class CardPanel : Panel
+    {
+        public Color BorderColor = Ui.Border;
+        public CardPanel()
+        {
+            DoubleBuffered = true;
+            BackColor = Color.White;
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (Pen p = new Pen(BorderColor, 1f))
+            {
+                e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            }
+        }
+    }
+
     internal static class Ui
     {
         public static readonly Color Ink = Color.FromArgb(15, 23, 42);
+        public static readonly Color Slate = Color.FromArgb(51, 65, 85);
         public static readonly Color Muted = Color.FromArgb(100, 116, 139);
+        public static readonly Color Canvas = Color.FromArgb(241, 245, 249);
+        public static readonly Color Border = Color.FromArgb(226, 232, 240);
         public static readonly Color Brand = Color.FromArgb(37, 99, 235);
+        public static readonly Color BrandSoft = Color.FromArgb(239, 246, 255);
+        public static readonly Color BrandDark = Color.FromArgb(29, 78, 216);
+        public static readonly Color Green = Color.FromArgb(16, 185, 129);
+        public static readonly Color GreenText = Color.FromArgb(5, 150, 105);
+        public static readonly Color GreenSoft = Color.FromArgb(236, 253, 245);
+        public static readonly Color Amber = Color.FromArgb(245, 158, 11);
+        public static readonly Color AmberText = Color.FromArgb(180, 83, 9);
+        public static readonly Color AmberSoft = Color.FromArgb(255, 251, 235);
+        public static readonly Color Red = Color.FromArgb(239, 68, 68);
+        public static readonly Color RedText = Color.FromArgb(185, 28, 28);
+        public static readonly Color RedSoft = Color.FromArgb(254, 242, 242);
+        public static readonly Color Purple = Color.FromArgb(124, 58, 237);
         public static readonly Color Line = Color.FromArgb(203, 213, 225);
+
+        private static float _dpiScale;
+
+        public static float DpiScale
+        {
+            get
+            {
+                if (_dpiScale <= 0f)
+                {
+                    try
+                    {
+                        using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+                        {
+                            _dpiScale = Math.Max(1.0f, Math.Min(2.5f, g.DpiX / 96f));
+                        }
+                    }
+                    catch
+                    {
+                        _dpiScale = 1.0f;
+                    }
+                }
+                return _dpiScale;
+            }
+        }
+
+        public static int S(int px)
+        {
+            return (int)Math.Round(px * DpiScale);
+        }
+
+        public static Size Sz(int w, int h)
+        {
+            return new Size(S(w), S(h));
+        }
+
+        public static Point Pt(int x, int y)
+        {
+            return new Point(S(x), S(y));
+        }
+
+        public static CardPanel Card(int x, int y, int w, int h)
+        {
+            CardPanel p = new CardPanel();
+            p.Location = Pt(x, y);
+            p.Size = Sz(w, h);
+            return p;
+        }
 
         public static Button Flat(string text, Color back, Color fore, int x, int y, int w, int h, bool bold)
         {
@@ -6881,12 +7253,14 @@ namespace NexusITAM
             b.Font = new Font("Segoe UI", 9f, bold ? FontStyle.Bold : FontStyle.Regular);
             b.BackColor = back;
             b.ForeColor = fore;
+            b.UseVisualStyleBackColor = false;
             b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = Line;
+            b.FlatAppearance.BorderColor = back == Color.White ? Line : back;
             b.FlatAppearance.BorderSize = back == Color.White ? 1 : 0;
-            b.Location = new Point(x, y);
-            b.Size = new Size(w, h);
+            b.Location = Pt(x, y);
+            b.Size = Sz(w, h);
             b.Cursor = Cursors.Hand;
+            b.TextAlign = ContentAlignment.MiddleCenter;
             return b;
         }
 
@@ -6896,9 +7270,36 @@ namespace NexusITAM
             l.Text = text;
             l.Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular);
             l.ForeColor = color;
-            l.Location = new Point(x, y);
+            l.Location = Pt(x, y);
             l.AutoSize = true;
             return l;
+        }
+
+        public static Label BoxText(string text, float size, bool bold, Color color, int x, int y, int w, int h, ContentAlignment align)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular);
+            l.ForeColor = color;
+            l.Location = Pt(x, y);
+            l.Size = Sz(w, h);
+            l.TextAlign = align;
+            l.AutoEllipsis = true;
+            return l;
+        }
+
+        public static Color MetricColor(int pct, Color normal)
+        {
+            if (pct >= 90) return Red;
+            if (pct >= 80) return Amber;
+            return normal;
+        }
+
+        public static string FormatPolicyPt(string mode)
+        {
+            if (mode == "unattended") return "Acesso gerenciado pela TI";
+            if (mode == "disabled") return "Acesso remoto desativado";
+            return "Com seu consentimento";
         }
 
         public const string PrivacyText =
@@ -6924,7 +7325,8 @@ namespace NexusITAM
         public ConsentDialog(string operatorName)
         {
             Text = "NexusDesk - Pedido de acesso remoto (Nexus ITAM)";
-            Size = new Size(480, 270);
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = Ui.Sz(480, 236);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterScreen;
             MaximizeBox = false;
@@ -6935,19 +7337,16 @@ namespace NexusITAM
             ForeColor = Color.White;
 
             Label title = Ui.Text("A equipe de TI pede acesso a esta tela", 13f, true, Color.FromArgb(56, 189, 248), 24, 18);
-            Label body = new Label();
-            body.Text = string.Format("{0} quer ver e controlar sua tela para prestar suporte. Enquanto a sessao durar, " +
-                "um aviso fica no topo da tela e voce pode encerrar a qualquer momento.", operatorName);
-            body.Font = new Font("Segoe UI", 9.5f);
-            body.ForeColor = Color.FromArgb(203, 213, 225);
-            body.Location = new Point(24, 54);
-            body.Size = new Size(420, 60);
+            Label body = Ui.BoxText(
+                string.Format("{0} quer ver e controlar sua tela para prestar suporte. Enquanto a sessao durar, " +
+                "um aviso fica no topo da tela e voce pode encerrar a qualquer momento.", operatorName),
+                9.5f, false, Color.FromArgb(203, 213, 225), 24, 54, 432, 62, ContentAlignment.TopLeft);
 
-            _timer = Ui.Text("Recusa automatica em 30 s", 9f, true, Color.FromArgb(251, 191, 36), 24, 122);
+            _timer = Ui.Text("Recusa automatica em 30 s", 9f, true, Color.FromArgb(251, 191, 36), 24, 126);
 
-            Button allow = Ui.Flat("Permitir acesso", Color.FromArgb(16, 185, 129), Color.White, 24, 162, 200, 40, true);
+            Button allow = Ui.Flat("Permitir acesso", Ui.Green, Color.White, 24, 168, 210, 42, true);
             allow.Click += delegate { DialogResult = DialogResult.OK; Close(); };
-            Button deny = Ui.Flat("Recusar", Color.FromArgb(239, 68, 68), Color.White, 244, 162, 200, 40, true);
+            Button deny = Ui.Flat("Recusar", Ui.Red, Color.White, 246, 168, 210, 42, true);
             deny.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
 
             Controls.AddRange(new Control[] { title, body, _timer, allow, deny });
@@ -6982,17 +7381,18 @@ namespace NexusITAM
 
         public SessionIndicator(Action onEnd)
         {
+            AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
             BackColor = Color.FromArgb(126, 34, 206);
-            Size = new Size(520, 40);
+            Size = Ui.Sz(540, 42);
             Rectangle area = Screen.PrimaryScreen.WorkingArea;
             Location = new Point(area.Left + (area.Width - Width) / 2, area.Top);
 
-            _label = Ui.Text("", 9.5f, true, Color.White, 12, 11);
-            Button end = Ui.Flat("Encerrar acesso", Color.FromArgb(239, 68, 68), Color.White, 384, 5, 128, 30, true);
+            _label = Ui.BoxText("", 9.5f, true, Color.White, 14, 9, 372, 24, ContentAlignment.MiddleLeft);
+            Button end = Ui.Flat("Encerrar acesso", Ui.Red, Color.White, 394, 6, 136, 30, true);
             end.Click += delegate { onEnd(); };
             Controls.Add(_label);
             Controls.Add(end);
@@ -7014,7 +7414,8 @@ namespace NexusITAM
         public SupportDialog()
         {
             Text = "Pedir suporte a TI - Nexus ITAM";
-            Size = new Size(460, 320);
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = Ui.Sz(460, 294);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterScreen;
             MaximizeBox = false;
@@ -7028,17 +7429,17 @@ namespace NexusITAM
             prio.Font = new Font("Segoe UI", 9.5f);
             prio.Items.AddRange(new object[] { "Normal", "Alta - Trabalho impactado", "Critica - Computador parado" });
             prio.SelectedIndex = 0;
-            prio.Location = new Point(20, 76);
-            prio.Size = new Size(400, 28);
-            Label msgLabel = Ui.Text("Descreva o problema:", 9f, true, Ui.Ink, 20, 114);
+            prio.Location = Ui.Pt(20, 76);
+            prio.Size = Ui.Sz(420, 30);
+            Label msgLabel = Ui.Text("Descreva o problema:", 9f, true, Ui.Ink, 20, 116);
             TextBox msg = new TextBox();
             msg.Multiline = true;
             msg.MaxLength = 1000;
             msg.Font = new Font("Segoe UI", 9.5f);
-            msg.Location = new Point(20, 136);
-            msg.Size = new Size(400, 80);
+            msg.Location = Ui.Pt(20, 138);
+            msg.Size = Ui.Sz(420, 86);
 
-            Button send = Ui.Flat("Enviar para a TI", Ui.Brand, Color.White, 20, 228, 260, 38, true);
+            Button send = Ui.Flat("Enviar para a TI", Ui.Brand, Color.White, 20, 238, 280, 38, true);
             send.Click += delegate
             {
                 if (msg.Text.Trim().Length == 0)
@@ -7051,7 +7452,7 @@ namespace NexusITAM
                 DialogResult = DialogResult.OK;
                 Close();
             };
-            Button cancel = Ui.Flat("Cancelar", Color.White, Ui.Ink, 290, 228, 130, 38, false);
+            Button cancel = Ui.Flat("Cancelar", Color.White, Ui.Ink, 310, 238, 130, 38, false);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.AddRange(new Control[] { title, prioLabel, prio, msgLabel, msg, send, cancel });
         }
@@ -7066,26 +7467,24 @@ namespace NexusITAM
         public SetupDialog(AgentConfig current)
         {
             Text = "Conectar este computador - Nexus ITAM";
-            Size = new Size(480, 300);
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = Ui.Sz(480, 264);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterScreen;
             MaximizeBox = false;
             MinimizeBox = false;
             BackColor = Color.White;
 
-            Label intro = new Label();
-            intro.Text = "Copie o ID da empresa e o token em Agente ITAM > Instalar, no painel web. " +
-                "A instalacao pede permissao de administrador.";
-            intro.Font = new Font("Segoe UI", 9f);
-            intro.ForeColor = Ui.Muted;
-            intro.Location = new Point(20, 14);
-            intro.Size = new Size(420, 36);
-            Label l1 = Ui.Text("ID da empresa", 9f, true, Ui.Ink, 20, 56);
-            TextBox tenant = new TextBox { Text = current.tenantId, Font = new Font("Consolas", 10f), Location = new Point(20, 78), Size = new Size(420, 26) };
-            Label l2 = Ui.Text("Token do agente", 9f, true, Ui.Ink, 20, 114);
-            TextBox token = new TextBox { Text = current.agentToken, Font = new Font("Consolas", 10f), Location = new Point(20, 136), Size = new Size(420, 26), UseSystemPasswordChar = true };
+            Label intro = Ui.BoxText(
+                "Copie o ID da empresa e o token em Agente ITAM > Instalar, no painel web. " +
+                "A instalacao pede permissao de administrador.",
+                9f, false, Ui.Muted, 20, 14, 440, 38, ContentAlignment.TopLeft);
+            Label l1 = Ui.Text("ID da empresa", 9f, true, Ui.Ink, 20, 60);
+            TextBox tenant = new TextBox { Text = current.tenantId, Font = new Font("Consolas", 10f), Location = Ui.Pt(20, 82), Size = Ui.Sz(440, 28) };
+            Label l2 = Ui.Text("Token do agente", 9f, true, Ui.Ink, 20, 120);
+            TextBox token = new TextBox { Text = current.agentToken, Font = new Font("Consolas", 10f), Location = Ui.Pt(20, 142), Size = Ui.Sz(440, 28), UseSystemPasswordChar = true };
 
-            Button ok = Ui.Flat("Instalar e conectar", Color.FromArgb(16, 185, 129), Color.White, 20, 190, 270, 38, true);
+            Button ok = Ui.Flat("Instalar e conectar", Ui.Green, Color.White, 20, 196, 288, 40, true);
             ok.Click += delegate
             {
                 if (tenant.Text.Trim().Length == 0 || token.Text.Trim().Length == 0)
@@ -7098,7 +7497,7 @@ namespace NexusITAM
                 DialogResult = DialogResult.OK;
                 Close();
             };
-            Button cancel = Ui.Flat("Cancelar", Color.White, Ui.Ink, 300, 190, 140, 38, false);
+            Button cancel = Ui.Flat("Cancelar", Color.White, Ui.Ink, 318, 196, 142, 40, false);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.AddRange(new Control[] { intro, l1, tenant, l2, token, ok, cancel });
         }
@@ -7111,25 +7510,74 @@ namespace NexusITAM
         private readonly VaultSyncManager _vaultSync;
         private readonly bool _startHidden;
         private NotifyIcon _tray;
+
+        // Header & status
+        private Label _headerSubtitle;
+        private Panel _badgePanel;
         private Label _badge;
-        private Label _info;
+        private Color _badgeDotColor = Ui.Amber;
+        private string _currentBadgeText = "INICIANDO";
+        private Button _reconnectBtn;
+
+        // Navegacao por abas
+        private readonly List<Button> _tabButtons = new List<Button>();
+        private readonly List<Panel> _tabPanels = new List<Panel>();
+        private Panel _tabIndicator;
+        private int _activeTab;
+        private Font _tabFontActive;
+        private Font _tabFontNormal;
+        private string _lastTrayIconKey = "";
+
+        // Aba Inicio
+        private Label _policyPill;
+        private Button _copyBtn;
+        private Button _connectBtn;
+        private Label _infoHostVal;
+        private Label _infoUserVal;
+        private Label _infoNetVal;
+        private Label _infoPowerVal;
+        private Label _infoSerialVal;
+        private Label _svcStatusVal;
+        private Label _cloudStatusVal;
+        private Label _invStatusVal;
+        private Label _vaultHomeVal;
+        private Label _miniCpuVal;
+        private Panel _miniCpuBar;
+        private Label _miniRamVal;
+        private Panel _miniRamBar;
+        private Label _miniDiskVal;
+        private Panel _miniDiskBar;
+
+        // Aba Desempenho
         private Label _cpu;
         private Label _ram;
         private Label _disk;
         private Panel _cpuBar;
         private Panel _ramBar;
         private Panel _diskBar;
+        private Label _perfHint;
         private Label _sync;
         private Label _statusLine;
+        private Label _powerDetail;
+
+        // Aba Nexus Vault
         private Label _vaultLine;
         private Button _vaultSyncNowBtn;
         private Button _vaultCloseAllBtn;
-        private Button _connect;
+        private ListBox _vaultFileList;
+        private Label _vaultEmptyHint;
+
+        // Aba Diagnostico
+        private TextBox _diagBox;
+
+        // Rodape & bandeja
+        private Button _footerSyncBtn;
         private SessionIndicator _indicator;
         private MenuItem _endSessionItem;
         private MenuItem _vaultStatusItem;
         private MenuItem _vaultCloseItem;
         private bool _started;
+        private DateTime _copyResetAt = DateTime.MinValue;
         private readonly DateTime _binaryWriteUtc;
 
         public MainAgentForm(AgentConfig config, bool startHidden)
@@ -7139,6 +7587,7 @@ namespace NexusITAM
             try { _binaryWriteUtc = File.GetLastWriteTimeUtc(Application.ExecutablePath); } catch { _binaryWriteUtc = DateTime.MinValue; }
             _engine = new AgentEngine(false, config, this);
             _vaultSync = new VaultSyncManager(this);
+            DoubleBuffered = true;
             BuildUi();
             BuildTray();
         }
@@ -7163,159 +7612,689 @@ namespace NexusITAM
             base.SetVisibleCore(value);
         }
 
-        private static Icon MakeIcon(bool remote)
+        private static Icon MakeIcon(Color bgColor, Color dotColor)
         {
             using (Bitmap bmp = new Bitmap(32, 32))
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                using (SolidBrush bg = new SolidBrush(remote ? Color.FromArgb(147, 51, 234) : Ui.Ink))
-                using (SolidBrush dot = new SolidBrush(remote ? Color.FromArgb(250, 204, 21) : Color.FromArgb(16, 185, 129)))
+                using (SolidBrush bg = new SolidBrush(bgColor))
+                using (SolidBrush dot = new SolidBrush(dotColor))
                 using (Font f = new Font("Segoe UI", 13f, FontStyle.Bold, GraphicsUnit.Pixel))
                 {
                     g.FillEllipse(bg, 1, 1, 30, 30);
                     g.DrawString("NX", f, Brushes.White, new PointF(4f, 7f));
-                    g.FillEllipse(dot, 21, 21, 9, 9);
+                    g.FillEllipse(dot, 20, 20, 10, 10);
                 }
                 return Icon.FromHandle(bmp.GetHicon());
             }
         }
 
+        private static string SafeTrayTooltip(string text)
+        {
+            string clean = text ?? "Nexus ITAM";
+            return clean.Length > 63 ? clean.Substring(0, 63) : clean;
+        }
+
+        private void UpdateTrayAppearance(string badgeText, Color badgeColor, bool remoteActive)
+        {
+            if (_tray == null) return;
+            Color bg = remoteActive ? Color.FromArgb(147, 51, 234) : Ui.Ink;
+            Color dot = remoteActive ? Color.FromArgb(250, 204, 21) : badgeColor;
+            string iconKey = bg.ToArgb().ToString(CultureInfo.InvariantCulture) + ":" + dot.ToArgb().ToString(CultureInfo.InvariantCulture);
+            try
+            {
+                if (iconKey != _lastTrayIconKey)
+                {
+                    _lastTrayIconKey = iconKey;
+                    _tray.Icon = MakeIcon(bg, dot);
+                }
+                _tray.Text = SafeTrayTooltip("Nexus ITAM - " + badgeText + " (ID " + _engine.AccessId + ")");
+            }
+            catch { }
+        }
+
         private void BuildUi()
         {
             Text = "Nexus ITAM - Agente, NexusDesk & Vault Sync";
-            Size = new Size(720, 555);
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = Ui.Sz(800, 596);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(241, 245, 249);
-            Icon = MakeIcon(false);
+            BackColor = Ui.Canvas;
+            Icon = MakeIcon(Ui.Ink, Ui.Green);
 
-            Panel header = new Panel { Dock = DockStyle.Top, Height = 64, BackColor = Ui.Ink };
-            header.Controls.Add(Ui.Text("NEXUS ITAM", 14f, true, Color.White, 22, 12));
-            header.Controls.Add(Ui.Text("Inventario, NexusDesk e Auto-Sync Excel/Vault  v" + AgentInfo.Version, 8.5f, false, Color.FromArgb(148, 163, 184), 24, 37));
-            _badge = new Label
+            // 1. HEADER SUPERIOR
+            Panel header = new Panel { Location = Ui.Pt(0, 0), Size = Ui.Sz(800, 68), BackColor = Ui.Ink };
+            Panel logoBox = new Panel { Location = Ui.Pt(18, 15), Size = Ui.Sz(38, 38), BackColor = Ui.Brand };
+            logoBox.Paint += delegate(object sender, PaintEventArgs pe)
             {
-                Text = "INICIANDO",
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                ForeColor = Color.FromArgb(52, 211, 153),
-                BackColor = Color.FromArgb(30, 41, 59),
-                TextAlign = ContentAlignment.MiddleCenter,
-                Location = new Point(505, 17),
-                Size = new Size(185, 30)
+                pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                pe.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                using (Font f = new Font("Segoe UI", 12f, FontStyle.Bold))
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                {
+                    pe.Graphics.DrawString("NX", f, Brushes.White, new RectangleF(0, 0, logoBox.Width, logoBox.Height), sf);
+                }
             };
-            header.Controls.Add(_badge);
+            header.Controls.Add(logoBox);
+            header.Controls.Add(Ui.Text("NEXUS ITAM", 13.5f, true, Color.White, 66, 12));
+            _headerSubtitle = Ui.BoxText(
+                "Agente Corporativo · v" + AgentInfo.Version + " · " + (AgentEngine.ServiceRunning() ? "Servico Windows" : "Modo Portatil"),
+                8.5f, false, Color.FromArgb(148, 163, 184), 66, 37, 390, 20, ContentAlignment.MiddleLeft);
+            header.Controls.Add(_headerSubtitle);
 
-            Panel left = new Panel { Location = new Point(20, 80), Size = new Size(340, 260), BackColor = Color.White };
-            left.Controls.Add(Ui.Text("SEU ID NEXUSDESK (ACESSO REMOTO)", 8.5f, true, Ui.Muted, 18, 16));
-            Label id = new Label { Text = _engine.AccessId, Font = new Font("Consolas", 23f, FontStyle.Bold), ForeColor = Ui.Brand, Location = new Point(14, 38), AutoSize = true };
-            left.Controls.Add(id);
-            Button copy = Ui.Flat("Copiar ID", Color.FromArgb(239, 246, 255), Ui.Brand, 242, 43, 80, 30, true);
-            copy.Click += delegate
+            _badgePanel = new Panel { Location = Ui.Pt(482, 18), Size = Ui.Sz(192, 32), BackColor = Color.FromArgb(30, 41, 59) };
+            _badgePanel.Paint += delegate(object sender, PaintEventArgs pe)
             {
-                try { Clipboard.SetText(_engine.AccessId); copy.Text = "Copiado!"; } catch { }
+                pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush br = new SolidBrush(_badgeDotColor))
+                {
+                    int d = Ui.S(9);
+                    pe.Graphics.FillEllipse(br, Ui.S(12), (_badgePanel.Height - d) / 2, d, d);
+                }
             };
-            left.Controls.Add(copy);
-            _info = new Label { Font = new Font("Segoe UI", 9f), ForeColor = Color.FromArgb(51, 65, 85), Location = new Point(18, 92), Size = new Size(310, 120) };
-            left.Controls.Add(_info);
-            _connect = Ui.Flat("Conectar este computador...", Ui.Brand, Color.White, 18, 214, 304, 34, true);
-            _connect.Visible = !_engine.Enrolled;
-            _connect.Click += delegate { StartSetup(); };
-            left.Controls.Add(_connect);
-            RefreshInfo();
+            _badge = Ui.BoxText("INICIANDO", 8.5f, true, Color.FromArgb(251, 191, 36), 28, 0, 156, 32, ContentAlignment.MiddleLeft);
+            _badgePanel.Controls.Add(_badge);
+            header.Controls.Add(_badgePanel);
 
-            Panel right = new Panel { Location = new Point(374, 80), Size = new Size(310, 260), BackColor = Color.White };
-            right.Controls.Add(Ui.Text("RECURSOS EM TEMPO REAL", 8.5f, true, Ui.Muted, 18, 16));
-            AddMeter(right, "Processador", 46, Color.FromArgb(59, 130, 246), out _cpu, out _cpuBar);
-            AddMeter(right, "Memoria", 92, Color.FromArgb(16, 185, 129), out _ram, out _ramBar);
-            AddMeter(right, "Disco do sistema", 138, Color.FromArgb(245, 158, 11), out _disk, out _diskBar);
-            _sync = new Label { Text = "Inventario automatico ativo", Font = new Font("Segoe UI", 8f), ForeColor = Ui.Muted, Location = new Point(18, 192), Size = new Size(170, 30) };
-            Button syncNow = Ui.Flat("Sincronizar", Color.White, Color.FromArgb(51, 65, 85), 196, 188, 96, 30, true);
-            syncNow.Click += delegate
+            _reconnectBtn = Ui.Flat("Reconectar", Color.FromArgb(30, 41, 59), Color.FromArgb(226, 232, 240), 682, 18, 100, 32, true);
+            _reconnectBtn.FlatAppearance.BorderSize = 1;
+            _reconnectBtn.FlatAppearance.BorderColor = Color.FromArgb(71, 85, 105);
+            _reconnectBtn.Click += delegate { _engine.ReconnectNow(); };
+            header.Controls.Add(_reconnectBtn);
+
+            // 2. BARRA DE ABAS
+            Panel tabBar = new Panel { Location = Ui.Pt(0, 68), Size = Ui.Sz(800, 44), BackColor = Color.White };
+            tabBar.Paint += delegate(object sender, PaintEventArgs pe)
             {
-                _sync.Text = "Sincronizando...";
-                _engine.RequestInventory();
+                using (Pen p = new Pen(Ui.Border, 1f))
+                {
+                    pe.Graphics.DrawLine(p, 0, tabBar.Height - 1, tabBar.Width, tabBar.Height - 1);
+                }
             };
-            right.Controls.Add(_sync);
-            right.Controls.Add(syncNow);
-            _statusLine = new Label { Font = new Font("Segoe UI", 8f), ForeColor = Ui.Muted, Location = new Point(18, 228), Size = new Size(280, 28) };
-            right.Controls.Add(_statusLine);
-
-            Panel vaultPanel = new Panel { Location = new Point(20, 352), Size = new Size(664, 62), BackColor = Color.White };
-            vaultPanel.Controls.Add(Ui.Text("NEXUS VAULT AUTO-SYNC (EXCEL, WORD E PROGRAMAS DO PC)", 8.5f, true, Color.FromArgb(16, 185, 129), 18, 10));
-            _vaultLine = new Label
+            string[] tabTitles = { "Inicio", "Desempenho", "Nexus Vault", "Diagnostico" };
+            _tabFontActive = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            _tabFontNormal = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+            for (int t = 0; t < tabTitles.Length; t++)
             {
-                Text = "Pronto! Clique em 'Editar no PC' no portal para sincronizar cada Ctrl+S na VPS.",
-                Font = new Font("Segoe UI", 8.5f),
-                ForeColor = Color.FromArgb(51, 65, 85),
-                Location = new Point(18, 30),
-                Size = new Size(410, 24)
+                int tabIdx = t;
+                Button tb = new Button
+                {
+                    Text = tabTitles[t],
+                    Font = t == 0 ? _tabFontActive : _tabFontNormal,
+                    BackColor = Color.White,
+                    ForeColor = t == 0 ? Ui.Brand : Ui.Muted,
+                    UseVisualStyleBackColor = false,
+                    FlatStyle = FlatStyle.Flat,
+                    Location = Ui.Pt(18 + (t * 144), 0),
+                    Size = Ui.Sz(140, 41),
+                    Cursor = Cursors.Hand,
+                    TextAlign = ContentAlignment.MiddleCenter
+                };
+                tb.FlatAppearance.BorderSize = 0;
+                tb.FlatAppearance.MouseOverBackColor = Color.FromArgb(248, 250, 252);
+                tb.Click += delegate { SelectTab(tabIdx); };
+                _tabButtons.Add(tb);
+                tabBar.Controls.Add(tb);
+            }
+            _tabIndicator = new Panel { Location = Ui.Pt(18, 41), Size = Ui.Sz(140, 3), BackColor = Ui.Brand };
+            tabBar.Controls.Add(_tabIndicator);
+
+            // 3. PAINEIS DAS 4 ABAS (y=112, h=422)
+            Panel pHome = BuildHomeTab();
+            Panel pPerf = BuildPerformanceTab();
+            Panel pVault = BuildVaultTab();
+            Panel pDiag = BuildDiagnosticsTab();
+            _tabPanels.Add(pHome);
+            _tabPanels.Add(pPerf);
+            _tabPanels.Add(pVault);
+            _tabPanels.Add(pDiag);
+
+            // 4. RODAPE FIXO (ACOES PRINCIPAIS SEMPRE A 1 CLIQUE)
+            Panel footer = new Panel { Location = Ui.Pt(0, 534), Size = Ui.Sz(800, 62), BackColor = Color.White };
+            footer.Paint += delegate(object sender, PaintEventArgs pe)
+            {
+                using (Pen p = new Pen(Ui.Border, 1f))
+                {
+                    pe.Graphics.DrawLine(p, 0, 0, footer.Width, 0);
+                }
             };
-            _vaultSyncNowBtn = Ui.Flat("Salvar agora", Color.FromArgb(236, 253, 245), Color.FromArgb(5, 150, 105), 436, 16, 104, 30, true);
-            _vaultSyncNowBtn.Enabled = false;
-            _vaultSyncNowBtn.Click += delegate { _vaultSync.ForceSyncAll(); };
-            _vaultCloseAllBtn = Ui.Flat("Desbloquear", Color.White, Color.FromArgb(185, 28, 28), 548, 16, 100, 30, true);
-            _vaultCloseAllBtn.Enabled = false;
-            _vaultCloseAllBtn.Click += delegate { _vaultSync.CloseAllSessions(false); };
-            vaultPanel.Controls.AddRange(new Control[] { _vaultLine, _vaultSyncNowBtn, _vaultCloseAllBtn });
+            Button supportBtn = Ui.Flat("Pedir suporte a TI", Ui.Brand, Color.White, 18, 11, 210, 40, true);
+            supportBtn.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            supportBtn.Click += delegate { OpenSupport(); };
 
-            Button support = Ui.Flat("Pedir suporte a TI", Ui.Brand, Color.White, 20, 428, 340, 42, true);
-            support.Font = new Font("Segoe UI", 10f, FontStyle.Bold);
-            support.Click += delegate { OpenSupport(); };
-            Button privacy = Ui.Flat("Privacidade", Color.White, Color.FromArgb(51, 65, 85), 374, 428, 150, 42, true);
-            privacy.Click += delegate { ShowPrivacy(); };
-            Button hide = Ui.Flat("Minimizar", Color.White, Ui.Muted, 534, 428, 150, 42, false);
-            hide.Click += delegate { Hide(); };
+            Button portalBtn = Ui.Flat("Abrir Portal", Ui.BrandSoft, Ui.BrandDark, 238, 11, 140, 40, true);
+            portalBtn.Click += delegate { OpenPortal(); };
 
-            Controls.AddRange(new Control[] { header, left, right, vaultPanel, support, privacy, hide });
+            _footerSyncBtn = Ui.Flat("Sincronizar", Color.White, Ui.Slate, 514, 11, 134, 40, true);
+            _footerSyncBtn.Click += delegate { TriggerInventorySync(); };
+
+            Button hideBtn = Ui.Flat("Minimizar", Color.White, Ui.Muted, 658, 11, 124, 40, false);
+            hideBtn.Click += delegate { Hide(); };
+
+            footer.Controls.AddRange(new Control[] { supportBtn, portalBtn, _footerSyncBtn, hideBtn });
+
+            Controls.AddRange(new Control[] { header, tabBar, pHome, pPerf, pVault, pDiag, footer });
+            SelectTab(0);
 
             System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
             timer.Interval = 2000;
-            timer.Tick += delegate { RefreshMeters(); };
+            timer.Tick += delegate { RefreshAllViews(); };
             timer.Start();
-            RefreshMeters();
+            RefreshAllViews();
         }
 
-        private static void AddMeter(Panel parent, string title, int y, Color color, out Label value, out Panel bar)
+        private Panel CreateTabContainer()
         {
-            parent.Controls.Add(Ui.Text(title, 9f, true, Ui.Ink, 18, y));
-            value = new Label { Font = new Font("Segoe UI", 9f, FontStyle.Bold), ForeColor = color, Location = new Point(150, y), Size = new Size(142, 18), TextAlign = ContentAlignment.MiddleRight };
-            Panel back = new Panel { Location = new Point(18, y + 22), Size = new Size(274, 10), BackColor = Color.FromArgb(226, 232, 240) };
-            bar = new Panel { Location = new Point(0, 0), Size = new Size(4, 10), BackColor = color };
+            return new Panel
+            {
+                Location = Ui.Pt(0, 112),
+                Size = Ui.Sz(800, 422),
+                BackColor = Ui.Canvas,
+                Visible = false
+            };
+        }
+
+        private Panel BuildHomeTab()
+        {
+            Panel page = CreateTabContainer();
+
+            // Hero Card: ID NexusDesk + Politica de Acesso
+            CardPanel hero = Ui.Card(18, 16, 764, 118);
+            hero.Controls.Add(Ui.Text("SEU ID NEXUSDESK (ACESSO REMOTO)", 8.5f, true, Ui.Muted, 20, 14));
+            Label idLabel = new Label
+            {
+                Text = _engine.AccessId,
+                Font = new Font("Consolas", 23f, FontStyle.Bold),
+                ForeColor = Ui.Brand,
+                Location = Ui.Pt(16, 38),
+                Size = Ui.Sz(250, 42),
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            hero.Controls.Add(idLabel);
+
+            _copyBtn = Ui.Flat("Copiar ID", Ui.BrandSoft, Ui.BrandDark, 276, 40, 116, 36, true);
+            _copyBtn.Click += delegate
+            {
+                try
+                {
+                    Clipboard.SetText(_engine.AccessId);
+                    _copyBtn.Text = "Copiado!";
+                    _copyBtn.BackColor = Ui.GreenSoft;
+                    _copyBtn.ForeColor = Ui.GreenText;
+                    _copyResetAt = DateTime.UtcNow.AddSeconds(2.5);
+                }
+                catch { }
+            };
+            hero.Controls.Add(_copyBtn);
+
+            _policyPill = Ui.BoxText("Com seu consentimento", 8.5f, true, Ui.GreenText, 418, 14, 326, 26, ContentAlignment.MiddleCenter);
+            _policyPill.BackColor = Ui.GreenSoft;
+            hero.Controls.Add(_policyPill);
+
+            hero.Controls.Add(Ui.BoxText(
+                "Informe o ID a equipe de TI quando precisar de atendimento remoto. Durante o acesso, um aviso permanece fixo no topo da tela.",
+                8.5f, false, Ui.Muted, 418, 46, 326, 56, ContentAlignment.TopLeft));
+
+            _connectBtn = Ui.Flat("Conectar este computador a empresa...", Ui.Green, Color.White, 20, 82, 372, 28, true);
+            _connectBtn.Visible = !_engine.Enrolled;
+            _connectBtn.Click += delegate { StartSetup(); };
+            hero.Controls.Add(_connectBtn);
+
+            // Card Esquerdo: Este Computador
+            CardPanel devCard = Ui.Card(18, 148, 374, 184);
+            devCard.Controls.Add(Ui.Text("ESTE COMPUTADOR", 8.5f, true, Ui.Muted, 18, 14));
+            _infoHostVal = AddKeyValueRow(devCard, "Patrimonio / Host", 44);
+            _infoUserVal = AddKeyValueRow(devCard, "Usuario", 71);
+            _infoNetVal = AddKeyValueRow(devCard, "Rede (IPv4)", 98);
+            _infoPowerVal = AddKeyValueRow(devCard, "Energia", 125);
+            _infoSerialVal = AddKeyValueRow(devCard, "Numero de serie", 152);
+
+            // Card Direito: Status dos Servicos
+            CardPanel svcCard = Ui.Card(408, 148, 374, 184);
+            svcCard.Controls.Add(Ui.Text("STATUS DO AGENTE", 8.5f, true, Ui.Muted, 18, 14));
+            _svcStatusVal = AddKeyValueRow(svcCard, "Servico Windows", 44);
+            _cloudStatusVal = AddKeyValueRow(svcCard, "Nuvem Nexus", 71);
+            _invStatusVal = AddKeyValueRow(svcCard, "Inventario", 98);
+            _vaultHomeVal = AddKeyValueRow(svcCard, "Nexus Vault", 125);
+
+            Button diagLink = Ui.Flat("Ver diagnostico completo", Ui.Canvas, Ui.Slate, 18, 150, 338, 24, true);
+            diagLink.Font = new Font("Segoe UI", 8f, FontStyle.Bold);
+            diagLink.Click += delegate { SelectTab(3); };
+            svcCard.Controls.Add(diagLink);
+
+            // Faixa Compacta de Recursos em Tempo Real
+            CardPanel miniCard = Ui.Card(18, 344, 764, 64);
+            AddMiniMeter(miniCard, "CPU", 18, 200, Ui.Brand, out _miniCpuVal, out _miniCpuBar);
+            AddMiniMeter(miniCard, "Memoria", 238, 200, Ui.Green, out _miniRamVal, out _miniRamBar);
+            AddMiniMeter(miniCard, "Disco", 458, 180, Ui.Amber, out _miniDiskVal, out _miniDiskBar);
+            Button perfLink = Ui.Flat("Detalhes >", Ui.BrandSoft, Ui.BrandDark, 652, 16, 94, 32, true);
+            perfLink.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+            perfLink.Click += delegate { SelectTab(1); };
+            miniCard.Controls.Add(perfLink);
+
+            page.Controls.AddRange(new Control[] { hero, devCard, svcCard, miniCard });
+            return page;
+        }
+
+        private Panel BuildPerformanceTab()
+        {
+            Panel page = CreateTabContainer();
+
+            CardPanel left = Ui.Card(18, 16, 456, 390);
+            left.Controls.Add(Ui.Text("RECURSOS EM TEMPO REAL", 8.5f, true, Ui.Muted, 20, 16));
+            AddMeter(left, "Processador (CPU)", 54, 416, Ui.Brand, out _cpu, out _cpuBar);
+            AddMeter(left, "Memoria RAM", 128, 416, Ui.Green, out _ram, out _ramBar);
+            AddMeter(left, "Disco do Sistema (C:)", 202, 416, Ui.Amber, out _disk, out _diskBar);
+
+            _perfHint = Ui.BoxText(
+                "Desempenho monitorado em tempo real. Os alertas de disco ou memoria aparecem automaticamente no painel de TI.",
+                8.5f, false, Ui.Slate, 20, 286, 416, 84, ContentAlignment.TopLeft);
+            _perfHint.BackColor = Color.FromArgb(248, 250, 252);
+            _perfHint.Padding = new Padding(Ui.S(10));
+            left.Controls.Add(_perfHint);
+
+            CardPanel right = Ui.Card(490, 16, 292, 390);
+            right.Controls.Add(Ui.Text("INVENTARIO & ENERGIA", 8.5f, true, Ui.Muted, 18, 16));
+            _sync = Ui.BoxText("Inventario automatico ativo", 9f, true, Ui.Ink, 18, 48, 256, 40, ContentAlignment.TopLeft);
+            right.Controls.Add(_sync);
+
+            Button syncBtn = Ui.Flat("Sincronizar inventario agora", Ui.Brand, Color.White, 18, 96, 256, 38, true);
+            syncBtn.Click += delegate { TriggerInventorySync(); };
+            right.Controls.Add(syncBtn);
+
+            _statusLine = Ui.BoxText("Verificando conexao...", 8.5f, false, Ui.Muted, 18, 146, 256, 46, ContentAlignment.TopLeft);
+            right.Controls.Add(_statusLine);
+
+            Panel divider = new Panel { Location = Ui.Pt(18, 204), Size = Ui.Sz(256, 1), BackColor = Ui.Border };
+            right.Controls.Add(divider);
+
+            right.Controls.Add(Ui.Text("ENERGIA E WAKE-ON-LAN", 8.5f, true, Ui.Muted, 18, 220));
+            _powerDetail = Ui.BoxText("", 8.5f, false, Ui.Slate, 18, 246, 256, 128, ContentAlignment.TopLeft);
+            right.Controls.Add(_powerDetail);
+
+            page.Controls.AddRange(new Control[] { left, right });
+            return page;
+        }
+
+        private Panel BuildVaultTab()
+        {
+            Panel page = CreateTabContainer();
+
+            CardPanel top = Ui.Card(18, 16, 764, 144);
+            top.Controls.Add(Ui.Text("NEXUS VAULT AUTO-SYNC (EXCEL, WORD E DOCUMENTOS)", 8.5f, true, Ui.GreenText, 20, 14));
+            top.Controls.Add(Ui.BoxText(
+                "Ao clicar em 'Editar no PC' no Portal do Colaborador, o arquivo abre direto no Excel/Word e cada Ctrl+S e sincronizado com a VPS com trava contra conflitos.",
+                8.5f, false, Ui.Muted, 20, 36, 724, 34, ContentAlignment.TopLeft));
+
+            _vaultLine = Ui.BoxText(
+                "Pronto! Clique em 'Editar no PC' no portal para sincronizar documentos.",
+                9f, true, Ui.Ink, 20, 72, 724, 22, ContentAlignment.MiddleLeft);
+            top.Controls.Add(_vaultLine);
+
+            Button openFolder = Ui.Flat("Abrir pasta Vault", Color.White, Ui.Ink, 20, 100, 152, 34, true);
+            openFolder.Click += delegate { _vaultSync.OpenSyncFolder(); };
+
+            _vaultSyncNowBtn = Ui.Flat("Salvar agora", Ui.GreenSoft, Ui.GreenText, 182, 100, 140, 34, true);
+            _vaultSyncNowBtn.Enabled = false;
+            _vaultSyncNowBtn.Click += delegate { _vaultSync.ForceSyncAll(); };
+
+            _vaultCloseAllBtn = Ui.Flat("Desbloquear todos", Ui.RedSoft, Ui.RedText, 332, 100, 162, 34, true);
+            _vaultCloseAllBtn.Enabled = false;
+            _vaultCloseAllBtn.Click += delegate { _vaultSync.CloseAllSessions(false); };
+
+            top.Controls.AddRange(new Control[] { openFolder, _vaultSyncNowBtn, _vaultCloseAllBtn });
+
+            CardPanel listCard = Ui.Card(18, 174, 764, 232);
+            listCard.Controls.Add(Ui.Text("ARQUIVOS EM EDICAO AGORA", 8.5f, true, Ui.Muted, 20, 14));
+            _vaultEmptyHint = Ui.BoxText(
+                "Nenhum arquivo em edicao sincronizada no momento.\r\nUse o botao 'Abrir Portal' abaixo para acessar seus documentos no Cloud Vault.",
+                9f, false, Ui.Muted, 20, 56, 724, 60, ContentAlignment.TopLeft);
+            listCard.Controls.Add(_vaultEmptyHint);
+
+            _vaultFileList = new ListBox
+            {
+                Location = Ui.Pt(20, 44),
+                Size = Ui.Sz(724, 170),
+                Font = new Font("Segoe UI", 9.5f),
+                BorderStyle = BorderStyle.FixedSingle,
+                ForeColor = Ui.Ink,
+                BackColor = Color.FromArgb(248, 250, 252),
+                Visible = false
+            };
+            listCard.Controls.Add(_vaultFileList);
+
+            page.Controls.AddRange(new Control[] { top, listCard });
+            return page;
+        }
+
+        private Panel BuildDiagnosticsTab()
+        {
+            Panel page = CreateTabContainer();
+
+            CardPanel diagCard = Ui.Card(18, 16, 764, 294);
+            diagCard.Controls.Add(Ui.Text("DIAGNOSTICO DO AGENTE EM TEMPO REAL", 8.5f, true, Ui.Muted, 20, 14));
+            _diagBox = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Color.FromArgb(248, 250, 252),
+                ForeColor = Ui.Ink,
+                Font = new Font("Consolas", 9f),
+                Location = Ui.Pt(20, 42),
+                Size = Ui.Sz(724, 234)
+            };
+            diagCard.Controls.Add(_diagBox);
+
+            CardPanel tools = Ui.Card(18, 324, 764, 82);
+            tools.Controls.Add(Ui.Text("FERRAMENTAS E PRIVACIDADE", 8.5f, true, Ui.Muted, 20, 10));
+
+            Button recBtn = Ui.Flat("Reconectar agora", Ui.Brand, Color.White, 20, 34, 172, 36, true);
+            recBtn.Click += delegate { _engine.ReconnectNow(); };
+
+            Button logsBtn = Ui.Flat("Abrir pasta de logs", Color.White, Ui.Ink, 202, 34, 174, 36, true);
+            logsBtn.Click += delegate
+            {
+                try
+                {
+                    Directory.CreateDirectory(AgentPaths.LogDir);
+                    Process.Start(new ProcessStartInfo(AgentPaths.LogDir) { UseShellExecute = true });
+                }
+                catch { }
+            };
+
+            Button copyDiagBtn = Ui.Flat("Copiar diagnostico", Color.White, Ui.Ink, 386, 34, 174, 36, true);
+            copyDiagBtn.Click += delegate
+            {
+                try
+                {
+                    Clipboard.SetText(_diagBox.Text);
+                    copyDiagBtn.Text = "Copiado!";
+                }
+                catch { }
+            };
+
+            Button privacyBtn = Ui.Flat("Privacidade (LGPD)", Color.White, Ui.Slate, 570, 34, 174, 36, true);
+            privacyBtn.Click += delegate { ShowPrivacy(); };
+
+            tools.Controls.AddRange(new Control[] { recBtn, logsBtn, copyDiagBtn, privacyBtn });
+
+            page.Controls.AddRange(new Control[] { diagCard, tools });
+            return page;
+        }
+
+        private void SelectTab(int index)
+        {
+            if (index < 0 || index >= _tabPanels.Count) return;
+            _activeTab = index;
+            for (int i = 0; i < _tabPanels.Count; i++)
+            {
+                _tabPanels[i].Visible = (i == index);
+                _tabButtons[i].ForeColor = (i == index) ? Ui.Brand : Ui.Muted;
+                _tabButtons[i].Font = (i == index) ? _tabFontActive : _tabFontNormal;
+            }
+            _tabIndicator.Location = Ui.Pt(18 + (index * 144), 41);
+            RefreshAllViews();
+        }
+
+        private static Label AddKeyValueRow(Panel parent, string key, int y)
+        {
+            parent.Controls.Add(Ui.BoxText(key, 8.5f, false, Ui.Muted, 18, y, 134, 22, ContentAlignment.MiddleLeft));
+            Label val = Ui.BoxText("-", 8.5f, true, Ui.Ink, 154, y, 202, 22, ContentAlignment.MiddleRight);
+            parent.Controls.Add(val);
+            return val;
+        }
+
+        private static void AddMiniMeter(Panel parent, string title, int x, int w, Color color, out Label value, out Panel bar)
+        {
+            parent.Controls.Add(Ui.BoxText(title, 8.5f, true, Ui.Slate, x, 12, w / 2, 18, ContentAlignment.MiddleLeft));
+            value = Ui.BoxText("0%", 8.5f, true, color, x + (w / 2), 12, w / 2, 18, ContentAlignment.MiddleRight);
+            Panel back = new Panel { Location = Ui.Pt(x, 36), Size = Ui.Sz(w, 10), BackColor = Ui.Border };
+            bar = new Panel { Location = new Point(0, 0), Size = Ui.Sz(6, 10), BackColor = color };
             back.Controls.Add(bar);
             parent.Controls.Add(value);
             parent.Controls.Add(back);
         }
 
-        private void RefreshInfo()
+        private static void AddMeter(Panel parent, string title, int y, int barW, Color color, out Label value, out Panel bar)
         {
-            string ip, mac;
-            MachineIdentity.PrimaryNetwork(out ip, out mac);
-            _info.Text = string.Format(
-                "Patrimonio:   {0}\r\nComputador:   {1}\r\nUsuario:        {2}\r\nIPv4:              {3}\r\nSerie:             {4}\r\nEmpresa:        {5}",
-                string.IsNullOrEmpty(_config.patrimony) ? "-" : _config.patrimony,
-                Environment.MachineName,
-                Environment.UserName,
-                string.IsNullOrEmpty(ip) ? "-" : ip,
-                MachineIdentity.SerialNumber,
-                string.IsNullOrEmpty(_engine.TenantId) ? "nao conectado" : _engine.TenantId);
+            parent.Controls.Add(Ui.BoxText(title, 9.5f, true, Ui.Ink, 20, y, 200, 22, ContentAlignment.MiddleLeft));
+            value = Ui.BoxText("0%", 9.5f, true, color, 220, y, barW - 200, 22, ContentAlignment.MiddleRight);
+            Panel back = new Panel { Location = Ui.Pt(20, y + 28), Size = Ui.Sz(barW, 14), BackColor = Ui.Border };
+            bar = new Panel { Location = new Point(0, 0), Size = Ui.Sz(6, 14), BackColor = color };
+            back.Controls.Add(bar);
+            parent.Controls.Add(value);
+            parent.Controls.Add(back);
         }
 
-        private void RefreshMeters()
+        private void TriggerInventorySync()
         {
+            _sync.Text = "Solicitando coleta de inventario...";
+            _invStatusVal.Text = "Coletando...";
+            _invStatusVal.ForeColor = Ui.Brand;
+            _engine.RequestInventory();
+        }
+
+        private void OpenPortal()
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("https://portal-itam-nexus.web.app") { UseShellExecute = true });
+            }
+            catch { }
+        }
+
+        private void RefreshAllViews()
+        {
+            if (_copyResetAt != DateTime.MinValue && DateTime.UtcNow >= _copyResetAt)
+            {
+                _copyResetAt = DateTime.MinValue;
+                _copyBtn.Text = "Copiar ID";
+                _copyBtn.BackColor = Ui.BrandSoft;
+                _copyBtn.ForeColor = Ui.BrandDark;
+            }
+
+            // 1. Telemetria de hardware
             int cpu = Telemetry.CpuPercent();
             int ramPct, diskPct;
             double ramUsed, ramTotal, diskFree, diskTotal;
             Telemetry.Memory(out ramPct, out ramUsed, out ramTotal);
             Telemetry.SystemDrive(out diskPct, out diskFree, out diskTotal);
+
+            Color cpuColor = Ui.MetricColor(cpu, Ui.Brand);
+            Color ramColor = Ui.MetricColor(ramPct, Ui.Green);
+            Color diskColor = Ui.MetricColor(diskPct, Ui.Amber);
+
+            _miniCpuVal.Text = cpu + "%";
+            _miniCpuVal.ForeColor = cpuColor;
+            _miniCpuBar.BackColor = cpuColor;
+            _miniCpuBar.Width = Math.Max(Ui.S(6), Ui.S(200) * Math.Min(100, cpu) / 100);
+
+            _miniRamVal.Text = ramPct + "%";
+            _miniRamVal.ForeColor = ramColor;
+            _miniRamBar.BackColor = ramColor;
+            _miniRamBar.Width = Math.Max(Ui.S(6), Ui.S(200) * Math.Min(100, ramPct) / 100);
+
+            _miniDiskVal.Text = diskPct + "%";
+            _miniDiskVal.ForeColor = diskColor;
+            _miniDiskBar.BackColor = diskColor;
+            _miniDiskBar.Width = Math.Max(Ui.S(6), Ui.S(180) * Math.Min(100, diskPct) / 100);
+
             _cpu.Text = cpu + "%";
-            _cpuBar.Width = Math.Max(4, 274 * cpu / 100);
+            _cpu.ForeColor = cpuColor;
+            _cpuBar.BackColor = cpuColor;
+            _cpuBar.Width = Math.Max(Ui.S(6), Ui.S(416) * Math.Min(100, cpu) / 100);
+
             _ram.Text = string.Format(CultureInfo.CurrentCulture, "{0}% ({1}/{2} GB)", ramPct, ramUsed, ramTotal);
-            _ramBar.Width = Math.Max(4, 274 * ramPct / 100);
+            _ram.ForeColor = ramColor;
+            _ramBar.BackColor = ramColor;
+            _ramBar.Width = Math.Max(Ui.S(6), Ui.S(416) * Math.Min(100, ramPct) / 100);
+
             _disk.Text = string.Format(CultureInfo.CurrentCulture, "{0}% ({1} GB livres)", diskPct, diskFree);
-            _diskBar.Width = Math.Max(4, 274 * diskPct / 100);
+            _disk.ForeColor = diskColor;
+            _diskBar.BackColor = diskColor;
+            _diskBar.Width = Math.Max(Ui.S(6), Ui.S(416) * Math.Min(100, diskPct) / 100);
+
+            if (ramPct >= 90 || diskPct >= 90)
+            {
+                _perfHint.Text = ramPct >= 90
+                    ? string.Format(CultureInfo.CurrentCulture, "Atencao: memoria RAM em {0}% ({1}/{2} GB). Feche abas ou programas em desuso se notar lentidao.", ramPct, ramUsed, ramTotal)
+                    : string.Format(CultureInfo.CurrentCulture, "Atencao: disco em {0}% ({1} GB livres). Libere espaco ou acione a equipe de TI.", diskPct, diskFree);
+                _perfHint.BackColor = Ui.AmberSoft;
+                _perfHint.ForeColor = Ui.AmberText;
+            }
+            else
+            {
+                _perfHint.Text = "Equipamento operando dentro dos parametros normais. Os indicadores sao enviados ao painel de TI para suporte proativo.";
+                _perfHint.BackColor = Color.FromArgb(248, 250, 252);
+                _perfHint.ForeColor = Ui.Slate;
+            }
+
+            // 2. Identidade, Servico e Saude
+            string ip, mac;
+            MachineIdentity.PrimaryNetwork(out ip, out mac);
+            string patrimonyLabel = string.IsNullOrEmpty(_config.patrimony) ? Environment.MachineName : _config.patrimony;
+            string powerSrc = PowerManager.PowerSourceLabel();
+            string powerPt = powerSrc == "ac" ? "Na tomada (AC)" : (powerSrc == "battery" ? "Na bateria" : "Nao identificada");
+
+            ServiceHealthSnapshot health = _engine.CurrentHealth;
+            bool svcUp = AgentEngine.ServiceRunning();
+            bool svcFresh = health.IsFreshOnline(DateTime.UtcNow);
+            string policyMode = svcUp && !string.IsNullOrEmpty(health.remoteAccess) ? health.remoteAccess : _engine.RemoteAccessPolicy;
+            bool keepAc = svcUp ? health.keepAwakeOnAc : _engine.KeepAwakeOnAcEnabled;
+
+            _headerSubtitle.Text = "Agente Corporativo · v" + AgentInfo.Version + " · " + (svcUp ? "Servico Windows" : "Modo Portatil");
+            _policyPill.Text = Ui.FormatPolicyPt(policyMode);
+            if (policyMode == "disabled")
+            {
+                _policyPill.BackColor = Ui.RedSoft;
+                _policyPill.ForeColor = Ui.RedText;
+            }
+            else if (policyMode == "unattended")
+            {
+                _policyPill.BackColor = Ui.AmberSoft;
+                _policyPill.ForeColor = Ui.AmberText;
+            }
+            else
+            {
+                _policyPill.BackColor = Ui.GreenSoft;
+                _policyPill.ForeColor = Ui.GreenText;
+            }
+
+            _infoHostVal.Text = patrimonyLabel;
+            _infoUserVal.Text = Environment.UserName;
+            _infoNetVal.Text = string.IsNullOrEmpty(ip) ? "Sem rede" : ip;
+            _infoPowerVal.Text = powerPt;
+            _infoSerialVal.Text = string.IsNullOrEmpty(MachineIdentity.SerialNumber) ? "-" : MachineIdentity.SerialNumber;
+
+            _svcStatusVal.Text = svcUp ? "Ativo (SYSTEM)" : "Modo portatil";
+            _svcStatusVal.ForeColor = svcUp ? Ui.GreenText : Ui.AmberText;
+
+            DateTime? hbUtc = Json.Time(health.lastHeartbeatUtc);
+            if (_engine.SessionActive)
+            {
+                _cloudStatusVal.Text = "Em acesso remoto";
+                _cloudStatusVal.ForeColor = Ui.Purple;
+            }
+            else if (svcFresh || _currentBadgeText == "CONECTADO")
+            {
+                _cloudStatusVal.Text = hbUtc.HasValue
+                    ? "Online · " + hbUtc.Value.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture)
+                    : "Online";
+                _cloudStatusVal.ForeColor = Ui.GreenText;
+            }
+            else if (!_engine.Enrolled)
+            {
+                _cloudStatusVal.Text = "Nao matriculado";
+                _cloudStatusVal.ForeColor = Ui.AmberText;
+            }
+            else
+            {
+                _cloudStatusVal.Text = _currentBadgeText == "RECONECTANDO" ? "Reconectando..." : "Sem comunicacao";
+                _cloudStatusVal.ForeColor = _currentBadgeText == "RECONECTANDO" ? Ui.AmberText : Ui.RedText;
+            }
+
+            if (health.inventoryRunning)
+            {
+                _invStatusVal.Text = "Coletando agora...";
+                _invStatusVal.ForeColor = Ui.Brand;
+                _sync.Text = "Coletando inventario...";
+            }
+            else
+            {
+                DateTime? invUtc = Json.Time(health.lastInventoryUtc);
+                if (invUtc.HasValue)
+                {
+                    DateTime loc = invUtc.Value.ToLocalTime();
+                    string when = loc.Date == DateTime.Now.Date
+                        ? "Hoje as " + loc.ToString("HH:mm", CultureInfo.InvariantCulture)
+                        : loc.ToString("dd/MM HH:mm", CultureInfo.InvariantCulture);
+                    _invStatusVal.Text = when;
+                    _invStatusVal.ForeColor = Ui.Ink;
+                    _sync.Text = "Ultimo inventario: " + when;
+                }
+                else
+                {
+                    _invStatusVal.Text = "Automatico ativo";
+                    _invStatusVal.ForeColor = Ui.Muted;
+                }
+            }
+
+            int vaultCount = _vaultSync.ActiveCount;
+            _vaultHomeVal.Text = vaultCount > 0
+                ? string.Format(CultureInfo.InvariantCulture, "{0} arquivo(s) aberto(s)", vaultCount)
+                : "Pronto";
+            _vaultHomeVal.ForeColor = vaultCount > 0 ? Ui.Brand : Ui.GreenText;
+            _tabButtons[2].Text = vaultCount > 0 ? string.Format(CultureInfo.InvariantCulture, "Nexus Vault ({0})", vaultCount) : "Nexus Vault";
+
             _statusLine.Text = _engine.StatusText;
+            _powerDetail.Text = string.Format(CultureInfo.InvariantCulture,
+                "Fonte atual: {0}\r\nAnti-Standby (AC): {1}\r\nWake-on-LAN: Pronto (v{2})\r\nMAC principal: {3}",
+                powerPt,
+                keepAc ? "Ativo pela TI" : "Padrao do Windows",
+                AgentInfo.Version,
+                string.IsNullOrEmpty(mac) ? "-" : mac);
+
+            // 3. Lista de arquivos Vault (se aba aberta)
+            if (_activeTab == 2)
+            {
+                List<string> files = _vaultSync.GetActiveFileLines();
+                _vaultEmptyHint.Visible = (files.Count == 0);
+                _vaultFileList.Visible = (files.Count > 0);
+                _vaultFileList.BeginUpdate();
+                _vaultFileList.Items.Clear();
+                foreach (string line in files) _vaultFileList.Items.Add(line);
+                _vaultFileList.EndUpdate();
+            }
+
+            // 4. Texto de diagnostico (se aba aberta)
+            if (_activeTab == 3)
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("NEXUS ITAM AGENT v" + AgentInfo.Version + "  —  DIAGNOSTICO LOCAL");
+                sb.AppendLine("--------------------------------------------------------------------");
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Servico Windows (NexusITAMAgent): {1}", svcUp ? "OK" : "AVISO", svcUp ? "Em execucao (SYSTEM)" : "Nao detectado (modo portatil)"));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Status na Nuvem: {1}", (svcFresh || _currentBadgeText == "CONECTADO") ? "OK" : "ALERTA", _engine.StatusText));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "     Ultimo heartbeat do servico: {0} (intervalo {1}s)", hbUtc.HasValue ? hbUtc.Value.ToLocalTime().ToString("dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture) : "aguardando", health.heartbeatSeconds));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Matricula: {1}  |  Empresa: {2}  |  ID: {3}", _engine.Enrolled ? "OK" : "PENDENTE", _engine.Enrolled ? "Ativa" : "Nao matriculado", string.IsNullOrEmpty(_engine.TenantId) ? "-" : _engine.TenantId, _engine.AccessId));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Equipamento: {0}  |  Patrimonio: {1}  |  Usuario: {2}", Environment.MachineName, patrimonyLabel, Environment.UserName));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Rede (IPv4 / MAC): {1} / {2}", string.IsNullOrEmpty(ip) ? "AVISO" : "OK", string.IsNullOrEmpty(ip) ? "sem IP" : ip, string.IsNullOrEmpty(mac) ? "sem MAC" : mac));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Politica Remota: {0}  |  Anti-Standby AC: {1}", Ui.FormatPolicyPt(policyMode), keepAc ? "Ativo" : "Inativo"));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Recursos: CPU {0}% | RAM {1}% ({2}/{3} GB) | Disco {4}% ({5} GB livres)", cpu, ramPct, ramUsed, ramTotal, diskPct, diskFree));
+                string err = !string.IsNullOrEmpty(health.lastError) ? health.lastError : _engine.LastErrorMessage;
+                if (!string.IsNullOrEmpty(err) && _currentBadgeText != "CONECTADO")
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("Ultimo aviso tecnico: " + err);
+                }
+                _diagBox.Text = sb.ToString();
+            }
+
             CheckBinaryUpdated();
         }
 
@@ -7346,9 +8325,11 @@ namespace NexusITAM
             ContextMenu menu = new ContextMenu();
             menu.MenuItems.Add("Abrir Nexus ITAM", delegate { ShowWindow(); });
             menu.MenuItems.Add("Copiar ID de acesso (" + _engine.AccessId + ")", delegate { try { Clipboard.SetText(_engine.AccessId); } catch { } });
+            menu.MenuItems.Add("Abrir Portal do Colaborador", delegate { OpenPortal(); });
             menu.MenuItems.Add("-");
             menu.MenuItems.Add("Pedir suporte a TI...", delegate { OpenSupport(); });
-            menu.MenuItems.Add("Sincronizar inventario", delegate { _engine.RequestInventory(); });
+            menu.MenuItems.Add("Sincronizar inventario", delegate { TriggerInventorySync(); });
+            menu.MenuItems.Add("Reconectar agora", delegate { _engine.ReconnectNow(); });
             menu.MenuItems.Add("-");
             _vaultStatusItem = new MenuItem("Nexus Vault Auto-Sync: pronto", delegate { _vaultSync.OpenSyncFolder(); });
             _vaultCloseItem = new MenuItem("Finalizar edicoes Vault e desbloquear", delegate { _vaultSync.CloseAllSessions(false); });
@@ -7374,7 +8355,7 @@ namespace NexusITAM
 
             _tray = new NotifyIcon();
             _tray.Icon = Icon;
-            _tray.Text = "Nexus ITAM - ID " + _engine.AccessId;
+            _tray.Text = SafeTrayTooltip("Nexus ITAM - ID " + _engine.AccessId);
             _tray.ContextMenu = menu;
             _tray.Visible = true;
             _tray.DoubleClick += delegate { ShowWindow(); };
@@ -7382,7 +8363,7 @@ namespace NexusITAM
 
         private void ShowWindow()
         {
-            RefreshInfo();
+            RefreshAllViews();
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
@@ -7410,7 +8391,7 @@ namespace NexusITAM
             }
             using (SupportDialog dlg = new SupportDialog())
             {
-                if (dlg.ShowDialog() != DialogResult.OK) return;
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 _engine.RequestSupport(dlg.Issue, dlg.Priority);
                 _tray.ShowBalloonTip(4000, "Nexus ITAM", "Pedido enviado. A TI foi avisada e pode pedir acesso a sua tela.", ToolTipIcon.Info);
             }
@@ -7485,15 +8466,23 @@ namespace NexusITAM
         {
             OnUi(delegate
             {
-                _badge.Text = text;
+                _currentBadgeText = text ?? "INICIANDO";
+                _badgeDotColor = color;
+                _badge.Text = _currentBadgeText;
                 _badge.ForeColor = color;
-                _connect.Visible = !_engine.Enrolled;
+                _badgePanel.Invalidate();
+                _connectBtn.Visible = !_engine.Enrolled;
+                UpdateTrayAppearance(_currentBadgeText, color, _engine.SessionActive);
             });
         }
 
         public void SetSyncText(string text)
         {
-            OnUi(delegate { _sync.Text = text; });
+            OnUi(delegate
+            {
+                _sync.Text = text;
+                if (_invStatusVal != null) _invStatusVal.Text = text;
+            });
         }
 
         public bool AskConsent(string operatorName)
@@ -7514,7 +8503,7 @@ namespace NexusITAM
         {
             OnUi(delegate
             {
-                _tray.Icon = MakeIcon(active);
+                UpdateTrayAppearance(active ? "EM ACESSO REMOTO" : _currentBadgeText, active ? Color.FromArgb(216, 180, 254) : _badgeDotColor, active);
                 _endSessionItem.Visible = active;
                 if (active)
                 {

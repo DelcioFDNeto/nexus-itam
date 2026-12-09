@@ -825,18 +825,18 @@ const FleetTab = ({
                               title={a.onlineNow ? 'Online Ao Vivo' : 'Sem sinal em tempo real'}
                             />
                             {a.isStandaloneLive ? (
-                              <span className="font-mono font-black text-gray-900 dark:text-[#fafafa]">
+                              <span className="font-mono font-black whitespace-nowrap text-gray-900 dark:text-[#fafafa]">
                                 {a.agent?.hostname || a.internalId}
                               </span>
                             ) : (
                               <Link
                                 to={`/assets/${a.id}`}
-                                className="min-h-[44px] inline-flex items-center font-mono font-black text-gray-900 dark:text-[#fafafa] hover:text-brand-aa focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
+                                className="min-h-[44px] inline-flex items-center font-mono font-black whitespace-nowrap text-gray-900 dark:text-[#fafafa] hover:text-brand-aa focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
                               >
                                 {a.agent?.hostname || a.internalId}
                               </Link>
                             )}
-                            <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-mono text-xs font-bold tabular-nums">
+                            <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-mono text-xs font-bold tabular-nums whitespace-nowrap shrink-0">
                               {a.accessId}
                             </span>
                           </div>
