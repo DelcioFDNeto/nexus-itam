@@ -38,7 +38,7 @@ describe('Nexus ITAM v3.0 — Malha de Microsserviços, Segurança Zero-Trust e 
 
     const body = await res.json();
     expect(body.overallStatus).toBe('healthy');
-    expect(body.microservices).toHaveLength(4);
+    expect(body.microservices).toHaveLength(5);
     expect(body.microservices.every((s) => s.status === 'healthy')).toBe(true);
 
     const specRes = await fetch(`${cluster.gatewayUrl}/openapi.json`);
@@ -604,7 +604,7 @@ describe('Nexus ITAM v3.0 — Malha de Microsserviços, Segurança Zero-Trust e 
     expect(createRes.status).toBe(201);
     const ticket = await createRes.json();
     expect(ticket.protocol).toMatch(/^CHM-2026-/);
-    expect(ticket.requester_name).toBe('TI & Gestão Shineray');
+    expect(ticket.requester_name).toBe('Délcio Farias');
 
     // 2. Dono adiciona comentário
     const commentRes = await fetch(`${cluster.gatewayUrl}/api/v1/tickets/${ticket.id}/comments`, {
@@ -636,5 +636,495 @@ describe('Nexus ITAM v3.0 — Malha de Microsserviços, Segurança Zero-Trust e 
     expect(statusRes.status).toBe(200);
     const resolvedTicket = await statusRes.json();
     expect(resolvedTicket.status).toBe('resolved');
+  });
+
+  it('13. [Contratos Sob Medida] Dono consulta e salva plano personalizado + ciclos via Gateway; colaborador recebe 403', async () => {
+    const deniedRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/contract`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${colabToken}`,
+      },
+      body: JSON.stringify({ plan: 'custom', overrides: { maxAssets: 500 } }),
+    });
+    expect(deniedRes.status).toBe(403);
+
+    const getInitial = await fetch(`${cluster.gatewayUrl}/api/v1/auth/contract`, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    expect(getInitial.status).toBe(200);
+
+    const customPayload = {
+      plan: 'custom',
+      overrides: {
+        maxAssets: 350,
+        maxUsers: 25,
+        monthlyPrice: 489.9,
+        billingCycle: 'annual',
+        features: {
+          terms: true,
+          qr_audit: true,
+          whitelabel: true,
+          nexus_agent: true,
+        },
+      },
+      customContract: {
+        enabled: true,
+        mode: 'modular',
+        billingCycle: 'annual',
+        discountPct: 18,
+        notes: 'Contrato anual customizado via teste de integracao.',
+      },
+    };
+
+    const putRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/contract`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify(customPayload),
+    });
+    expect(putRes.status).toBe(200);
+    const saved = await putRes.json();
+    expect(saved.plan).toBe('custom');
+    expect(saved.overrides.maxAssets).toBe(350);
+    expect(saved.customContract.billingCycle).toBe('annual');
+
+    const meRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/me`, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    expect(meRes.status).toBe(200);
+    const meData = await meRes.json();
+    const meUser = meData.user || meData;
+    expect(meUser.plan).toBe('custom');
+    expect(meUser.overrides?.maxAssets).toBe(350);
+  });
+
+  it('14. [Gestão Portal Colaboradores] Gestor cria, suspende, reativa/redefine senha e revoga colaborador com proteção ao Dono', async () => {
+    // Cria conta de gestor para validar permissoes do novo perfil no painel dedicado
+    const createMgrRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/users`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        name: 'Gestor Operacional Teste',
+        email: 'gestor.acesso@shineraybysabel.com.br',
+        password: 'Gestor@2026!',
+        role: 'manager',
+        department: 'Operações TI',
+        jobTitle: 'Coordenador',
+      }),
+    });
+    expect(createMgrRes.status).toBe(201);
+
+    const mgrLoginRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'gestor.acesso@shineraybysabel.com.br',
+        password: 'Gestor@2026!',
+      }),
+    });
+    expect(mgrLoginRes.status).toBe(200);
+    const mgrToken = (await mgrLoginRes.json()).accessToken;
+
+    // Gestor provisiona novo colaborador para o Portal
+    const createColabRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/users`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${mgrToken}`,
+      },
+      body: JSON.stringify({
+        name: 'Colaborador Portal Gerenciado',
+        email: 'portal.gerenciado@shineraybysabel.com.br',
+        password: 'SenhaInicial@2026!',
+        role: 'collaborator',
+        department: 'Atendimento',
+        jobTitle: 'Analista Jr',
+      }),
+    });
+    expect(createColabRes.status).toBe(201);
+    const createdColab = await createColabRes.json();
+    expect(createdColab.user.email).toBe('portal.gerenciado@shineraybysabel.com.br');
+
+    // Gestor suspende colaborador via PATCH
+    const suspendRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/users/${createdColab.user.id}`, {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${mgrToken}`,
+      },
+      body: JSON.stringify({ active: false }),
+    });
+    expect(suspendRes.status).toBe(200);
+    expect((await suspendRes.json()).user.active).toBe(false);
+
+    // Colaborador suspenso nao consegue autenticar
+    const suspendedLoginRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'portal.gerenciado@shineraybysabel.com.br',
+        password: 'SenhaInicial@2026!',
+      }),
+    });
+    expect([401, 403]).toContain(suspendedLoginRes.status);
+
+    // Gestor reativa e redefine a senha provisoria
+    const resetRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/users/${createdColab.user.id}`, {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${mgrToken}`,
+      },
+      body: JSON.stringify({ active: true, password: 'SenhaRedefinida@2026!' }),
+    });
+    expect(resetRes.status).toBe(200);
+    expect((await resetRes.json()).user.active).toBe(true);
+
+    // Login funciona com a senha redefinida
+    const newLoginRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'portal.gerenciado@shineraybysabel.com.br',
+        password: 'SenhaRedefinida@2026!',
+      }),
+    });
+    expect(newLoginRes.status).toBe(200);
+
+    // Gestor NAO pode excluir/revogar o Dono (owner)
+    const listRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/users`, {
+      headers: { authorization: `Bearer ${mgrToken}` },
+    });
+    const listData = await listRes.json();
+    const ownerAccount = (listData.items || []).find((u) => u.role === 'owner');
+    expect(ownerAccount).toBeDefined();
+
+    const forbidDeleteOwnerRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/users/${ownerAccount.id}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${mgrToken}` },
+    });
+    expect(forbidDeleteOwnerRes.status).toBe(403);
+
+    // Gestor revoga colaborador normalmente
+    const revokeRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/users/${createdColab.user.id}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${mgrToken}` },
+    });
+    expect(revokeRes.status).toBe(200);
+  });
+
+  it('13. [Tickets Rich Media & Live Chat] aceita fotos/prints PNG/JPG, rejeita SVG XSS, permite mensagem somente com imagem e transmite typing/anexos via WebSocket', async () => {
+    const samplePng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    // 1. Rejeita SVG (XSS) na abertura do chamado
+    const svgRejectRes = await fetch(`${cluster.gatewayUrl}/api/v1/tickets`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${colabToken}`,
+      },
+      body: JSON.stringify({
+        title: 'Erro com tentativa SVG',
+        description: 'Tentando anexar imagem SVG insegura',
+        category: 'Sistemas & Softwares',
+        priority: 'medium',
+        attachments: [
+          {
+            name: 'xss.svg',
+            dataUrl: 'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIj48L3N2Zz4=',
+          },
+        ],
+      }),
+    });
+    expect(svgRejectRes.status).toBe(400);
+
+    // 2. Abre chamado com foto/print PNG válido
+    const createRes = await fetch(`${cluster.gatewayUrl}/api/v1/tickets`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${colabToken}`,
+      },
+      body: JSON.stringify({
+        title: 'Erro na emissão do ERP com print',
+        description: 'Segue captura da tela com erro ao emitir nota.',
+        category: 'Sistemas & Softwares',
+        priority: 'high',
+        attachments: [{ name: 'erro-erp.png', dataUrl: samplePng }],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createdTicket = await createRes.json();
+    expect(createdTicket.attachments).toHaveLength(1);
+    expect(createdTicket.attachments[0].mimeType).toBe('image/png');
+
+    // 3. Envia mensagem no chat apenas com imagem (sem texto) e verifica listagem/preview
+    const imgOnlyCommentRes = await fetch(
+      `${cluster.gatewayUrl}/api/v1/tickets/${createdTicket.id}/comments`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${colabToken}`,
+        },
+        body: JSON.stringify({
+          message: '',
+          attachments: [{ name: 'segundo-print.png', dataUrl: samplePng }],
+        }),
+      },
+    );
+    expect(imgOnlyCommentRes.status).toBe(201);
+    const imgOnlyComment = await imgOnlyCommentRes.json();
+    expect(imgOnlyComment.attachments).toHaveLength(1);
+    expect(imgOnlyComment.message).toBe('');
+
+    const listAfterImg = await fetch(`${cluster.gatewayUrl}/api/v1/tickets`, {
+      headers: { authorization: `Bearer ${colabToken}` },
+    });
+    const listBody = await listAfterImg.json();
+    const listedTicket = (listBody.items || []).find((t) => t.id === createdTicket.id);
+    expect(listedTicket).toBeDefined();
+    expect(listedTicket.attachments_count).toBeGreaterThanOrEqual(2);
+    expect(listedTicket.last_message_preview).toBe('📷 Imagem anexada');
+
+    // 4. WebSocket em tempo real: typing + resposta do admin com print
+    const colabWs = new WebSocket(
+      `${cluster.wsUrl}?token=${encodeURIComponent(colabToken)}&client=portal-chat`,
+    );
+    const adminWs = new WebSocket(
+      `${cluster.wsUrl}?token=${encodeURIComponent(adminToken)}&client=console-chat`,
+    );
+
+    const adminFrames = [];
+    const colabFrames = [];
+
+    await Promise.all([
+      new Promise((resolve) => {
+        adminWs.on('message', (raw) => {
+          const f = JSON.parse(String(raw));
+          adminFrames.push(f);
+          if (f.event === 'welcome') resolve();
+        });
+      }),
+      new Promise((resolve) => {
+        colabWs.on('message', (raw) => {
+          const f = JSON.parse(String(raw));
+          colabFrames.push(f);
+          if (f.event === 'welcome') resolve();
+        });
+      }),
+    ]);
+
+    try {
+      // Colaborador envia typing
+      colabWs.send(
+        JSON.stringify({
+          action: 'ticket.typing',
+          ticketId: createdTicket.id,
+          requesterEmail: 'spoof@other.com', // deve ser ignorado/sobrescrito pelo servidor
+          isTyping: true,
+        }),
+      );
+
+      const typingFrame = await new Promise((resolve, reject) => {
+        const deadline = setTimeout(() => {
+          clearInterval(check);
+          reject(new Error('Timeout esperando ticket.typing'));
+        }, 5000);
+        const check = setInterval(() => {
+          const found = adminFrames.find(
+            (f) => f.event === 'ticket.typing' && f.data?.ticketId === createdTicket.id,
+          );
+          if (found) {
+            clearInterval(check);
+            clearTimeout(deadline);
+            resolve(found);
+          }
+        }, 40);
+      });
+      expect(typingFrame.data.isTyping).toBe(true);
+      expect(typingFrame.data.requesterEmail).toBe(createdTicket.requester_email);
+
+      // Admin responde com mensagem + print e colaborador recebe com anexo via WebSocket
+      const replyRes = await fetch(
+        `${cluster.gatewayUrl}/api/v1/tickets/${createdTicket.id}/comments`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            message: 'Ajustei a permissão, veja este print de validação.',
+            attachments: [{ name: 'validacao-ti.png', dataUrl: samplePng }],
+          }),
+        },
+      );
+      expect(replyRes.status).toBe(201);
+
+      const commentedFrame = await new Promise((resolve, reject) => {
+        const deadline = setTimeout(() => {
+          clearInterval(check);
+          reject(new Error('Timeout esperando ticket.commented'));
+        }, 5000);
+        const check = setInterval(() => {
+          const found = colabFrames.find(
+            (f) => f.event === 'ticket.commented' && f.data?.ticketId === createdTicket.id,
+          );
+          if (found) {
+            clearInterval(check);
+            clearTimeout(deadline);
+            resolve(found);
+          }
+        }, 40);
+      });
+      expect(commentedFrame.data.attachments).toHaveLength(1);
+      expect(commentedFrame.data.authorEmail).toBeTruthy();
+    } finally {
+      colabWs.close();
+      adminWs.close();
+    }
+  });
+
+  it('15. [API 1 - Sync & Portal Custody] POST /api/v1/assets/sync é idempotente, resolve e-mail pelo nome e ?mine=1 isola custódia de owner e colaborador', async () => {
+    // Colaborador não tem permissão para disparar sync em lote
+    const colabSyncRes = await fetch(`${cluster.gatewayUrl}/api/v1/assets/sync`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${colabToken}`,
+      },
+      body: JSON.stringify({
+        items: [{ internalId: 'SHL-FORBIDDEN-001', type: 'Notebook', brand: 'Dell', model: 'XPS' }],
+      }),
+    });
+    expect(colabSyncRes.status).toBe(403);
+
+    // Owner sincroniza lote vindo do Firestore (sem e-mail explícito, apenas assignedToName)
+    const syncPayload = {
+      items: [
+        {
+          internalId: 'SHL-BEL-NTB-901',
+          type: 'Notebook',
+          brand: 'Samsung',
+          model: 'Galaxy Book 2',
+          serialNumber: '0AC49QCX407574M',
+          status: 'Em Uso',
+          location: 'Belém',
+          department: 'Tecnologia & Operações',
+          assignedToName: 'Délcio Farias Dias Neto',
+          assignedToEmail: 'shiadmti@gmail.com',
+          purchaseValue: 4200,
+        },
+        {
+          internalId: 'SHL-BEL-NTB-902',
+          type: 'Notebook',
+          brand: 'Lenovo',
+          model: 'ThinkPad E14',
+          status: 'Em Uso',
+          location: 'Belém',
+          assignedToName: 'Karen Matos',
+          assignedToEmail: null,
+        },
+        {
+          internalId: 'SHL-BEL-NTB-903',
+          type: 'Notebook',
+          brand: 'HP',
+          model: 'ProBook 450',
+          status: 'Em Uso',
+          assignedToName: 'Outro Funcionario Inexistente',
+          assignedToEmail: null,
+        },
+        {
+          internalId: 'SHL-BEL-NTB-904',
+          type: 'Notebook',
+          brand: 'Acer',
+          model: 'Aspire 5',
+          status: 'Baixado',
+          assignedToName: 'Délcio Farias',
+          assignedToEmail: 'ti@shineraybysabel.com.br',
+        },
+      ],
+    };
+
+    const syncRes = await fetch(`${cluster.gatewayUrl}/api/v1/assets/sync`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify(syncPayload),
+    });
+    expect(syncRes.status).toBe(200);
+    const syncData = await syncRes.json();
+    expect(syncData.synced).toBe(4);
+
+    const syncedDelcio = syncData.items.find((i) => i.internal_id === 'SHL-BEL-NTB-901');
+    expect(syncedDelcio.assigned_to_email).toBe('ti@shineraybysabel.com.br');
+
+    const syncedKaren = syncData.items.find((i) => i.internal_id === 'SHL-BEL-NTB-902');
+    expect(syncedKaren.assigned_to_email).toBe('karen.matos@shineraybysabel.com.br');
+
+    // Ativo baixado nunca mantém custódia ativa
+    const syncedRetired = syncData.items.find((i) => i.internal_id === 'SHL-BEL-NTB-904');
+    expect(syncedRetired.assigned_to_name).toBeNull();
+    expect(syncedRetired.assigned_to_email).toBeNull();
+
+    // Re-sync do mesmo internalId é 100% idempotente (atualiza in-place sem duplicar)
+    const reSyncRes = await fetch(`${cluster.gatewayUrl}/api/v1/assets/sync`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        items: [{ ...syncPayload.items[0], location: 'Matriz Belém - TI' }],
+      }),
+    });
+    expect(reSyncRes.status).toBe(200);
+    const reSyncData = await reSyncRes.json();
+    expect(reSyncData.items[0].id).toBe(syncedDelcio.id);
+    expect(reSyncData.items[0].location).toBe('Matriz Belém - TI');
+
+    // GET /api/v1/assets?mine=1 para owner (Portal Vue) retorna SOMENTE a custódia do próprio Délcio
+    const ownerMineRes = await fetch(`${cluster.gatewayUrl}/api/v1/assets?mine=1`, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    expect(ownerMineRes.status).toBe(200);
+    const ownerMine = await ownerMineRes.json();
+    const ownerMineTags = ownerMine.items.map((a) => a.internal_id);
+    expect(ownerMineTags).toContain('SHL-BEL-NTB-901');
+    expect(ownerMineTags).not.toContain('SHL-BEL-NTB-902'); // da Karen
+    expect(ownerMineTags).not.toContain('SHL-BEL-NTB-903'); // de terceiro
+    expect(ownerMineTags).not.toContain('SHL-BEL-NTB-904'); // baixado
+
+    // GET /api/v1/assets sem ?mine=1 para owner continua retornando todos os ativos da empresa
+    const ownerAllRes = await fetch(`${cluster.gatewayUrl}/api/v1/assets`, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    const ownerAll = await ownerAllRes.json();
+    expect(ownerAll.items.map((a) => a.internal_id)).toContain('SHL-BEL-NTB-902');
+    expect(ownerAll.items.map((a) => a.internal_id)).toContain('SHL-BEL-NTB-903');
+
+    // Colaboradora Karen com ?mine=1 vê SHL-BEL-NTB-902 e continua bloqueada de ver ativo do Délcio
+    const colabMineRes = await fetch(`${cluster.gatewayUrl}/api/v1/assets?mine=1`, {
+      headers: { authorization: `Bearer ${colabToken}` },
+    });
+    const colabMine = await colabMineRes.json();
+    expect(colabMine.items.map((a) => a.internal_id)).toContain('SHL-BEL-NTB-902');
+    expect(colabMine.items.map((a) => a.internal_id)).not.toContain('SHL-BEL-NTB-901');
+
+    const colabForbiddenDetail = await fetch(
+      `${cluster.gatewayUrl}/api/v1/assets/${syncedDelcio.id}`,
+      { headers: { authorization: `Bearer ${colabToken}` } },
+    );
+    expect(colabForbiddenDetail.status).toBe(403);
   });
 });

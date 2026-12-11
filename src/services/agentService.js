@@ -33,6 +33,7 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { assignLicense, getLicenses, unassignLicense } from './licenseService';
+import { microservicesApi } from './microservicesClient';
 import {
   diffInventory,
   evaluateAgentAlerts,
@@ -180,10 +181,11 @@ const specsFrom = (inventory, previousSpecs = {}) => {
   return { ...kept, ...Object.fromEntries(Object.entries(fresh).filter(([, v]) => text(v))) };
 };
 
-const agentSummary = (inventory, alerts, lastChange, source) => ({
+const agentSummary = (inventory, alerts, lastChange, source, deviceKey = '') => ({
   source: text(source) || 'Agente ITAM',
   version: inventory.agentVersion,
   deviceId: inventory.deviceId,
+  ...(text(deviceKey) ? { deviceKey: text(deviceKey) } : {}),
   hostname: inventory.hostname,
   domain: inventory.domain,
   loggedUser: inventory.loggedUser,
@@ -213,6 +215,8 @@ const pickInternalId = (inventory, assets, naming) => {
 };
 
 export const MATCH_LABELS = {
+  manual: 'vinculação direta ao ativo',
+  deviceKey: 'chave do agente',
   deviceId: 'identificador do dispositivo',
   internalId: 'patrimônio',
   serialNumber: 'número de série',
@@ -220,12 +224,25 @@ export const MATCH_LABELS = {
   'hostname+mac': 'nome e MAC',
 };
 
-const modelFrom = (inventory) => {
-  const model = [vendorName(inventory.hardware.manufacturer), isUsableId(inventory.hardware.model) ? inventory.hardware.model : '']
-    .filter(Boolean)
-    .join(' ')
-    .trim();
-  return model || inventory.hostname || 'Equipamento coletado pelo Agente ITAM';
+const hardwareModelFrom = (inventory) => {
+  const vendor = vendorName(inventory.hardware.manufacturer);
+  const rawModel = isUsableId(inventory.hardware.model) ? inventory.hardware.model : '';
+  if (!rawModel) return '';
+  if (vendor && rawModel.toLowerCase().startsWith(vendor.toLowerCase())) return rawModel.trim();
+  return [vendor, rawModel].filter(Boolean).join(' ').trim();
+};
+
+const modelFrom = (inventory) =>
+  hardwareModelFrom(inventory) || inventory.hostname || 'Equipamento coletado pelo Agente ITAM';
+
+const isPlaceholderAssetModel = (current, inventory) => {
+  const cur = text(current?.model).toUpperCase();
+  if (!cur) return true;
+  if (/EQUIPAMENTO COLETADO PELO AGENTE/i.test(cur)) return true;
+  const host = text(inventory.hostname).toUpperCase();
+  const prevHost = text(current?.agent?.hostname).toUpperCase();
+  const internal = text(current?.internalId).toUpperCase();
+  return (Boolean(host) && cur === host) || (Boolean(prevHost) && cur === prevHost) || (Boolean(internal) && cur === internal);
 };
 
 /**
@@ -239,7 +256,18 @@ export const registerAgentAsset = async (payload, options = {}) => {
   const ctx = options.context || (await loadAgentContext(tenantId));
   const user = text(options.user) || 'Agente ITAM';
   const inventory = normalizeInventory(payload);
-  const match = findAgentAsset(inventory, ctx.existingAssets || []);
+  let match = null;
+  if (options.targetAssetId) {
+    let forced = (ctx.existingAssets || []).find((a) => a.id === options.targetAssetId) || null;
+    if (!forced) {
+      const snap = await getDoc(doc(db, 'assets', options.targetAssetId)).catch(() => null);
+      if (snap?.exists?.() && snap.data()?.tenantId === tenantId) {
+        forced = { id: snap.id, ...snap.data() };
+      }
+    }
+    if (forced) match = { asset: forced, matchField: 'manual' };
+  }
+  if (!match) match = findAgentAsset(inventory, ctx.existingAssets || []);
   const current = match?.asset || null;
   const assetRef = current ? doc(db, 'assets', current.id) : doc(collection(db, 'assets'));
   const inventoryRef = doc(db, 'assetInventory', assetRef.id);
@@ -264,14 +292,21 @@ export const registerAgentAsset = async (payload, options = {}) => {
   const lastChange = changes.length
     ? { at: new Date().toISOString(), summary: changes.map((c) => c.label).join(', ') }
     : current?.agent?.lastChange || null;
-  const agent = agentSummary(inventory, alerts, lastChange, payload.source || options.source);
-  // Coleta sem identidade (agente antigo, sem permissao) nao apaga a ja conhecida.
-  if (current?.agent) {
+  const agent = agentSummary(inventory, alerts, lastChange, payload.source || options.source, options.deviceKey || payload.deviceKey);
+  // Coleta sem identidade (agente antigo, sem permissao) nao apaga a ja conhecida,
+  // mas nao preserva dados antigos se o vinculo anterior era de outra maquina/hostname.
+  const samePreviousMachine =
+    !current?.agent?.hostname ||
+    !inventory.hostname ||
+    text(current.agent.hostname).toLowerCase() === text(inventory.hostname).toLowerCase();
+  if (current?.agent && samePreviousMachine) {
     if (!agent.deviceId && current.agent.deviceId) agent.deviceId = current.agent.deviceId;
+    if (!agent.deviceKey && current.agent.deviceKey) agent.deviceKey = current.agent.deviceKey;
     if (!agent.mac && current.agent.mac) agent.mac = current.agent.mac;
   }
   const batch = writeBatch(db);
   let result;
+  let appliedPatch = null;
 
   if (current) {
     const patch = {
@@ -279,17 +314,30 @@ export const registerAgentAsset = async (payload, options = {}) => {
       specs: specsFrom(inventory, current.specs),
       updatedAt: serverTimestamp(),
     };
+    const realHwModel = hardwareModelFrom(inventory);
+    if (realHwModel && isPlaceholderAssetModel(current, inventory)) {
+      patch.model = realHwModel;
+    }
+    if (current.type === 'Computador' && inventory.type === 'Notebook') {
+      patch.type = 'Notebook';
+    }
     if (!isUsableId(current.serialNumber) && inventory.serialNumber) patch.serialNumber = inventory.serialNumber;
-    if (!text(current.brand) && vendorName(inventory.hardware.manufacturer)) patch.brand = vendorName(inventory.hardware.manufacturer);
+    if ((!text(current.brand) || text(current.brand).toLowerCase() === 'geral') && vendorName(inventory.hardware.manufacturer)) {
+      patch.brand = vendorName(inventory.hardware.manufacturer);
+    }
     const tag = inventory.explicitInternalId || inventory.assetTag || inventory.hostnameTag;
     if (!text(current.internalId) && tag && !(ctx.existingAssets || []).some((a) => a.id !== current.id && text(a.internalId).toUpperCase() === tag.toUpperCase())) {
       patch.internalId = tag;
     }
     if (!text(current.assignedTo) && inventory.loggedUser && !current.transit) {
       patch.assignedTo = employee?.name || normalizeLogin(inventory.loggedUser);
-      if (employee) patch.employeeId = employee.id;
+      if (employee) {
+        patch.employeeId = employee.id;
+        if (employee.email) patch.assignedToEmail = String(employee.email).trim().toLowerCase();
+      }
     }
     if (!text(current.location) && networkLocation && !current.transit) patch.location = networkLocation.name;
+    appliedPatch = patch;
     batch.update(assetRef, patch);
     result = { action: 'updated', assetId: current.id, internalId: current.internalId || patch.internalId || '', matchField: match.matchField };
   } else {
@@ -305,7 +353,7 @@ export const registerAgentAsset = async (payload, options = {}) => {
       status: 'Em Uso',
       location: networkLocation?.name || '',
       assignedTo: employee?.name || (inventory.loggedUser ? normalizeLogin(inventory.loggedUser) : ''),
-      ...(employee ? { employeeId: employee.id } : {}),
+      ...(employee ? { employeeId: employee.id, ...(employee.email ? { assignedToEmail: String(employee.email).trim().toLowerCase() } : {}) } : {}),
       serialNumber: inventory.serialNumber,
       notes: `Cadastrado automaticamente pelo Agente ITAM (${inventory.hostname || 'sem hostname'}).`,
       specs: specsFrom(inventory),
@@ -363,6 +411,35 @@ export const registerAgentAsset = async (payload, options = {}) => {
     const index = ctx.existingAssets.findIndex((a) => a.id === assetRef.id);
     if (index >= 0) ctx.existingAssets[index] = snapshot;
     else ctx.existingAssets.push(snapshot);
+  }
+
+  // Espelha o ativo descoberto/atualizado para o Portal do Colaborador (PostgreSQL via Gateway)
+  if (import.meta.env?.MODE !== 'test') {
+    const syncTag = String(result.internalId || current?.internalId || '').trim().toUpperCase();
+    if (syncTag) {
+      const assignedToName = current?.assignedTo || employee?.name || (inventory.loggedUser ? normalizeLogin(inventory.loggedUser) : '') || null;
+      const assignedToEmail =
+        current?.assignedToEmail ||
+        (employee?.email ? String(employee.email).trim().toLowerCase() : null);
+      void microservicesApi
+        .syncAssetsBatch([
+          {
+            internalId: syncTag,
+            type: appliedPatch?.type || current?.type || inventory.type || 'Computador',
+            brand: appliedPatch?.brand || current?.brand || vendorName(inventory.hardware.manufacturer) || 'Geral',
+            model: appliedPatch?.model || current?.model || modelFrom(inventory),
+            serialNumber: appliedPatch?.serialNumber || current?.serialNumber || inventory.serialNumber || null,
+            status: current?.status || 'Em Uso',
+            location: appliedPatch?.location || current?.location || networkLocation?.name || undefined,
+            assignedToName,
+            assignedToEmail,
+            specs: specsFrom(inventory, current?.specs),
+          },
+        ])
+        .catch(() => {
+          /* gateway offline: sincronização completa ocorrerá via Console Admin */
+        });
+    }
   }
 
   return { ...result, alerts: alerts.length, changes: changes.length };
@@ -460,7 +537,7 @@ const finishSubmission = (submission, patch) =>
  *   canCreate: lanca erro quando o plano nao comporta mais ativos.
  *   trustedOnly: so processa envios de IP nas redes confiaveis (aceite automatico).
  */
-export const processAgentInbox = async ({ tenantId, user, ids = null, max = 50, canCreate = null, trustedOnly = false, onProgress = null }) => {
+export const processAgentInbox = async ({ tenantId, user, ids = null, max = 50, canCreate = null, trustedOnly = false, targetAssetId = null, onProgress = null }) => {
   requireTenant(tenantId);
   const summary = { processed: 0, created: 0, updated: 0, alerts: 0, skipped: 0, errors: [], items: [] };
 
@@ -469,7 +546,8 @@ export const processAgentInbox = async ({ tenantId, user, ids = null, max = 50, 
     const snaps = await Promise.all(ids.map((id) => getDoc(doc(db, 'agentInbox', id))));
     candidates = snaps.filter((s) => s.exists()).map((s) => ({ id: s.id, ...s.data() }));
   } else {
-    const snap = await getDocs(query(agentInboxCollection, where('tenantId', '==', tenantId), where('status', 'in', ['pending', 'processing']), limit(max)));
+    const statuses = trustedOnly ? ['pending', 'processing'] : ['pending', 'processing', 'error'];
+    const snap = await getDocs(query(agentInboxCollection, where('tenantId', '==', tenantId), where('status', 'in', statuses), limit(max)));
     candidates = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
   }
   candidates = candidates.filter((c) => c.tenantId === tenantId);
@@ -493,9 +571,25 @@ export const processAgentInbox = async ({ tenantId, user, ids = null, max = 50, 
       continue;
     }
     try {
-      const inventory = normalizeInventory(claimed.payload || {});
-      if (canCreate && !findAgentAsset(inventory, ctx.existingAssets)) await canCreate();
-      const result = await registerAgentAsset(claimed.payload || {}, { tenantId, user, context: ctx, namingConfig: ctx.namingConfig, source: claimed.source });
+      const mergedPayload = {
+        ...(claimed.payload || {}),
+        ...(claimed.deviceKey && !claimed.payload?.deviceKey ? { deviceKey: claimed.deviceKey } : {}),
+        ...(claimed.internalId && !claimed.payload?.internalId ? { internalId: claimed.internalId } : {}),
+        ...(claimed.serialNumber && !claimed.payload?.serialNumber ? { serialNumber: claimed.serialNumber } : {}),
+        ...(claimed.hostname && !claimed.payload?.hostname ? { hostname: claimed.hostname } : {}),
+      };
+      const inventory = normalizeInventory(mergedPayload);
+      const forcedTarget = targetAssetId && ids?.length === 1 ? targetAssetId : null;
+      if (canCreate && !forcedTarget && !findAgentAsset(inventory, ctx.existingAssets)) await canCreate();
+      const result = await registerAgentAsset(mergedPayload, {
+        tenantId,
+        user,
+        context: ctx,
+        namingConfig: ctx.namingConfig,
+        source: claimed.source,
+        deviceKey: claimed.deviceKey,
+        targetAssetId: forcedTarget,
+      });
       await finishSubmission(claimed, { status: 'processed', result, error: deleteField() });
       summary.processed += 1;
       summary[result.action] += 1;
@@ -540,6 +634,62 @@ export const enqueueAgentSubmission = async (payload, source = 'manual', tenantI
     ip_address: inventory.ip,
     createdAt: serverTimestamp(),
   });
+};
+
+/**
+ * Incorpora diretamente o ultimo inventario enviado em /agentInbox/{tenantId}_{deviceKey}
+ * para um ativo especifico (mesmo se o envio ja foi processado antes em uma duplicata ou deu erro).
+ */
+export const syncAssetInventoryNow = async ({ tenantId, assetId, deviceKey, user }) => {
+  requireTenant(tenantId);
+  const cleanKey = text(deviceKey);
+  if (!assetId || !cleanKey) return { synced: false, reason: 'missing_ids' };
+
+  const inboxId = `${tenantId}_${cleanKey}`;
+  const snap = await getDoc(doc(db, 'agentInbox', inboxId)).catch(() => null);
+  if (!snap?.exists?.()) return { synced: false, reason: 'no_inbox' };
+
+  const data = snap.data() || {};
+  if (data.tenantId !== tenantId || !data.payload || typeof data.payload !== 'object') {
+    return { synced: false, reason: 'invalid_inbox' };
+  }
+
+  const mergedPayload = {
+    ...data.payload,
+    ...(cleanKey && !data.payload.deviceKey ? { deviceKey: cleanKey } : {}),
+    ...(data.internalId && !data.payload.internalId ? { internalId: data.internalId } : {}),
+    ...(data.serialNumber && !data.payload.serialNumber ? { serialNumber: data.serialNumber } : {}),
+    ...(data.hostname && !data.payload.hostname ? { hostname: data.hostname } : {}),
+  };
+
+  const result = await registerAgentAsset(mergedPayload, {
+    tenantId,
+    user: text(user) || 'Agente ITAM',
+    source: data.source,
+    deviceKey: cleanKey,
+    targetAssetId: assetId,
+  });
+
+  try {
+    await updateDoc(doc(db, 'agentInbox', inboxId), {
+      status: 'processed',
+      result,
+      error: deleteField(),
+      agentToken: deleteField(),
+      processedAt: serverTimestamp(),
+    });
+  } catch { /* opcional: se o usuario nao puder atualizar agentInbox, o ativo ja foi salvo */ }
+
+  // Amarra tambem o documento RMM ao vivo a este assetId para evitar desencontros futuros.
+  try {
+    await updateDoc(doc(db, 'agentDevices', inboxId), {
+      tenantId,
+      deviceKey: cleanKey,
+      assetId,
+    });
+  } catch { /* opcional */ }
+
+  return { synced: true, result };
 };
 
 /** Inventario completo (programas, discos, rede, seguranca) de um ativo. */

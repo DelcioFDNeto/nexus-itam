@@ -30,6 +30,8 @@ export const AGENT_MODES = {
 };
 
 export const DEFAULT_FIRESTORE_BASE = 'https://firestore.googleapis.com/v1';
+export const DEFAULT_RELAY_BASE = 'https://itam-api-164-152-195-199.sslip.io';
+export const DEFAULT_DOWNLOAD_BASE = 'https://itam-nexus.web.app';
 
 // O valor vai para dentro de aspas no script: so caracteres inofensivos.
 const SAFE_VALUE = /^[A-Za-z0-9_.:-]+$/;
@@ -96,7 +98,16 @@ echo 'Agente Nexus ITAM removido.'
  *           firestoreBase?: string }} options
  * @returns {{ content: string, filename: string, mime: string }}
  */
-export const buildAgentScript = ({ os = 'windows', mode = 'portable', projectId, apiKey, tenantId, agentToken, firestoreBase = DEFAULT_FIRESTORE_BASE }) => {
+export const buildAgentScript = ({
+  os = 'windows',
+  mode = 'portable',
+  projectId,
+  apiKey,
+  tenantId,
+  agentToken,
+  firestoreBase = DEFAULT_FIRESTORE_BASE,
+  relayBase = DEFAULT_RELAY_BASE,
+}) => {
   const target = AGENT_TARGETS[os];
   if (!target) throw new Error(`Sistema não suportado: ${os}.`);
   if (!AGENT_MODES[mode]) throw new Error(`Modo não suportado: ${mode}.`);
@@ -115,6 +126,8 @@ export const buildAgentScript = ({ os = 'windows', mode = 'portable', projectId,
   assertSafe('tenantId', tenantId);
   assertSafe('token', agentToken);
   assertSafe('endpoint', firestoreBase, SAFE_URL);
+  const cleanRelay = String(relayBase || DEFAULT_RELAY_BASE).trim().replace(/\/+$/, '');
+  assertSafe('relayBase', cleanRelay, SAFE_URL);
 
   const values = { AGENT_VERSION, PROJECT_ID: projectId, API_KEY: apiKey, TENANT_ID: tenantId, AGENT_TOKEN: agentToken, FIRESTORE_BASE: firestoreBase.replace(/\/+$/, '') };
   const agent = fill({ windows: windowsAgent, linux: linuxAgent, mac: macAgent }[os], values);
@@ -129,8 +142,9 @@ export const buildAgentScript = ({ os = 'windows', mode = 'portable', projectId,
       API_KEY: apiKey,
       TENANT_ID: tenantId,
       AGENT_TOKEN: agentToken,
+      RELAY_BASE: cleanRelay,
       AGENT_CODE_BASE64: toBase64Utf8(crlf(collector)),
-      AGENT_CS_BASE64: toBase64Utf8(crlf(buildAgentSource({ projectId, apiKey }))),
+      AGENT_CS_BASE64: toBase64Utf8(crlf(buildAgentSource({ projectId, apiKey, relayBase: cleanRelay }))),
     }));
   }
   const installer = os === 'linux' ? linuxInstaller : macInstaller;
@@ -138,22 +152,218 @@ export const buildAgentScript = ({ os = 'windows', mode = 'portable', projectId,
 };
 
 /**
- * Gera um instalador Windows .cmd de clique duplo que solicita elevação UAC
- * automaticamente e instala o NexusAgent.exe + bandeja + acesso remoto + inventário.
+ * Gera um instalador Windows .cmd de clique duplo (1-Clique) leve e auditavel:
+ *  - Sem Base64 gigante na linha de comando (evita o limite de 8.191 chars do cmd.exe
+ *    e reducao drastica de falsos positivos em antivirus);
+ *  - Solicita elevacao UAC automaticamente preservando caminhos com espacos/(1)/acentos;
+ *  - Baixa o pacote oficial NexusAgent.zip + NexusAgent.manifest.json e valida o SHA-256;
+ *  - Grava config.json, executa NexusAgent.exe --install --quiet, valida o servico
+ *    e exibe erros reais (incluindo log ou bloqueio do Smart App Control) com pausa.
  */
-export const buildWindowsCmdInstaller = ({ projectId, apiKey, tenantId, agentToken, firestoreBase = DEFAULT_FIRESTORE_BASE }) => {
-  const ps1 = buildAgentScript({ os: 'windows', mode: 'service', projectId, apiKey, tenantId, agentToken, firestoreBase }).content.replace(/^\uFEFF/, '');
-  const ps1Base64 = toBase64Utf8(ps1);
+export const buildWindowsCmdInstaller = ({
+  projectId,
+  apiKey,
+  tenantId,
+  agentToken,
+  relayBase = DEFAULT_RELAY_BASE,
+  downloadBaseUrl = DEFAULT_DOWNLOAD_BASE,
+}) => {
+  assertSafe('projectId', projectId);
+  assertSafe('apiKey', apiKey);
+  assertSafe('tenantId', tenantId);
+  assertSafe('token', agentToken);
+  const cleanRelay = String(relayBase || DEFAULT_RELAY_BASE).trim().replace(/\/+$/, '');
+  assertSafe('relayBase', cleanRelay, SAFE_URL);
+  const rawBase = String(downloadBaseUrl || DEFAULT_DOWNLOAD_BASE).trim().replace(/\/+$/, '');
+  const cleanDownloadBase = /^https:\/\/(?!localhost\b|127\.0\.0\.1\b)/i.test(rawBase)
+    ? rawBase
+    : DEFAULT_DOWNLOAD_BASE;
+  assertSafe('downloadBaseUrl', cleanDownloadBase, SAFE_URL);
+
   const cmd = crlf(`@echo off
-chcp 65001 >nul
-title Instalador Nexus ITAM - Agente & Acesso Remoto
+setlocal EnableExtensions
+chcp 65001 >nul 2>&1
+title Instalador Nexus ITAM v${AGENT_VERSION} - Agente e Acesso Remoto
 echo ============================================================================
-echo   NEXUS ITAM - Instalando Agente Nativo (NexusAgent.exe) e Acesso Remoto...
+echo   NEXUS ITAM v${AGENT_VERSION} - Instalador 1-Clique (NexusAgent + NexusDesk)
 echo ============================================================================
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$b64 = '${ps1Base64}'; $code = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64)); $tmp = Join-Path $env:TEMP 'nexus-agent-setup.ps1'; [System.IO.File]::WriteAllText($tmp, $code, (New-Object System.Text.UTF8Encoding($true))); Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File ' + [char]34 + $tmp + [char]34); Remove-Item $tmp -Force -ErrorAction SilentlyContinue"
 echo.
-echo Instalacao concluida! O icone do Nexus ITAM ja esta ativo perto do relogio.
-timeout /t 4
+
+net session >nul 2>&1
+if %errorlevel% equ 0 goto :NEXUS_ADMIN
+
+echo Solicitando permissao de Administrador (UAC)...
+set "NEXUS_CMD=%~f0"
+powershell.exe -NoProfile -Command "$q = [char]34; $f = $env:NEXUS_CMD; try { $p = Start-Process -FilePath $env:ComSpec -ArgumentList ('/d /c ' + $q + 'call ' + $q + $f + $q + $q) -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { Write-Host ('[ERRO] Elevacao UAC cancelada ou bloqueada: ' + $_.Exception.Message); exit 1223 }"
+set "UAC_EXIT=%errorlevel%"
+if %UAC_EXIT% equ 1223 goto :NEXUS_UAC_FAIL
+exit /b %UAC_EXIT%
+
+:NEXUS_UAC_FAIL
+echo.
+echo [ERRO] Nao foi possivel obter permissao de Administrador (codigo %UAC_EXIT%).
+echo Clique com o botao direito no arquivo e escolha "Executar como administrador".
+pause
+exit /b 1
+
+:NEXUS_ADMIN
+set "NEXUS_CMD=%~f0"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$lines = @(Get-Content -LiteralPath $env:NEXUS_CMD -Encoding UTF8); $i = [Array]::IndexOf($lines, '#__NEXUS_PS1_START__'); if ($i -lt 0) { Write-Host '[ERRO] Bloco do instalador nao encontrado.'; exit 2 }; $code = ($lines[($i + 1)..($lines.Length - 1)] -join [Environment]::NewLine); & ([ScriptBlock]::Create($code))"
+set "NEXUS_EXIT=%errorlevel%"
+echo.
+if %NEXUS_EXIT% neq 0 goto :NEXUS_FAIL
+echo Instalacao concluida! O servico NexusITAMAgent e o icone na bandeja estao ativos.
+timeout /t 6
+exit /b 0
+
+:NEXUS_FAIL
+echo [FALHA] A instalacao falhou (codigo %NEXUS_EXIT%). Confira os detalhes acima.
+pause
+exit /b %NEXUS_EXIT%
+#__NEXUS_PS1_START__
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$ProjectId       = '${projectId}'
+$ApiKey          = '${apiKey}'
+$TenantId        = '${tenantId}'
+$AgentToken      = '${agentToken}'
+$RelayBase       = '${cleanRelay}'
+$DownloadBaseUrl = '${cleanDownloadBase}'
+
+$InstallDir = Join-Path $env:ProgramData 'NexusITAM'
+$ExePath    = Join-Path $InstallDir 'NexusAgent.exe'
+$ScriptPath = Join-Path $InstallDir 'NexusAgent.ps1'
+$ConfigPath = Join-Path $InstallDir 'config.json'
+$LogPath    = Join-Path $InstallDir 'logs\\install.log'
+$Utf8NoBom  = New-Object System.Text.UTF8Encoding($false)
+$StageDir   = Join-Path $env:TEMP ('NexusSetup_' + [Guid]::NewGuid().ToString('N'))
+
+function Show-InstallLog {
+  if (Test-Path $LogPath) {
+    Write-Host '--- Ultimas linhas de install.log ---'
+    Get-Content -LiteralPath $LogPath -Tail 12 | ForEach-Object { Write-Host ('  ' + $_) }
+  }
+}
+
+function Clear-TokenFromConfig([System.Collections.IDictionary]$cfgObj) {
+  try {
+    $cfgObj['agentToken'] = ''
+    [System.IO.File]::WriteAllText($ConfigPath, ($cfgObj | ConvertTo-Json), $Utf8NoBom)
+  } catch { }
+}
+
+try {
+  New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+  $manifestUrl = $DownloadBaseUrl + '/downloads/NexusAgent.manifest.json'
+  $zipUrl      = $DownloadBaseUrl + '/downloads/NexusAgent.zip'
+  $zipPath     = Join-Path $StageDir 'NexusAgent.zip'
+  $extractDir  = Join-Path $StageDir 'pkg'
+
+  Write-Host ('[1/5] Consultando manifesto oficial em ' + $manifestUrl + ' ...')
+  $manifest = Invoke-RestMethod -Uri $manifestUrl -UseBasicParsing -TimeoutSec 30
+  if (-not $manifest -or -not $manifest.sha256) {
+    throw 'Manifesto do pacote invalido ou sem SHA-256.'
+  }
+
+  Write-Host ('[2/5] Baixando NexusAgent v' + $manifest.version + ' ...')
+  Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 90
+
+  Write-Host '[3/5] Extraindo e verificando integridade SHA-256...'
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+
+  $stageExe = Join-Path $extractDir 'NexusAgent.exe'
+  $stagePs1 = Join-Path $extractDir 'NexusAgent.ps1'
+  if (-not (Test-Path $stageExe)) {
+    throw 'NexusAgent.exe nao encontrado dentro do pacote baixado.'
+  }
+
+  $exeHash = (Get-FileHash -LiteralPath $stageExe -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($exeHash -ne ([string]$manifest.sha256).ToLowerInvariant()) {
+    throw ('SHA-256 divergente no NexusAgent.exe (esperado ' + $manifest.sha256 + ', obtido ' + $exeHash + ').')
+  }
+  if ($manifest.ps1Sha256 -and (Test-Path $stagePs1)) {
+    $ps1Hash = (Get-FileHash -LiteralPath $stagePs1 -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ps1Hash -ne ([string]$manifest.ps1Sha256).ToLowerInvariant()) {
+      throw ('SHA-256 divergente no NexusAgent.ps1 (esperado ' + $manifest.ps1Sha256 + ', obtido ' + $ps1Hash + ').')
+    }
+  }
+  Unblock-File -LiteralPath $stageExe -ErrorAction SilentlyContinue
+  if (Test-Path $stagePs1) { Unblock-File -LiteralPath $stagePs1 -ErrorAction SilentlyContinue }
+
+  Write-Host '[4/5] Preparando C:\\ProgramData\\NexusITAM e gravando configuracao...'
+  Stop-Service -Name 'NexusITAMAgent' -Force -ErrorAction SilentlyContinue
+  Get-Process -Name 'NexusAgent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 1
+  New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+  $copied = $false
+  for ($try = 1; $try -le 3; $try++) {
+    try {
+      Copy-Item -LiteralPath $stageExe -Destination $ExePath -Force
+      if (Test-Path $stagePs1) { Copy-Item -LiteralPath $stagePs1 -Destination $ScriptPath -Force }
+      $copied = $true
+      break
+    } catch {
+      if ($try -eq 3) { throw }
+      Start-Sleep -Seconds 1
+    }
+  }
+  if (-not $copied) { throw 'Nao foi possivel copiar NexusAgent.exe para ProgramData.' }
+  Unblock-File -LiteralPath $ExePath -ErrorAction SilentlyContinue
+  if (Test-Path $ScriptPath) { Unblock-File -LiteralPath $ScriptPath -ErrorAction SilentlyContinue }
+
+  $patrimony = ''
+  if (Test-Path $ConfigPath) {
+    try { $patrimony = [string](Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json).patrimony } catch { }
+  }
+  $config = [ordered]@{
+    projectId  = $ProjectId
+    apiKey     = $ApiKey
+    tenantId   = $TenantId
+    agentToken = $AgentToken
+    patrimony  = $patrimony
+    relayBase  = $RelayBase
+  }
+  [System.IO.File]::WriteAllText($ConfigPath, ($config | ConvertTo-Json), $Utf8NoBom)
+
+  Write-Host '[5/5] Matriculando maquina e instalando servico NexusITAMAgent...'
+  try {
+    $proc = Start-Process -FilePath $ExePath -ArgumentList '--install', '--quiet' -Wait -PassThru -WindowStyle Hidden
+  } catch {
+    Clear-TokenFromConfig $config
+    Write-Host ('[ERRO] O Windows impediu a execucao do NexusAgent.exe: ' + $_.Exception.Message)
+    Write-Host '       Se for bloqueio do Smart App Control / antivirus, assine o executavel com certificado digital ou libere C:\\ProgramData\\NexusITAM.'
+    exit 4551
+  }
+
+  if ($proc.ExitCode -ne 0) {
+    Clear-TokenFromConfig $config
+    Write-Host ('[ERRO] NexusAgent.exe --install retornou codigo ' + $proc.ExitCode + '.')
+    Show-InstallLog
+    exit $proc.ExitCode
+  }
+
+  $svc = Get-Service -Name 'NexusITAMAgent' -ErrorAction SilentlyContinue
+  if (-not $svc) {
+    Write-Host '[ERRO] Servico NexusITAMAgent nao foi registrado apos a instalacao.'
+    Show-InstallLog
+    exit 5
+  }
+  if ($svc.Status -ne 'Running') {
+    try { Start-Service -Name 'NexusITAMAgent' -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; $svc.Refresh() } catch { }
+  }
+  Write-Host ('[OK] Agente v' + $manifest.version + ' instalado! Servico NexusITAMAgent: ' + $svc.Status)
+  Write-Host ('     Pasta: ' + $InstallDir + ' | Log: ' + $LogPath)
+  exit 0
+} catch {
+  Write-Host ('[ERRO] ' + $_.Exception.Message)
+  Show-InstallLog
+  exit 1
+} finally {
+  Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 `);
   return {
     content: cmd,
@@ -162,28 +372,37 @@ timeout /t 4
   };
 };
 
-/** Codigo-fonte C# do NexusAgent.exe com o projeto e a chave de API do Firebase. */
-export const buildAgentSource = ({ projectId, apiKey }) => {
+/** Codigo-fonte C# do NexusAgent.exe com o projeto, chave de API e endpoint Relay VPS. */
+export const buildAgentSource = ({ projectId, apiKey, relayBase = DEFAULT_RELAY_BASE }) => {
   assertSafe('projectId', projectId);
   assertSafe('apiKey', apiKey);
-  return fill(windowsAgentCs, { PROJECT_ID: projectId, API_KEY: apiKey });
+  const cleanRelay = String(relayBase || DEFAULT_RELAY_BASE).trim().replace(/\/+$/, '');
+  assertSafe('relayBase', cleanRelay, SAFE_URL);
+  return fill(windowsAgentCs, {
+    PROJECT_ID: projectId,
+    API_KEY: apiKey,
+    RELAY_BASE: cleanRelay,
+  });
 };
 
 /**
  * config.json para colocar ao lado do NexusAgent.exe avulso (.zip). O token so
  * vale ate a matricula: o executavel o apaga do arquivo ao instalar.
  */
-export const buildAgentConfigJson = ({ projectId = 'itam-nexus', apiKey, tenantId, agentToken, patrimony = '' }) => {
+export const buildAgentConfigJson = ({ projectId = 'itam-nexus', apiKey, tenantId, agentToken, patrimony = '', relayBase = '' }) => {
   assertSafe('projectId', projectId);
   assertSafe('apiKey', apiKey);
   assertSafe('tenantId', tenantId);
   assertSafe('token', agentToken);
+  const cleanRelay = String(relayBase || '').trim().replace(/\/+$/, '');
+  if (cleanRelay) assertSafe('relayBase', cleanRelay, SAFE_URL);
   const payload = {
     projectId,
     apiKey,
     tenantId,
     agentToken,
     patrimony,
+    ...(cleanRelay ? { relayBase: cleanRelay } : {}),
   };
   return {
     content: JSON.stringify(payload, null, 2),

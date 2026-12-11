@@ -312,10 +312,14 @@ service cloud.firestore {
         request.resource.data.status == 'active'
       );
 
-      // O owner so renomeia a empresa. Plano, status, limites e ajustes: master.
+      // O owner altera nome da empresa e personaliza seu plano/contrato;
+      // status, ownerUid e id sao imutaveis para o cliente (bloqueio e so do master).
       allow update: if isMaster() || (
         isTenantOwner(tenantId) &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['companyName', 'updatedAt'])
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['companyName', 'plan', 'overrides', 'customContract', 'updatedAt']) &&
+        request.resource.data.get('status', 'active') == resource.data.get('status', 'active') &&
+        request.resource.data.get('id', tenantId) == resource.data.get('id', tenantId) &&
+        request.resource.data.get('ownerUid', '') == resource.data.get('ownerUid', '')
       );
 
       allow delete: if isMaster();
@@ -500,14 +504,54 @@ service cloud.firestore {
       allow delete: if (isAgent() && request.auth.uid == uid) || isTenantAdmin(resource.data.tenantId);
     }
 
+    // Tipos de comando remoto que o NexusAgent conhece (espelha rmmService.REMOTE_COMMANDS).
+    function remoteCommandTypes() {
+      return ['powershell', 'kill_process', 'msgbox', 'lock_screen', 'restart', 'shutdown',
+        'force_inventory', 'install_winget', 'uninstall_software', 'update_agent',
+        'wake_lan', 'wake_display'];
+    }
+
+    // Executam codigo arbitrario como SYSTEM: so owner/admin enviam.
+    function highRiskCommandTypes() {
+      return ['powershell', 'update_agent', 'install_winget', 'uninstall_software'];
+    }
+
     // Politica de execucao lida pelas maquinas: acesso remoto (desligado,
-    // com consentimento, sem supervisao), comandos remotos e intervalo do sinal.
+    // com consentimento, sem supervisao), comandos remotos (e quais tipos),
+    // manter acordado na energia, restricoes de navegacao/downloads e intervalo.
     match /agentPolicies/{tenantId} {
+      function validAccessRestrictions(d) {
+        return !('accessRestrictions' in d) || (
+          d.accessRestrictions is map &&
+          d.accessRestrictions.keys().hasOnly([
+            'enabled', 'blockedDomains', 'downloadRestriction',
+            'blockUserDirExecutables', 'blockExtensions',
+            'disableDnsOverHttps', 'blockedProcesses'
+          ]) &&
+          d.accessRestrictions.get('enabled', false) is bool &&
+          d.accessRestrictions.get('downloadRestriction', 0) is int &&
+          d.accessRestrictions.get('downloadRestriction', 0) >= 0 &&
+          d.accessRestrictions.get('downloadRestriction', 0) <= 3 &&
+          d.accessRestrictions.get('blockUserDirExecutables', false) is bool &&
+          d.accessRestrictions.get('blockExtensions', false) is bool &&
+          d.accessRestrictions.get('disableDnsOverHttps', true) is bool &&
+          d.accessRestrictions.get('blockedDomains', []) is list &&
+          d.accessRestrictions.get('blockedDomains', []).size() <= 100 &&
+          d.accessRestrictions.get('blockedProcesses', []) is list &&
+          d.accessRestrictions.get('blockedProcesses', []).size() <= 40
+        );
+      }
+
       allow get: if canManage(tenantId) || agentInTenant(tenantId);
       allow create, update: if isTenantAdmin(tenantId) &&
-        request.resource.data.keys().hasOnly(['remoteAccess', 'commandsEnabled', 'heartbeatSeconds', 'updatedAt', 'updatedBy', 'updatedByUid']) &&
+        request.resource.data.keys().hasOnly(['remoteAccess', 'commandsEnabled', 'heartbeatSeconds', 'allowedCommands', 'keepAwakeOnAc', 'accessRestrictions', 'updatedAt', 'updatedBy', 'updatedByUid']) &&
         request.resource.data.remoteAccess in ['disabled', 'consent', 'unattended'] &&
         request.resource.data.commandsEnabled is bool &&
+        request.resource.data.get('keepAwakeOnAc', false) is bool &&
+        validAccessRestrictions(request.resource.data) &&
+        request.resource.data.get('allowedCommands', []) is list &&
+        request.resource.data.get('allowedCommands', []).size() <= 12 &&
+        request.resource.data.get('allowedCommands', []).hasOnly(remoteCommandTypes()) &&
         request.resource.data.heartbeatSeconds is int &&
         request.resource.data.heartbeatSeconds >= 30 &&
         request.resource.data.heartbeatSeconds <= 900 &&
@@ -571,7 +615,7 @@ service cloud.firestore {
 
       allow read: if canManage(resource.data.tenantId);
       allow create: if canOperate(request.resource.data.tenantId) || scriptSubmission() || enrolledSubmission();
-      allow update: if (isTenantAdmin(resource.data.tenantId) && request.resource.data.tenantId == resource.data.tenantId)
+      allow update: if (canManage(resource.data.tenantId) && request.resource.data.tenantId == resource.data.tenantId)
         || ((scriptSubmission() || enrolledSubmission()) &&
             'deviceKey' in request.resource.data &&
             resource.data.tenantId == request.resource.data.tenantId);
@@ -580,8 +624,13 @@ service cloud.firestore {
 
     // Inventario completo de cada maquina (programas, discos, rede, seguranca),
     // separado do ativo para a lista de ativos continuar leve.
+    // allow get trata resource == null (ativo ainda sem 1a coleta) consultando o
+    // tenant do proprio ativo em /assets/{assetId}, evitando PERMISSION_DENIED.
     match /assetInventory/{assetId} {
-      allow read: if sameTenant(resource.data.tenantId);
+      allow get: if resource == null
+        ? (signedIn() && exists(/databases/$(database)/documents/assets/$(assetId)) && sameTenant(get(/databases/$(database)/documents/assets/$(assetId)).data.tenantId))
+        : sameTenant(resource.data.tenantId);
+      allow list: if sameTenant(resource.data.tenantId);
       allow create: if canOperate(request.resource.data.tenantId) && request.resource.data.assetId == assetId;
       allow update: if canOperate(resource.data.tenantId) &&
         request.resource.data.tenantId == resource.data.tenantId &&
@@ -636,14 +685,18 @@ service cloud.firestore {
         return resource == null ? {} : resource.data;
       }
 
-      // Comando novo: assinado por quem envia, hora do servidor, auditado e
-      // permitido pela politica da empresa.
+      // Comando novo: assinado por quem envia, hora do servidor, auditado,
+      // tipo conhecido e liberado na politica da empresa. Tipos que executam
+      // codigo como SYSTEM (PowerShell, atualizacao, winget) so owner/admin.
       function commandOk(d) {
         return d.get('pendingCommand', null) == previous().get('pendingCommand', null) || (
           d.pendingCommand is map &&
           d.pendingCommand.get('requestedByUid', '') == request.auth.uid &&
           d.pendingCommand.get('issuedAt', null) == request.time &&
+          d.pendingCommand.get('type', '') in remoteCommandTypes() &&
           policyOf(d.tenantId).get('commandsEnabled', true) == true &&
+          d.pendingCommand.get('type', '') in policyOf(d.tenantId).get('allowedCommands', remoteCommandTypes()) &&
+          (!(d.pendingCommand.get('type', '') in highRiskCommandTypes()) || isTenantAdmin(d.tenantId)) &&
           auditedNow(d.pendingCommand.get('id', ''), d.deviceKey)
         );
       }

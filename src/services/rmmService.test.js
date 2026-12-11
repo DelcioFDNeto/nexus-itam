@@ -1,12 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const batch = { set: vi.fn(), commit: vi.fn().mockResolvedValue() };
+const batch = { set: vi.fn(), update: vi.fn(), delete: vi.fn(), commit: vi.fn().mockResolvedValue() };
 
 vi.mock('firebase/firestore', () => ({
   collection: vi.fn((_db, name) => ({ name })),
   doc: vi.fn((_db, name, id) => ({ path: `${name}/${id}`, id })),
   deleteDoc: vi.fn(),
   deleteField: vi.fn(() => '__delete__'),
+  getDoc: vi.fn().mockResolvedValue({ exists: () => false }),
   getDocs: vi.fn().mockResolvedValue({ docs: [], size: 0 }),
   limit: vi.fn(),
   onSnapshot: vi.fn(),
@@ -20,19 +21,39 @@ vi.mock('firebase/firestore', () => ({
 }));
 vi.mock('./firebase', () => ({ db: {} }));
 
-const { setDoc, updateDoc } = await import('firebase/firestore');
+const { deleteDoc, setDoc, updateDoc } = await import('firebase/firestore');
 const {
+  ALL_REMOTE_COMMANDS,
+  DEFAULT_ACCESS_RESTRICTIONS,
+  HIGH_RISK_COMMANDS,
   MAX_COMMAND_LENGTH,
+  assignLiveDevicesToAssets,
   buildAgentSelfUpdateScript,
+  isCommandAllowed,
+  newRemoteSessionId,
   clearRemoteInputEvents,
+  computeSubnetPrefix24,
+  detectDuplicateAgentAssets,
+  detectDuplicateLiveDevices,
   dispatchAgentUpdate,
   dispatchBatchAgentUpdate,
+  dispatchWakeDevice,
+  extractDeviceBroadcasts,
+  extractDeviceMacs,
+  findLiveDeviceForAsset,
+  normalizeMacAddress,
+  reconcileDuplicateAgentAssets,
+  resolveAccessRestrictions,
   sanitizeAuditDetail,
+  sanitizeBlockedDomains,
+  sanitizeBlockedProcesses,
+  selectWakeRelayPeers,
   stopRemoteSession,
   dispatchRemoteCommand,
   isDeviceOnline,
   resolveRuntimePolicy,
   startRemoteSession,
+  unifyAgentDevices,
 } = await import('./rmmService');
 
 const user = { uid: 'u-gestor', name: 'Gestora TI' };
@@ -41,7 +62,11 @@ const writes = () => Object.fromEntries(batch.set.mock.calls.map(([ref, data]) =
 describe('rmmService', () => {
   beforeEach(() => {
     batch.set.mockClear();
+    batch.update.mockClear();
+    batch.delete.mockClear();
     batch.commit.mockClear();
+    deleteDoc.mockClear();
+    setDoc.mockClear();
     updateDoc.mockClear();
   });
 
@@ -79,9 +104,70 @@ describe('rmmService', () => {
   });
 
   it('politica: padrao com consentimento e limites do intervalo', () => {
-    expect(resolveRuntimePolicy({})).toEqual({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 30 });
-    expect(resolveRuntimePolicy({ remoteAccess: 'sempre', heartbeatSeconds: 5 })).toMatchObject({ remoteAccess: 'consent', heartbeatSeconds: 30 });
-    expect(resolveRuntimePolicy({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 5000 })).toEqual({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 900 });
+    expect(resolveRuntimePolicy({})).toEqual({
+      remoteAccess: 'consent',
+      commandsEnabled: true,
+      heartbeatSeconds: 30,
+      keepAwakeOnAc: false,
+      allowedCommands: ALL_REMOTE_COMMANDS,
+      accessRestrictions: DEFAULT_ACCESS_RESTRICTIONS,
+    });
+    expect(resolveRuntimePolicy({ remoteAccess: 'sempre', heartbeatSeconds: 5, keepAwakeOnAc: true })).toMatchObject({
+      remoteAccess: 'consent',
+      heartbeatSeconds: 30,
+      keepAwakeOnAc: true,
+    });
+    expect(resolveRuntimePolicy({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 5000 })).toMatchObject({
+      remoteAccess: 'disabled',
+      commandsEnabled: false,
+      heartbeatSeconds: 900,
+      keepAwakeOnAc: false,
+    });
+  });
+
+  it('politica: lista de comandos permitidos filtra tipos desconhecidos e bloqueia o resto', () => {
+    const policy = resolveRuntimePolicy({ commandsEnabled: true, allowedCommands: ['msgbox', 'lock_screen', 'rm -rf'] });
+    expect(policy.allowedCommands).toEqual(['msgbox', 'lock_screen']);
+    expect(isCommandAllowed(policy, 'msgbox')).toBe(true);
+    expect(isCommandAllowed(policy, 'powershell')).toBe(false);
+    expect(isCommandAllowed({ ...policy, commandsEnabled: false }, 'msgbox')).toBe(false);
+    expect(HIGH_RISK_COMMANDS).toEqual(expect.arrayContaining(['powershell', 'update_agent']));
+  });
+
+  it('sessao remota leva o token do relay e usa o ID pre-gerado', async () => {
+    const preset = newRemoteSessionId();
+    expect(preset).toMatch(/^rem-[A-Za-z0-9-]{4,100}$/);
+    const sessionId = await startRemoteSession({ tenantId: 'acme', deviceKey: 'k1', sessionId: preset, relayToken: 'nxr1.1.sig', user });
+    expect(sessionId).toBe(preset);
+    expect(writes()['agentControl/acme_k1'].remoteSession).toMatchObject({ sessionId: preset, relayToken: 'nxr1.1.sig' });
+    // Encerrar apaga o token do relay junto com a sessao
+    await stopRemoteSession({ tenantId: 'acme', deviceKey: 'k1' });
+    expect(setDoc).toHaveBeenCalledWith(
+      { path: 'agentControl/acme_k1', id: 'acme_k1' },
+      expect.objectContaining({ remoteSession: expect.objectContaining({ status: 'closed', relayToken: '__delete__' }) }),
+      { merge: true },
+    );
+  });
+
+  it('agente 3.6+ recebe update_agent verificado (URL + SHA-256 do manifesto), sem PowerShell', async () => {
+    const sha = 'a'.repeat(64);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => ({ version: '3.6.0', sha256: sha }) });
+    try {
+      const cmd = await dispatchAgentUpdate({
+        tenantId: 'acme',
+        deviceKey: 'k1',
+        hostname: 'PC-01',
+        agentVersion: '3.6.0',
+        zipUrl: 'https://itam-nexus.web.app/downloads/NexusAgent.zip',
+        user,
+      });
+      expect(fetchSpy).toHaveBeenCalledWith('https://itam-nexus.web.app/downloads/NexusAgent.manifest.json', { cache: 'no-store' });
+      expect(cmd.type).toBe('update_agent');
+      expect(JSON.parse(cmd.command)).toEqual({ url: 'https://itam-nexus.web.app/downloads/NexusAgent.zip', sha256: sha, version: '3.6.0' });
+      expect(writes()[`agentAudit/${cmd.id}`]).toMatchObject({ action: 'update_agent' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('mascara senhas, tokens e segredos no detalhe da auditoria para evitar vazamentos', () => {
@@ -139,5 +225,261 @@ describe('rmmService', () => {
       zipUrl: 'https://itam-nexus.web.app/downloads/NexusAgent.zip',
     });
     expect(batchRes).toEqual({ updated: 2, failed: 0, errors: [] });
+  });
+
+  it('prioriza matrícula Online/mais recente pós-formatação e unifica removendo registro antigo', async () => {
+    const now = Date.parse('2026-11-24T16:35:00Z');
+    const asset = {
+      id: 'asset-ntb-001',
+      internalId: 'SHL-BEL-NTB-001',
+      serialNumber: 'ABC123456',
+      location: 'Belém',
+      agent: { hostname: 'SHL-BEL-NTB-001', deviceKey: 'old-key-154' },
+    };
+    const oldPreFormat = {
+      id: 'acme_old-key-154',
+      deviceKey: 'old-key-154',
+      accessId: '154 683 680',
+      hostname: 'SHL-BEL-NTB-001',
+      serialNumber: 'ABC123456',
+      lastSeenAt: new Date(now - 3600 * 1000).toISOString(),
+    };
+    const newPostFormat = {
+      id: 'acme_new-key-311',
+      deviceKey: 'new-key-311',
+      accessId: '311 314 897',
+      deviceId: 'new-machine-guid',
+      hostname: 'SHL-BEL-NTB-001',
+      serialNumber: 'ABC123456',
+      ipAddress: '192.168.15.41',
+      loggedUser: 'SHL-BEL-NTB-001\\shiad',
+      agentVersion: '3.4.0',
+      lastSeenAt: new Date(now - 10 * 1000).toISOString(),
+    };
+
+    // Mesmo que o documento antigo venha primeiro no Firestore, o Online/mais recente vence
+    const chosen = findLiveDeviceForAsset(asset, [oldPreFormat, newPostFormat], now);
+    expect(chosen.deviceKey).toBe('new-key-311');
+
+    const groups = detectDuplicateLiveDevices([asset], [oldPreFormat, newPostFormat], now);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].primaryDevice.deviceKey).toBe('new-key-311');
+    expect(groups[0].supersededDevices.map((d) => d.deviceKey)).toEqual(['old-key-154']);
+
+    const res = await unifyAgentDevices({ tenantId: 'acme', groups, user });
+    expect(res).toEqual({ unifiedGroups: 1, removedDevices: 1 });
+    expect(updateDoc).toHaveBeenCalledWith(
+      { path: 'assets/asset-ntb-001', id: 'asset-ntb-001' },
+      expect.objectContaining({
+        'agent.deviceKey': 'new-key-311',
+        'agent.deviceId': 'new-machine-guid',
+      })
+    );
+    expect(deleteDoc).toHaveBeenCalledWith({
+      path: 'agentDevices/acme_old-key-154',
+      id: 'acme_old-key-154',
+    });
+  });
+
+  it('extrai e normaliza MACs e broadcasts privados, descartando invalidos e IPs publicos', () => {
+    expect(normalizeMacAddress('aa-bb-cc-dd-ee-ff')).toBe('AA:BB:CC:DD:EE:FF');
+    expect(normalizeMacAddress('00:00:00:00:00:00')).toBe('');
+    expect(normalizeMacAddress('FF:FF:FF:FF:FF:FF')).toBe('');
+    expect(normalizeMacAddress('invalido')).toBe('');
+    expect(computeSubnetPrefix24('192.168.15.42')).toBe('192.168.15');
+    expect(computeSubnetPrefix24('8.8.8.8')).toBe('');
+
+    const macs = extractDeviceMacs(
+      { macAddress: 'aa:bb:cc:00:00:01', capabilities: { wolMacs: ['AA:BB:CC:00:00:01', '11-22-33-44-55-66'] } },
+      { agent: { mac: '77:88:99:aa:bb:cc' } }
+    );
+    expect(macs).toEqual(['AA:BB:CC:00:00:01', '11:22:33:44:55:66', '77:88:99:AA:BB:CC']);
+
+    const bcasts = extractDeviceBroadcasts(
+      { ipAddress: '192.168.15.42', capabilities: { wolBroadcasts: ['192.168.15.255', '8.8.8.255'] } },
+      null
+    );
+    expect(bcasts).toEqual(['192.168.15.255']);
+  });
+
+  it('seleciona agentes online da mesma sub-rede /24 com v3.7+ para retransmitir Wake-on-LAN', () => {
+    const now = Date.parse('2026-12-03T12:00:00Z');
+    const seenNow = new Date(now - 5000).toISOString();
+    const target = { deviceKey: 'dev-sleep', hostname: 'NTB-SLEEP', ipAddress: '192.168.15.88', macAddress: 'AA:BB:CC:11:22:33', lastSeenAt: new Date(now - 3600_000).toISOString() };
+    const peerOldVer = { deviceKey: 'peer-old', hostname: 'PC-OLD', ipAddress: '192.168.15.10', agentVersion: '3.6.0', lastSeenAt: seenNow };
+    const peerOtherNet = { deviceKey: 'peer-other', hostname: 'PC-FILIAL', ipAddress: '10.20.1.5', agentVersion: '3.7.0', lastSeenAt: seenNow };
+    const peerSameNet = { deviceKey: 'peer-lan', hostname: 'PC-MATRIZ', ipAddress: '192.168.15.20', agentVersion: '3.7.0', capabilities: { wakeOnLan: true }, lastSeenAt: seenNow };
+
+    const sel = selectWakeRelayPeers({
+      targetDevice: target,
+      liveDevices: [target, peerOldVer, peerOtherNet, peerSameNet],
+      nowMs: now,
+    });
+    expect(sel.sameSubnetCount).toBe(1);
+    expect(sel.totalOnlinePeers).toBe(3);
+    expect(sel.totalOnlineWolPeers).toBe(2);
+    expect(sel.peers.map((p) => p.peer.deviceKey)).toEqual(['peer-lan']);
+  });
+
+  it('dispatchWakeDevice envia wake_lan via peer online para maquina em standby e wake_display para maquina online', async () => {
+    const now = Date.parse('2026-12-03T12:00:00Z');
+    const seenNow = new Date(now - 5000).toISOString();
+    const sleeping = {
+      deviceKey: 'dev-sleep',
+      hostname: 'SHL-BEL-NTB-013',
+      ipAddress: '192.168.15.88',
+      macAddress: 'AA:BB:CC:11:22:33',
+      lastSeenAt: new Date(now - 3600_000).toISOString(),
+    };
+    const peer = {
+      deviceKey: 'dev-peer',
+      hostname: 'SHL-BEL-NTB-001',
+      ipAddress: '192.168.15.20',
+      agentVersion: '3.7.0',
+      capabilities: { wakeOnLan: true, wakeDisplay: true },
+      lastSeenAt: seenNow,
+    };
+
+    const wolRes = await dispatchWakeDevice({
+      tenantId: 'acme',
+      targetDevice: sleeping,
+      liveDevices: [sleeping, peer],
+      user,
+      nowMs: now,
+    });
+    expect(wolRes.mode).toBe('wake_lan');
+    expect(wolRes.sameSubnet).toBe(true);
+    expect(wolRes.relayedBy[0].deviceKey).toBe('dev-peer');
+    const allWol = writes();
+    expect(allWol['agentControl/acme_dev-peer'].pendingCommand.type).toBe('wake_lan');
+    expect(JSON.parse(allWol['agentControl/acme_dev-peer'].pendingCommand.command)).toMatchObject({
+      macs: ['AA:BB:CC:11:22:33'],
+      broadcasts: ['192.168.15.255'],
+      targetHostname: 'SHL-BEL-NTB-013',
+    });
+
+    batch.set.mockClear();
+    const dispRes = await dispatchWakeDevice({
+      tenantId: 'acme',
+      targetDevice: peer,
+      liveDevices: [sleeping, peer],
+      user,
+      holdMinutes: 20,
+      nowMs: now,
+    });
+    expect(dispRes.mode).toBe('wake_display');
+    expect(dispRes.holdMinutes).toBe(20);
+    const allDisp = writes();
+    expect(allDisp['agentControl/acme_dev-peer'].pendingCommand.type).toBe('wake_display');
+    expect(JSON.parse(allDisp['agentControl/acme_dev-peer'].pendingCommand.command)).toEqual({ holdMinutes: 20 });
+  });
+
+  it('sanitiza dominios e processos de accessRestrictions protegendo Nexus/Firebase e sistema operacional', () => {
+    expect(
+      sanitizeBlockedDomains([
+        'https://www.Instagram.com/reels/123',
+        '*.facebook.com',
+        'instagram.com',
+        'itam-nexus.web.app',
+        'firestore.googleapis.com',
+        'itam-api-164-152-195-199.sslip.io',
+        'invalido',
+      ])
+    ).toEqual(['instagram.com', 'facebook.com']);
+
+    expect(
+      sanitizeBlockedProcesses(['uTorrent', 'utorrent.exe', 'explorer.exe', 'NexusAgent.exe', 'steam'])
+    ).toEqual(['utorrent.exe', 'steam.exe']);
+
+    expect(
+      resolveAccessRestrictions({
+        enabled: true,
+        downloadRestriction: 99,
+        blockedDomains: ['tiktok.com', 'itam-nexus.web.app'],
+        blockUserDirExecutables: true,
+        blockedProcesses: ['anydesk', 'svchost.exe'],
+      })
+    ).toEqual({
+      enabled: true,
+      blockedDomains: ['tiktok.com'],
+      downloadRestriction: 0,
+      blockUserDirExecutables: true,
+      blockExtensions: false,
+      disableDnsOverHttps: true,
+      blockedProcesses: ['anydesk.exe'],
+    });
+  });
+
+  it('atribui liveDevices 1-para-1 sem duplicar 458 346 018 e detecta/unifica SHL-BEL-CPU-001 em SHL-ANA-NTB-005', async () => {
+    const now = Date.parse('2026-12-11T20:35:00Z');
+    const seenNow = new Date(now - 5000).toISOString();
+    const assets = [
+      {
+        id: 'asset-005',
+        internalId: 'SHL-ANA-NTB-005',
+        type: 'Notebook',
+        location: 'Ananindeua',
+        agent: { hostname: 'SHL-ANA-NTB-004' }, // vinculo antigo cruzado
+      },
+      {
+        id: 'asset-004',
+        internalId: 'SHL-ANA-NTB-004',
+        type: 'Notebook',
+        location: 'Ananindeua',
+      },
+      {
+        id: 'asset-dup-cpu',
+        internalId: 'SHL-BEL-CPU-001',
+        type: 'Computador',
+        model: 'SHL-ANA-NTB-005',
+        serialNumber: 'NXKMDAL001512193C19501',
+        location: '',
+        notes: 'Cadastrado automaticamente pelo Agente ITAM (SHL-ANA-NTB-005).',
+        specs: { processor: 'Intel Core i5', ram: '16 GB' },
+        agent: { deviceKey: 'dk-458', hostname: 'SHL-ANA-NTB-005', ip: '192.168.100.15' },
+      },
+    ];
+    const liveDevices = [
+      {
+        deviceKey: 'dk-458',
+        accessId: '458 346 018',
+        hostname: 'SHL-ANA-NTB-005',
+        serialNumber: 'NXKMDAL001512193C19501',
+        ipAddress: '192.168.100.15',
+        loggedUser: 'SHL-ANA-NTB-005\\SHINERAY',
+        lastSeenAt: seenNow,
+      },
+      {
+        deviceKey: 'dk-795',
+        accessId: '795 311 624',
+        hostname: 'SHL-ANA-NTB-004',
+        serialNumber: 'PE0BBS2X',
+        ipAddress: '192.168.100.30',
+        loggedUser: 'SHL-ANA-NTB-004\\gleds',
+        lastSeenAt: new Date(now - 120_000).toISOString(),
+      },
+    ];
+
+    const assigned = assignLiveDevicesToAssets(assets, liveDevices, now);
+    expect(assigned.get('asset-005')?.deviceKey).toBe('dk-458');
+    expect(assigned.get('asset-004')?.deviceKey).toBe('dk-795');
+    expect(assigned.get('asset-dup-cpu')).toBeUndefined();
+
+    const dups = detectDuplicateAgentAssets(assets, liveDevices, now);
+    expect(dups).toHaveLength(1);
+    expect(dups[0].primaryAsset.id).toBe('asset-005');
+    expect(dups[0].duplicateAsset.id).toBe('asset-dup-cpu');
+
+    const res = await reconcileDuplicateAgentAssets({ tenantId: 'acme', duplicates: dups, user });
+    expect(res).toEqual({ merged: 1, deleted: 1 });
+    expect(batch.update).toHaveBeenCalledWith(
+      { path: 'assets/asset-005', id: 'asset-005' },
+      expect.objectContaining({
+        serialNumber: 'NXKMDAL001512193C19501',
+        agent: expect.objectContaining({ hostname: 'SHL-ANA-NTB-005', deviceKey: 'dk-458' }),
+        specs: expect.objectContaining({ processor: 'Intel Core i5', ram: '16 GB' }),
+      })
+    );
+    expect(batch.delete).toHaveBeenCalledWith({ path: 'assets/asset-dup-cpu', id: 'asset-dup-cpu' });
   });
 });

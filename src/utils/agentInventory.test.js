@@ -93,6 +93,36 @@ describe('normalizeInventory', () => {
   it('infere servidor pelo sistema e notebook pela bateria', () => {
     expect(inferAssetType({ os: { name: 'Windows Server 2022 Standard' } })).toBe('Servidor');
     expect(inferAssetType({ battery: { designCapacity: 45000 } })).toBe('Notebook');
+    expect(inferAssetType({ battery: { present: true }, type: 'Computador' })).toBe('Notebook');
+    expect(inferAssetType({ hostname: 'SHL-ANA-NTB-005', type: 'Computador', model: 'Aspire A515-57' })).toBe('Notebook');
+  });
+
+  it('normaliza payload plano do BasicInventory antigo sem perder hardware nem tipo Notebook', () => {
+    const inv = normalizeInventory({
+      hostname: 'SHL-ANA-NTB-005',
+      serialNumber: 'NXKMDAL001512193C19501',
+      manufacturer: 'Acer',
+      model: 'Aspire A515-57',
+      type: 'Computador',
+      os_caption: 'Microsoft Windows 11 Home',
+      os_arch: '64-bit',
+      processor: '12th Gen Intel Core i5-12450H',
+      cpu_cores: 8,
+      ram_total_gb: 16,
+      ip_address: '192.168.15.55',
+      mac_address: 'AA:BB:CC:DD:EE:FF',
+      logged_user: 'SHL-ANA-NTB-005\\vendedor',
+    });
+    expect(inv.type).toBe('Notebook');
+    expect(inv.hardware).toMatchObject({
+      manufacturer: 'Acer',
+      model: 'Aspire A515-57',
+      processor: '12th Gen Intel Core i5-12450H',
+      cores: 8,
+      ramGb: 16,
+    });
+    expect(inv.os.name).toBe('Microsoft Windows 11 Home');
+    expect(inv.loggedUser).toBe('SHL-ANA-NTB-005\\vendedor');
   });
 });
 
@@ -132,6 +162,54 @@ describe('findAgentAsset', () => {
   it('usa patrimonio gravado na BIOS e serial util', () => {
     expect(findAgentAsset(normalizeInventory({ assetTag: 'shl-bel-ntb-002' }), assets)).toMatchObject({ asset: { id: 'a2' }, matchField: 'internalId' });
     expect(findAgentAsset(normalizeInventory({ serialNumber: '5CG1234XYZ' }), assets)).toMatchObject({ asset: { id: 'a2' }, matchField: 'serialNumber' });
+  });
+
+  it('vincula notebooks existentes com tolerancia a hifens/zeros, deviceKey, model-tag e troca de MAC Wi-Fi/Ethernet', () => {
+    const storeAssets = [
+      { id: 'n-ana', internalId: 'SHL-ANA-NTB-005', serialNumber: 'NX-KMDAL-001512193C19501' },
+      { id: 'n-model', internalId: 'SHL-BEL-CPU-001', model: 'SHL-ANA-NTB-009', serialNumber: '' },
+      { id: 'n-key', internalId: 'SHL-BEL-NTB-010', agent: { deviceKey: 'dk_abc123456', hostname: 'SHL-BEL-NTB-010', mac: '11:22:33:44:55:66' } },
+    ];
+    expect(findAgentAsset(normalizeInventory({ serialNumber: 'NXKMDAL001512193C19501' }), storeAssets)).toMatchObject({ asset: { id: 'n-ana' }, matchField: 'serialNumber' });
+    expect(findAgentAsset(normalizeInventory({ internalId: 'SHL ANA NTB 5' }), storeAssets)).toMatchObject({ asset: { id: 'n-ana' }, matchField: 'internalId' });
+    expect(findAgentAsset(normalizeInventory({ hostname: 'SHL-ANA-NTB-009', deviceId: 'GUID-NEW-009' }), storeAssets)).toMatchObject({ asset: { id: 'n-model' }, matchField: 'hostname' });
+    expect(findAgentAsset(normalizeInventory({ deviceKey: 'dk_abc123456', network: [{ mac: 'AA:BB:CC:DD:EE:11', ip: '10.0.0.5' }] }), storeAssets)).toMatchObject({ asset: { id: 'n-key' }, matchField: 'deviceKey' });
+
+    // Se existe ativo real com patrimonio SHL-ANA-NTB-004 ainda sem agente E uma duplicata antiga com deviceKey/serial,
+    // prioriza o ativo real em vez de alimentar a duplicata.
+    const dupVsReal = [
+      { id: 'dup-cpu', internalId: 'SHL-BEL-CPU-002', serialNumber: 'PE0BBS2X', agent: { deviceKey: 'dk-004', deviceId: 'guid-004' } },
+      { id: 'real-004', internalId: 'SHL-ANA-NTB-004', serialNumber: '' },
+    ];
+    expect(
+      findAgentAsset(
+        normalizeInventory({
+          hostname: 'SHL-ANA-NTB-004',
+          deviceKey: 'dk-004',
+          deviceId: 'guid-004',
+          serialNumber: 'PE0BBS2X',
+        }),
+        dupVsReal
+      )
+    ).toMatchObject({ asset: { id: 'real-004' }, matchField: 'internalId' });
+
+    // Mesmo se o ativo real SHL-ANA-NTB-005 tiver a.agent obsoleto/cruzado (hostname SHL-ANA-NTB-004),
+    // prioriza o ativo real em vez da duplicata SHL-BEL-CPU-001.
+    const dupVsCrossed = [
+      { id: 'dup-cpu-1', internalId: 'SHL-BEL-CPU-001', serialNumber: 'NXKMDAL001512193C19501', agent: { deviceKey: 'dk-458', deviceId: 'guid-458', hostname: 'SHL-ANA-NTB-005' } },
+      { id: 'real-005', internalId: 'SHL-ANA-NTB-005', serialNumber: '', agent: { hostname: 'SHL-ANA-NTB-004' } },
+    ];
+    expect(
+      findAgentAsset(
+        normalizeInventory({
+          hostname: 'SHL-ANA-NTB-005',
+          deviceKey: 'dk-458',
+          deviceId: 'guid-458',
+          serialNumber: 'NXKMDAL001512193C19501',
+        }),
+        dupVsCrossed
+      )
+    ).toMatchObject({ asset: { id: 'real-005' }, matchField: 'internalId' });
   });
 });
 
@@ -258,14 +336,15 @@ describe('licencas e frota', () => {
   });
 
   it('compara versoes do agente e detecta desatualizados para atualizacao OTA', () => {
-    expect(AGENT_VERSION).toBe('3.3.0');
-    expect(compareAgentVersion('3.1.0', '3.3.0')).toBe(-1);
-    expect(compareAgentVersion('3.2.0', '3.3.0')).toBe(-1);
-    expect(compareAgentVersion('3.3.0', '3.3.0')).toBe(0);
-    expect(compareAgentVersion('v3.4.0', '3.3.0')).toBe(1);
+    expect(AGENT_VERSION).toBe('3.9.0');
+    expect(compareAgentVersion('3.1.0', '3.5.0')).toBe(-1);
+    expect(compareAgentVersion('3.4.0', '3.5.0')).toBe(-1);
+    expect(compareAgentVersion('3.5.0', '3.5.0')).toBe(0);
+    expect(compareAgentVersion('v3.9.0', '3.8.0')).toBe(1);
     expect(isAgentOutdated('3.1.0')).toBe(true);
-    expect(isAgentOutdated('3.2.0')).toBe(true);
-    expect(isAgentOutdated('3.3.0')).toBe(false);
+    expect(isAgentOutdated('3.4.0')).toBe(true);
+    expect(isAgentOutdated('3.8.0')).toBe(true);
+    expect(isAgentOutdated('3.9.0')).toBe(false);
     expect(isAgentOutdated('')).toBe(true);
   });
 });

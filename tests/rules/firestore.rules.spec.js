@@ -77,6 +77,7 @@ beforeEach(async () => {
       ['tenantSecrets/susp', { agentToken: 'tok-susp' }],
       ['tenantInternal/acme', { notes: 'cliente estrategico' }],
       ['assets/a1', { tenantId: 'acme', model: 'Notebook' }],
+      ['assets/aNoInv', { tenantId: 'acme', model: 'Notebook sem coleta' }],
       ['assets/b1', { tenantId: 'beta', model: 'Desktop' }],
       ['assets/s1', { tenantId: 'susp', model: 'Impressora' }],
       ['agentInbox/in1', { tenantId: 'acme', status: 'pending', agentToken: 'tok-acme' }],
@@ -291,11 +292,15 @@ describe('suspensao e isolamento', () => {
 
 // -----------------------------------------------------------------------------
 describe('empresa, configuracoes e segredos', () => {
-  it('owner renomeia a empresa, mas nao troca plano, status ou limites', async () => {
+  it('owner renomeia a empresa e personaliza contrato, mas nao altera status, ownerUid ou chaves extras; admin nao edita tenant', async () => {
     const db = as('owner1');
     await assertSucceeds(updateDoc(doc(db, 'tenants', 'acme'), { companyName: 'ACME S.A.' }));
-    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { plan: 'enterprise' }));
-    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { status: 'active', overrides: { maxAssets: 1 } }));
+    await assertSucceeds(updateDoc(doc(db, 'tenants', 'acme'), { plan: 'custom', overrides: { maxAssets: 250 } }));
+    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { status: 'suspended' }));
+    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { ownerUid: 'admin1' }));
+    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { id: 'outro' }));
+    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { billingBypass: true }));
+    await assertFails(updateDoc(doc(as('admin1'), 'tenants', 'acme'), { plan: 'enterprise' }));
   });
 
   it('master altera plano e ajustes da empresa', async () => {
@@ -546,7 +551,7 @@ describe('agente: comandos e acesso remoto (agentControl)', () => {
       tenantId: 'acme',
       deviceKey: 'dev01',
       updatedAt: serverTimestamp(),
-      pendingCommand: { id, type: 'powershell', command: 'ipconfig', requestedByUid: by, issuedAt: serverTimestamp(), ...cmd },
+      pendingCommand: { id, type: 'msgbox', command: 'Reinicie ao final do dia', requestedByUid: by, issuedAt: serverTimestamp(), ...cmd },
     }, { merge: true });
     return batch.commit();
   };
@@ -588,6 +593,42 @@ describe('agente: comandos e acesso remoto (agentControl)', () => {
     await assertFails(sendCommand('op1'));
     await assertFails(sendCommand('betaOwner'));
     await assertFails(sendCommand('master'));
+  });
+
+  it('codigo como SYSTEM (PowerShell, atualizacao, winget) so owner/admin envia', async () => {
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-ps-m', type: 'powershell', command: 'ipconfig' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-up-m', type: 'update_agent', command: '{}' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-wg-m', type: 'install_winget', command: 'Google.Chrome' } }));
+    await assertSucceeds(sendCommand('admin1', { cmd: { id: 'cmd-ps-a', type: 'powershell', command: 'ipconfig' } }));
+  });
+
+  it('tipo desconhecido ou fora da lista da politica da empresa nao passa', async () => {
+    await assertFails(sendCommand('admin1', { cmd: { id: 'cmd-x', type: 'download_and_run' } }));
+    await seedPolicy({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 120, allowedCommands: ['lock_screen', 'force_inventory'] });
+    await assertFails(sendCommand('admin1', { cmd: { id: 'cmd-ps-pol', type: 'powershell', command: 'ipconfig' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-msg-pol', type: 'msgbox' } }));
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-lock-pol', type: 'lock_screen', command: '' } }));
+  });
+
+  it('gestor envia wake_lan e wake_display sob politica padrao; operador e outra empresa nao', async () => {
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-wol-m', type: 'wake_lan', command: '{"macs":["AA:BB:CC:DD:EE:FF"]}' } }));
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-wd-m', type: 'wake_display', command: '{"holdMinutes":15}' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-wol-noaudit', type: 'wake_lan', command: '{}' }, audit: false }));
+    await assertFails(sendCommand('op1', { cmd: { id: 'cmd-wol-op', type: 'wake_lan', command: '{}' } }));
+    await assertFails(sendCommand('op1', { cmd: { id: 'cmd-wd-op', type: 'wake_display', command: '{}' } }));
+    await assertFails(sendCommand('betaOwner', { cmd: { id: 'cmd-wol-beta', type: 'wake_lan', command: '{}' } }));
+    await assertFails(sendCommand('betaOwner', { cmd: { id: 'cmd-wd-beta', type: 'wake_display', command: '{}' } }));
+  });
+
+  it('wake_lan e wake_display sao bloqueados quando excluidos de allowedCommands', async () => {
+    await seedPolicy({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 120, allowedCommands: ['lock_screen', 'force_inventory'] });
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-wol-blocked', type: 'wake_lan', command: '{}' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-wd-blocked', type: 'wake_display', command: '{}' } }));
+    await assertFails(sendCommand('admin1', { cmd: { id: 'cmd-wol-blocked-a', type: 'wake_lan', command: '{}' } }));
+    await assertFails(sendCommand('admin1', { cmd: { id: 'cmd-wd-blocked-a', type: 'wake_display', command: '{}' } }));
+    await seedPolicy({ remoteAccess: 'consent', commandsEnabled: true, heartbeatSeconds: 120, allowedCommands: ['wake_lan', 'wake_display'] });
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-wol-ok', type: 'wake_lan', command: '{}' } }));
+    await assertSucceeds(sendCommand('manager1', { cmd: { id: 'cmd-wd-ok', type: 'wake_display', command: '{}' } }));
   });
 
   it('sessao com consentimento e o padrao; sem supervisao so se a empresa liberar', async () => {
@@ -651,6 +692,49 @@ describe('agente: politica e trilha de acessos', () => {
     await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', heartbeatSeconds: 5 })));
   });
 
+  it('lista de comandos permitidos: so tipos conhecidos', async () => {
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: ['msgbox', 'lock_screen'] })));
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: [] })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: ['msgbox', 'download_and_run'] })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: 'msgbox' })));
+  });
+
+  it('admin e owner gravam keepAwakeOnAc booleano e todos os 12 comandos permitidos; nao-booleano falha', async () => {
+    const all12 = [
+      'powershell', 'kill_process', 'msgbox', 'lock_screen', 'restart', 'shutdown',
+      'force_inventory', 'install_winget', 'uninstall_software', 'update_agent',
+      'wake_lan', 'wake_display',
+    ];
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: true, allowedCommands: all12 })));
+    await assertSucceeds(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', keepAwakeOnAc: false, allowedCommands: all12 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: 'yes', allowedCommands: all12 })));
+    await assertFails(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', keepAwakeOnAc: 1, allowedCommands: all12 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: null, allowedCommands: all12 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: [...all12, 'wake_lan'] })));
+  });
+
+  it('admin e owner gravam accessRestrictions validas; tipos fora da faixa ou chaves extras falham', async () => {
+    const validRestrictions = {
+      enabled: true,
+      blockedDomains: ['instagram.com', 'tiktok.com'],
+      downloadRestriction: 2,
+      blockUserDirExecutables: true,
+      blockExtensions: true,
+      disableDnsOverHttps: true,
+      blockedProcesses: ['utorrent.exe'],
+    };
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', accessRestrictions: validRestrictions })));
+    await assertSucceeds(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', accessRestrictions: { ...validRestrictions, enabled: false, downloadRestriction: 0 } })));
+    await assertFails(setDoc(doc(as('manager1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'manager1', accessRestrictions: validRestrictions })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', accessRestrictions: { ...validRestrictions, downloadRestriction: 5 } })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', accessRestrictions: { ...validRestrictions, enabled: 'sim' } })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', accessRestrictions: { ...validRestrictions, extraField: true } })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({
+      updatedByUid: 'admin1',
+      accessRestrictions: { ...validRestrictions, blockedDomains: Array.from({ length: 101 }, (_, i) => `site${i}.com`) },
+    })));
+  });
+
   it('maquinas da empresa leem a politica; de outra empresa nao', async () => {
     await seedPolicy(policy({ updatedByUid: 'admin1' }));
     await seedEnrollment('agentA');
@@ -676,13 +760,19 @@ describe('agente: politica e trilha de acessos', () => {
 
 // -----------------------------------------------------------------------------
 describe('inventario das maquinas e trilha de auditoria', () => {
-  it('inventario: empresa le, operador grava, outra empresa nao', async () => {
+  it('inventario: empresa le, operador grava, outra empresa nao (inclusive doc ainda inexistente)', async () => {
     await assertSucceeds(getDoc(doc(as('viewer1'), 'assetInventory', 'a1')));
+    // Ativo da propria empresa ainda sem inventario coletado nao deve dar PERMISSION_DENIED
+    await assertSucceeds(getDoc(doc(as('viewer1'), 'assetInventory', 'aNoInv')));
+    await assertFails(getDoc(doc(as('betaOwner'), 'assetInventory', 'aNoInv')));
     await assertSucceeds(setDoc(doc(as('op1'), 'assetInventory', 'a2'), { tenantId: 'acme', assetId: 'a2', inventory: {} }));
     await assertFails(setDoc(doc(as('op1'), 'assetInventory', 'a3'), { tenantId: 'acme', assetId: 'outro', inventory: {} }));
     await assertFails(getDoc(doc(as('betaOwner'), 'assetInventory', 'a1')));
     await assertFails(getDoc(doc(as('master'), 'assetInventory', 'a1')));
     await assertFails(setDoc(doc(as('viewer1'), 'assetInventory', 'a4'), { tenantId: 'acme', assetId: 'a4', inventory: {} }));
+    // Gestor tambem pode reservar/atualizar fila agentInbox (nao apenas owner/admin)
+    await assertSucceeds(updateDoc(doc(as('manager1'), 'agentInbox', 'in1'), { status: 'processing', tenantId: 'acme' }));
+    await assertFails(updateDoc(doc(as('op1'), 'agentInbox', 'in1'), { status: 'processing', tenantId: 'acme' }));
   });
 
   it('relatorio de auditoria: operador registra, ninguem reescreve, gestor exclui', async () => {
