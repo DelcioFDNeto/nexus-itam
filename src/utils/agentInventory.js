@@ -8,7 +8,7 @@
 // seguranca, e sugestoes de local (pela rede) e responsavel (pelo login).
 // -----------------------------------------------------------------------------
 
-export const AGENT_VERSION = '3.8.0';
+export const AGENT_VERSION = '3.9.0';
 
 /**
  * Compara duas versoes semver (ex.: '3.1.0' vs '3.2.0').
@@ -101,6 +101,30 @@ export const hostnameAssetTag = (hostname) => {
 
 const sameId = (a, b) => isUsableId(a) && isUsableId(b) && text(a).toUpperCase().replace(/\s+/g, '') === text(b).toUpperCase().replace(/\s+/g, '');
 
+const compactAlphaNum = (v) => text(v).toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+const sameSerial = (a, b) => isUsableId(a) && isUsableId(b) && compactAlphaNum(a) === compactAlphaNum(b);
+
+const normalizeAssetTag = (v) => {
+  const parts = text(v).toUpperCase().split(/[\s_-]+/).filter(Boolean);
+  if (!parts.length) return '';
+  const last = parts[parts.length - 1];
+  if (/^\d+$/.test(last)) parts[parts.length - 1] = String(Number(last));
+  return parts.join('-');
+};
+
+const sameCode = (a, b) => {
+  if (!text(a) || !text(b)) return false;
+  if (sameId(a, b)) return true;
+  const na = normalizeAssetTag(a);
+  const nb = normalizeAssetTag(b);
+  return Boolean(na && nb && na === nb);
+};
+
+const isGenericWindowsHostname = (name) =>
+  /^(desktop|laptop|win|pc|workstation|user|admin|nb|notebook)[-_]?[a-z0-9]{0,10}$/i.test(text(name)) &&
+  !hostnameAssetTag(name);
+
 // -----------------------------------------------------------------------------
 // Tipo do equipamento
 // -----------------------------------------------------------------------------
@@ -112,9 +136,9 @@ const SERVER_CHASSIS = new Set([17, 23, 28]);
 export const inferAssetType = (payload = {}) => {
   const hardware = payload.hardware || {};
   const explicit = text(payload.type || payload.assetType || payload.tipo || hardware.asset_type);
-  if (explicit) return explicit;
+  if (explicit && fold(explicit) !== 'computador') return explicit;
 
-  const os = fold(payload.os?.name || payload.sistema_operacional);
+  const os = fold(payload.os?.name || payload.sistema_operacional || payload.os_caption);
   if (os.includes('server')) return 'Servidor';
 
   const pcSystemType = Number(hardware.pc_system_type ?? payload.pc_system_type);
@@ -130,10 +154,21 @@ export const inferAssetType = (payload = {}) => {
   if (chassis.some((c) => DESKTOP_CHASSIS.has(c))) return 'Computador';
   if (pcSystemType === 1 || pcSystemType === 3) return 'Computador';
 
-  const hint = fold([payload.hostname, hardware.modelo_sistema, hardware.model, hardware.modelo_placa, hardware.fabricante].join(' '));
+  const hint = fold([
+    payload.hostname,
+    payload.internalId,
+    hardware.modelo_sistema,
+    hardware.model,
+    payload.model,
+    hardware.modelo_placa,
+    hardware.fabricante,
+    payload.manufacturer,
+  ].join(' '));
   if (/server|poweredge|proliant/.test(hint)) return 'Servidor';
-  if (/notebook|laptop|latitude|thinkpad|vostro 14|ideapad|macbook|elitebook|probook/.test(hint)) return 'Notebook';
-  return 'Computador';
+  if (/(?:^|[-_\s])ntb(?:[-_\s]|$)|notebook|laptop|latitude|thinkpad|vostro|ideapad|macbook|elitebook|probook|aspire|vivobook|zenbook|vision\s*r|inspiron\s*1[3456]|travelmate|extensa|swift|legion|yoga|book\s*pro/.test(hint)) {
+    return 'Notebook';
+  }
+  return explicit || 'Computador';
 };
 
 // -----------------------------------------------------------------------------
@@ -212,11 +247,12 @@ export const normalizeInventory = (payload = {}) => {
 
   return {
     agentVersion: text(payload.agentVersion || payload.agent_version) || '1.x',
+    deviceKey: text(payload.deviceKey || payload.device_key),
     deviceId: firstUsable(payload.deviceId, payload.device_id),
     smbiosUuid: firstUsable(payload.smbiosUuid, hw.smbios_uuid, hw.uuid),
     hostname: text(payload.hostname || payload.computerName || payload.computer_name),
     domain: text(payload.domain || os.domain),
-    loggedUser: cleanLogin(payload.loggedUser || payload.usuario_logado || payload.user),
+    loggedUser: cleanLogin(payload.loggedUser || payload.logged_user || payload.usuario_logado || payload.user),
     collectedAt: toIso(payload.collectedAt || payload.data_coleta) || new Date().toISOString(),
     // Patrimonio informado de proposito (etiqueta gravada na BIOS ou campo do JSON).
     explicitInternalId: firstUsable(payload.internalId, payload.internal_id, payload.patrimonio),
@@ -225,22 +261,22 @@ export const normalizeInventory = (payload = {}) => {
     serialNumber,
     type: inferAssetType(payload),
     os: {
-      name: text(os.name || payload.sistema_operacional),
+      name: text(os.name || payload.sistema_operacional || payload.os_caption),
       version: text(os.version),
-      build: text(os.build),
-      arch: text(os.arch),
+      build: text(os.build || payload.os_build),
+      arch: text(os.arch || payload.os_arch),
       installDate: toIso(os.installDate),
       lastBoot: toIso(os.lastBoot),
     },
     hardware: {
-      manufacturer: text(hw.manufacturer || hw.fabricante),
-      model: text(hw.model || hw.modelo_sistema),
-      board: text(hw.board || hw.modelo_placa),
-      processor: text(hw.processor || hw.processador),
-      cores: num(hw.cores),
-      ramGb: round(num(hw.ramGb ?? hw.ram_gb)),
-      gpu: text(hw.gpu),
-      biosVersion: text(hw.biosVersion || hw.bios_version),
+      manufacturer: text(hw.manufacturer || hw.fabricante || payload.manufacturer),
+      model: text(hw.model || hw.modelo_sistema || payload.model),
+      board: text(hw.board || hw.modelo_placa || payload.board),
+      processor: text(hw.processor || hw.processador || payload.processor),
+      cores: num(hw.cores ?? payload.cpu_cores),
+      ramGb: round(num(hw.ramGb ?? hw.ram_gb ?? payload.ram_total_gb)),
+      gpu: text(hw.gpu || payload.gpu),
+      biosVersion: text(hw.biosVersion || hw.bios_version || payload.bios_version),
     },
     disks: (payload.disks || []).map((d) => ({ model: text(d.model), sizeGb: round(num(d.sizeGb), 0), serial: text(d.serial), media: text(d.media) })).filter((d) => d.model || d.serial),
     storageText: text(hw.storage || hw.discos || payload.storage),
@@ -278,21 +314,28 @@ export const normalizeInventory = (payload = {}) => {
  * @returns {{ asset: object, matchField: string } | null}
  */
 export const findAgentAsset = (inventory, assets = []) => {
+  const serialConflict = (asset) =>
+    isUsableId(asset.serialNumber) && isUsableId(inventory.serialNumber) && !sameSerial(asset.serialNumber, inventory.serialNumber);
   const conflicts = (asset) =>
-    (isUsableId(asset.serialNumber) && isUsableId(inventory.serialNumber) && !sameId(asset.serialNumber, inventory.serialNumber)) ||
+    serialConflict(asset) ||
     (text(asset.agent?.mac) && inventory.mac && !isUsableId(inventory.serialNumber) && text(asset.agent.mac).toUpperCase() !== inventory.mac);
 
+  // deviceKey inclui MachineGuid + serial + SMBIOS UUID da placa: sobrevive a troca de Wi-Fi/Cabo.
+  if (text(inventory.deviceKey)) {
+    const asset = assets.find((a) => text(a.agent?.deviceKey) && text(a.agent.deviceKey).toLowerCase() === text(inventory.deviceKey).toLowerCase() && !serialConflict(a));
+    if (asset) return { asset, matchField: 'deviceKey' };
+  }
   if (isUsableId(inventory.deviceId)) {
     const asset = assets.find((a) => sameId(a.agent?.deviceId, inventory.deviceId) && !conflicts(a));
     if (asset) return { asset, matchField: 'deviceId' };
   }
   for (const tag of [inventory.explicitInternalId, inventory.assetTag]) {
     if (!isUsableId(tag)) continue;
-    const asset = assets.find((a) => sameId(a.internalId, tag));
+    const asset = assets.find((a) => sameCode(a.internalId, tag));
     if (asset) return { asset, matchField: 'internalId' };
   }
   if (isUsableId(inventory.serialNumber)) {
-    const asset = assets.find((a) => sameId(a.serialNumber, inventory.serialNumber));
+    const asset = assets.find((a) => sameSerial(a.serialNumber, inventory.serialNumber));
     if (asset) return { asset, matchField: 'serialNumber' };
   }
   // Correspondencias fracas (nome): uma maquina substituta costuma herdar o
@@ -300,8 +343,14 @@ export const findAgentAsset = (inventory, assets = []) => {
   const weakConflict = (asset) =>
     conflicts(asset) || (isUsableId(asset.agent?.deviceId) && isUsableId(inventory.deviceId) && !sameId(asset.agent.deviceId, inventory.deviceId));
   if (inventory.hostnameTag) {
-    const asset = assets.find((a) => sameId(a.internalId, inventory.hostnameTag) && !weakConflict(a));
+    const asset = assets.find((a) => sameCode(a.internalId, inventory.hostnameTag) && !weakConflict(a));
     if (asset) return { asset, matchField: 'hostname' };
+    const byModelTag = assets.find((a) => sameCode(a.model, inventory.hostnameTag) && !weakConflict(a));
+    if (byModelTag) return { asset: byModelTag, matchField: 'hostname' };
+  }
+  if (inventory.hostname && !isGenericWindowsHostname(inventory.hostname)) {
+    const byInternal = assets.find((a) => sameCode(a.internalId, inventory.hostname) && !weakConflict(a));
+    if (byInternal) return { asset: byInternal, matchField: 'hostname' };
   }
   if (inventory.hostname && inventory.mac) {
     const asset = assets.find((a) => fold(a.agent?.hostname) === fold(inventory.hostname) && text(a.agent?.mac).toUpperCase() === inventory.mac && !weakConflict(a));

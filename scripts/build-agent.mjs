@@ -145,6 +145,7 @@ try {
   const collectorPath = join(work, 'NexusAgent.ps1');
   writeFileSync(collectorPath, `\uFEFF${crlf(collector)}`);
   sign(collectorPath);
+  writeFileSync(join(sharedAssetsDir, 'NexusAgent.ps1'), readFileSync(collectorPath));
   writeFileSync(join(work, 'LEIA-ME.txt'), crlf(`Nexus ITAM - Agente Windows ${agentVersion}
 
 1. Extraia esta pasta e coloque nela o config.json baixado no painel
@@ -161,7 +162,8 @@ Seguranca: cada comando, acesso remoto e atualizacao fica registrado no
 Visualizador de Eventos (Logs do Windows > Aplicativo, origem "Nexus ITAM Agent").
 A TI pode travar recursos localmente por GPO em
 HKLM\\SOFTWARE\\Policies\\NexusITAM (DisableRemoteCommands, DisableRemoteShell,
-DisableRemoteAccess, RequireConsent, DisableAgentUpdate, DisableKeepAwake).
+DisableRemoteAccess, RequireConsent, DisableAgentUpdate, DisableKeepAwake,
+DisableAccessControl).
 
 Para remover: NexusAgent.exe --uninstall (como administrador) ou o script
 "Desinstalar" do painel.

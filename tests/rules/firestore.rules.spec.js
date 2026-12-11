@@ -708,6 +708,28 @@ describe('agente: politica e trilha de acessos', () => {
     await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: [...all12, 'wake_lan'] })));
   });
 
+  it('admin e owner gravam accessRestrictions validas; tipos fora da faixa ou chaves extras falham', async () => {
+    const validRestrictions = {
+      enabled: true,
+      blockedDomains: ['instagram.com', 'tiktok.com'],
+      downloadRestriction: 2,
+      blockUserDirExecutables: true,
+      blockExtensions: true,
+      disableDnsOverHttps: true,
+      blockedProcesses: ['utorrent.exe'],
+    };
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', accessRestrictions: validRestrictions })));
+    await assertSucceeds(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', accessRestrictions: { ...validRestrictions, enabled: false, downloadRestriction: 0 } })));
+    await assertFails(setDoc(doc(as('manager1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'manager1', accessRestrictions: validRestrictions })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', accessRestrictions: { ...validRestrictions, downloadRestriction: 5 } })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', accessRestrictions: { ...validRestrictions, enabled: 'sim' } })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', accessRestrictions: { ...validRestrictions, extraField: true } })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({
+      updatedByUid: 'admin1',
+      accessRestrictions: { ...validRestrictions, blockedDomains: Array.from({ length: 101 }, (_, i) => `site${i}.com`) },
+    })));
+  });
+
   it('maquinas da empresa leem a politica; de outra empresa nao', async () => {
     await seedPolicy(policy({ updatedByUid: 'admin1' }));
     await seedEnrollment('agentA');

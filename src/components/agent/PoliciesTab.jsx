@@ -1,6 +1,6 @@
 // src/components/agent/PoliciesTab.jsx
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle, Copy, Eye, EyeOff, History, MonitorSmartphone, RefreshCcw, ShieldCheck, Tag, Zap } from 'lucide-react';
+import { AlertTriangle, CheckCircle, Copy, Eye, EyeOff, Globe, History, MonitorSmartphone, Plus, RefreshCcw, ShieldCheck, Tag, Zap } from 'lucide-react';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { toast } from 'sonner';
 import { db } from '../../services/firebase';
@@ -12,12 +12,16 @@ import { invalidateTenantSettings } from '../../hooks/useTenantSettings';
 import { useConfirm } from '../ConfirmDialog';
 import { DEFAULT_AGENT_POLICY, resolveAgentPolicy } from '../../utils/agentInventory';
 import {
+  ACCESS_RESTRICTION_PRESETS,
   ALL_REMOTE_COMMANDS,
   AUDIT_ACTION_LABELS,
+  DOWNLOAD_RESTRICTION_LEVELS,
   REMOTE_ACCESS_MODES,
   isHighRiskCommand,
   listAgentAudit,
   resolveRuntimePolicy,
+  sanitizeBlockedDomains,
+  sanitizeBlockedProcesses,
   saveRuntimePolicy,
 } from '../../services/rmmService';
 
@@ -72,6 +76,8 @@ const PoliciesTab = ({ tenantId, currentUser, agentToken, onTokenChange }) => {
   const [naming, setNaming] = useState(DEFAULT_AGENT_NAMING);
   const [policy, setPolicy] = useState({ ...DEFAULT_AGENT_POLICY, blockedSoftware: '', requiredSoftware: '' });
   const [runtime, setRuntime] = useState(resolveRuntimePolicy({}));
+  const [blockedDomainsText, setBlockedDomainsText] = useState('');
+  const [blockedProcessesText, setBlockedProcessesText] = useState('');
   const [audit, setAudit] = useState([]);
   const [auditLoading, setAuditLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
@@ -114,7 +120,10 @@ const PoliciesTab = ({ tenantId, currentUser, agentToken, onTokenChange }) => {
     getDoc(doc(db, 'agentPolicies', tenantId))
       .then((snap) => {
         if (!isMountedRef.current || settingsSeq !== settingsReqSeqRef.current) return;
-        setRuntime(resolveRuntimePolicy(snap.exists() ? snap.data() : {}));
+        const resolvedRuntime = resolveRuntimePolicy(snap.exists() ? snap.data() : {});
+        setRuntime(resolvedRuntime);
+        setBlockedDomainsText(toLines(resolvedRuntime.accessRestrictions?.blockedDomains));
+        setBlockedProcessesText(toLines(resolvedRuntime.accessRestrictions?.blockedProcesses));
       })
       .catch(() => {});
 
@@ -179,7 +188,20 @@ const PoliciesTab = ({ tenantId, currentUser, agentToken, onTokenChange }) => {
           requireEncryption: Boolean(policy.requireEncryption),
         },
       }, { merge: true });
-      await saveRuntimePolicy(tenantId, runtime, currentUser);
+      const cleanDomains = sanitizeBlockedDomains(blockedDomainsText);
+      const cleanProcesses = sanitizeBlockedProcesses(blockedProcessesText);
+      const nextRuntime = {
+        ...runtime,
+        accessRestrictions: {
+          ...runtime.accessRestrictions,
+          blockedDomains: cleanDomains,
+          blockedProcesses: cleanProcesses,
+        },
+      };
+      await saveRuntimePolicy(tenantId, nextRuntime, currentUser);
+      setRuntime(nextRuntime);
+      setBlockedDomainsText(toLines(cleanDomains));
+      setBlockedProcessesText(toLines(cleanProcesses));
       invalidateTenantSettings(tenantId);
       toast.success('Configurações do agente salvas. Valem a partir da próxima coleta de cada máquina.');
     } catch (error) {
@@ -222,6 +244,21 @@ const PoliciesTab = ({ tenantId, currentUser, agentToken, onTokenChange }) => {
   };
 
   const setP = (key) => (e) => setPolicy((prev) => ({ ...prev, [key]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }));
+
+  const access = runtime.accessRestrictions || {};
+  const setAccess = (patch) =>
+    setRuntime((prev) => ({
+      ...prev,
+      accessRestrictions: { ...(prev.accessRestrictions || {}), ...patch },
+    }));
+
+  const applyDomainPreset = (presetDomains) => {
+    const merged = sanitizeBlockedDomains([...fromLines(blockedDomainsText), ...presetDomains]);
+    setBlockedDomainsText(toLines(merged));
+  };
+
+  const sanitizedDomainsCount = sanitizeBlockedDomains(blockedDomainsText).length;
+  const sanitizedProcessesCount = sanitizeBlockedProcesses(blockedProcessesText).length;
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
@@ -438,6 +475,181 @@ const PoliciesTab = ({ tenantId, currentUser, agentToken, onTokenChange }) => {
           <p className="text-xs text-gray-500 dark:text-zinc-400">
             A TI também pode travar recursos direto na máquina (GPO/Intune em <span className="font-mono">HKLM\SOFTWARE\Policies\NexusITAM</span>); a trava local vale mesmo que esta política libere.
           </p>
+        </fieldset>
+      </section>
+
+      <section className={`${card} xl:col-span-2`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-black text-gray-900 dark:text-[#fafafa] flex items-center gap-2">
+            <Globe size={18} className="text-brand-aa" aria-hidden="true" /> Restrições de navegação, downloads e aplicativos
+          </h2>
+          <span className="rounded-md bg-slate-100 dark:bg-zinc-800 px-2 py-0.5 text-[11px] font-black uppercase tracking-wider text-gray-600 dark:text-zinc-300">
+            Agente Windows v3.9+
+          </span>
+        </div>
+        <p className="text-xs text-gray-500 dark:text-zinc-400">
+          O serviço do agente aplica bloqueio nativo de sites (Chrome, Edge, Firefox e arquivo hosts), restrição de downloads, bloqueio de executáveis em pastas do usuário e encerramento de processos não autorizados. Ao desativar ou desinstalar o agente, todas as regras são removidas automaticamente.
+        </p>
+
+        <label htmlFor="agent-access-enabled" className="min-h-[44px] flex items-start gap-2.5 text-sm font-bold text-gray-800 dark:text-[#fafafa] cursor-pointer">
+          <input
+            id="agent-access-enabled"
+            name="accessRestrictionsEnabled"
+            type="checkbox"
+            checked={Boolean(access.enabled)}
+            onChange={(e) => setAccess({ enabled: e.target.checked })}
+            className="h-5 w-5 mt-0.5 accent-[var(--color-brand)] rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+            disabled={!loaded}
+          />
+          <span>
+            Ativar restrições de sites, downloads e aplicativos nas máquinas
+            <span className="block text-xs font-normal text-gray-500 dark:text-zinc-400">
+              Sincronizado automaticamente em até 5 minutos nas máquinas online. Domínios do Nexus ITAM, Firebase e processos críticos do Windows são protegidos contra bloqueio acidental.
+            </span>
+          </span>
+        </label>
+
+        <fieldset disabled={!loaded || !access.enabled} className="space-y-4 disabled:opacity-60">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="agent-blocked-domains" className={`${label} mb-0`}>
+                Sites e redes sociais bloqueados (um domínio por linha)
+              </label>
+              <span className="text-xs font-bold tabular-nums text-gray-500 dark:text-zinc-400">
+                {sanitizedDomainsCount}/100 domínios válidos
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {Object.entries(ACCESS_RESTRICTION_PRESETS).map(([key, preset]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => applyDomainPreset(preset.domains)}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-gray-200 dark:border-zinc-700 bg-slate-50 dark:bg-[#18181b] hover:border-brand text-xs font-bold text-gray-700 dark:text-zinc-200 flex items-center gap-1 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                >
+                  <Plus size={13} aria-hidden="true" /> {preset.label}
+                </button>
+              ))}
+              {blockedDomainsText.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setBlockedDomainsText('')}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-gray-200 dark:border-zinc-700 text-xs font-bold text-gray-500 dark:text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                >
+                  Limpar lista
+                </button>
+              )}
+            </div>
+            <textarea
+              id="agent-blocked-domains"
+              name="blockedDomains"
+              rows={4}
+              value={blockedDomainsText}
+              onChange={(e) => setBlockedDomainsText(e.target.value)}
+              placeholder={'instagram.com\nfacebook.com\ntiktok.com\nx.com'}
+              className={`${field} font-mono`}
+            />
+            <p className="text-xs text-gray-500 dark:text-zinc-400">
+              Bloqueia automaticamente o domínio principal e subdomínios (ex.: <span className="font-mono">instagram.com</span> bloqueia <span className="font-mono">www.instagram.com</span> e <span className="font-mono">m.instagram.com</span>).
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+            <div>
+              <label htmlFor="agent-download-restriction" className={label}>
+                Restrição de downloads nos navegadores (Chrome / Edge)
+              </label>
+              <select
+                id="agent-download-restriction"
+                name="downloadRestriction"
+                value={Number(access.downloadRestriction || 0)}
+                onChange={(e) => setAccess({ downloadRestriction: Number(e.target.value) })}
+                className={field}
+              >
+                {Object.entries(DOWNLOAD_RESTRICTION_LEVELS).map(([level, text]) => (
+                  <option key={level} value={level}>
+                    {text}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-xs text-gray-500 dark:text-zinc-400">
+                No nível 2, PDFs e planilhas continuam funcionando enquanto executáveis e instaladores não confiáveis são barrados.
+              </p>
+            </div>
+
+            <div className="space-y-2.5 pt-1">
+              <label htmlFor="agent-block-user-exe" className="min-h-[40px] flex items-start gap-2.5 text-sm font-bold text-gray-700 dark:text-[#fafafa] cursor-pointer">
+                <input
+                  id="agent-block-user-exe"
+                  type="checkbox"
+                  checked={Boolean(access.blockUserDirExecutables)}
+                  onChange={(e) => setAccess({ blockUserDirExecutables: e.target.checked })}
+                  className="h-5 w-5 mt-0.5 accent-[var(--color-brand)] rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                />
+                <span>
+                  Bloquear execução de .exe/.msi em Downloads, Desktop e Temp
+                  <span className="block text-xs font-normal text-gray-500 dark:text-zinc-400">
+                    Aplica via SRP apenas para usuários padrão do Windows; contas de administrador e o Nexus Agent permanecem liberados.
+                  </span>
+                </span>
+              </label>
+
+              <label htmlFor="agent-block-extensions" className="min-h-[40px] flex items-start gap-2.5 text-sm font-bold text-gray-700 dark:text-[#fafafa] cursor-pointer">
+                <input
+                  id="agent-block-extensions"
+                  type="checkbox"
+                  checked={Boolean(access.blockExtensions)}
+                  onChange={(e) => setAccess({ blockExtensions: e.target.checked })}
+                  className="h-5 w-5 mt-0.5 accent-[var(--color-brand)] rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                />
+                <span>
+                  Bloquear instalação de extensões nos navegadores
+                  <span className="block text-xs font-normal text-gray-500 dark:text-zinc-400">
+                    Impede instalação de VPNs gratuitas e proxies para burlar bloqueios.
+                  </span>
+                </span>
+              </label>
+
+              <label htmlFor="agent-disable-doh" className="min-h-[40px] flex items-start gap-2.5 text-sm font-bold text-gray-700 dark:text-[#fafafa] cursor-pointer">
+                <input
+                  id="agent-disable-doh"
+                  type="checkbox"
+                  checked={Boolean(access.disableDnsOverHttps)}
+                  onChange={(e) => setAccess({ disableDnsOverHttps: e.target.checked })}
+                  className="h-5 w-5 mt-0.5 accent-[var(--color-brand)] rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                />
+                <span>
+                  Desativar DNS sobre HTTPS (DoH) nos navegadores
+                  <span className="block text-xs font-normal text-gray-500 dark:text-zinc-400">
+                    Garante que o bloqueio de sites respeite o arquivo hosts e o DNS corporativo.
+                  </span>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="agent-blocked-processes" className={`${label} mb-0`}>
+                Processos / aplicativos bloqueados em tempo real (opcional, um por linha)
+              </label>
+              <span className="text-xs font-bold tabular-nums text-gray-500 dark:text-zinc-400">
+                {sanitizedProcessesCount}/40 processos
+              </span>
+            </div>
+            <textarea
+              id="agent-blocked-processes"
+              name="blockedProcesses"
+              rows={3}
+              value={blockedProcessesText}
+              onChange={(e) => setBlockedProcessesText(e.target.value)}
+              placeholder={'utorrent.exe\nsteam.exe\nanydesk.exe'}
+              className={`${field} font-mono`}
+            />
+            <p className="text-xs text-gray-500 dark:text-zinc-400">
+              O serviço encerra esses executáveis automaticamente a cada 15 segundos e registra no Visualizador de Eventos. Para isentar máquinas específicas (ex.: TI ou diretoria), defina o valor DWORD <span className="font-mono">DisableAccessControl = 1</span> em <span className="font-mono">HKLM\SOFTWARE\Policies\NexusITAM</span>.
+            </p>
+          </div>
         </fieldset>
       </section>
 

@@ -80,7 +80,7 @@ describe('Pacote Pré-Configurado do Agente (/api/v1/agent/package)', () => {
     expect(okRes.status).toBe(200);
     const saved = await okRes.json();
     expect(saved.configured).toBe(true);
-    expect(saved.agentVersion).toBe('3.8.0');
+    expect(saved.agentVersion).toBe('3.9.0');
 
     const statusRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/agent-config/status`, {
       headers: { authorization: `Bearer ${colabToken}` },
@@ -106,6 +106,10 @@ describe('Pacote Pré-Configurado do Agente (/api/v1/agent/package)', () => {
     const exeBuf = extractZipTextEntry(zipBuf, 'NexusAgent.exe');
     expect(exeBuf).not.toBeNull();
     expect(exeBuf.length).toBeGreaterThan(30_000);
+
+    const ps1Buf = extractZipTextEntry(zipBuf, 'NexusAgent.ps1');
+    expect(ps1Buf).not.toBeNull();
+    expect(ps1Buf.toString('utf8')).toContain('Get-Inventory');
 
     const cfgRaw = extractZipTextEntry(zipBuf, 'config.json');
     expect(cfgRaw).not.toBeNull();

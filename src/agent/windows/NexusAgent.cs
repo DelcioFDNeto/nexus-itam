@@ -80,14 +80,14 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Nexus ITAM")]
 [assembly: AssemblyProduct("Nexus ITAM - NexusDesk & Vault Sync")]
 [assembly: AssemblyCopyright("Nexus ITAM")]
-[assembly: AssemblyVersion("3.8.0.0")]
-[assembly: AssemblyFileVersion("3.8.0.0")]
+[assembly: AssemblyVersion("3.9.0.0")]
+[assembly: AssemblyFileVersion("3.9.0.0")]
 
 namespace NexusITAM
 {
     internal static class AgentInfo
     {
-        public const string Version = "3.8.0";
+        public const string Version = "3.9.0";
         public const string DefaultRelayBase = "https://itam-api-164-152-195-199.sslip.io";
         public const string ServiceName = "NexusITAMAgent";
         public const string ServiceDisplayName = "Nexus ITAM Agent";
@@ -540,6 +540,7 @@ namespace NexusITAM
         public static bool RequireConsent { get { return Flag("RequireConsent"); } }
         public static bool DisableAgentUpdate { get { return Flag("DisableAgentUpdate"); } }
         public static bool DisableKeepAwake { get { return Flag("DisableKeepAwake"); } }
+        public static bool DisableAccessControl { get { return Flag("DisableAccessControl"); } }
 
         /// <summary>Resumo enviado no sinal de vida: o console mostra o que a maquina travou.</summary>
         public static Dictionary<string, object> Snapshot()
@@ -551,6 +552,7 @@ namespace NexusITAM
             s["requireConsent"] = RequireConsent;
             s["disableAgentUpdate"] = DisableAgentUpdate;
             s["disableKeepAwake"] = DisableKeepAwake;
+            s["disableAccessControl"] = DisableAccessControl;
             return s;
         }
     }
@@ -784,6 +786,9 @@ namespace NexusITAM
         public const int UpdateApplied = 1300;
         public const int UpdateRefused = 1301;
         public const int VaultRefused = 1400;
+        public const int AccessPolicyApplied = 1500;
+        public const int AccessPolicyRemoved = 1501;
+        public const int ProcessBlocked = 1502;
 
         /// <summary>Registra a origem (instalacao, como administrador).</summary>
         public static void EnsureSource()
@@ -1211,6 +1216,8 @@ namespace NexusITAM
         public int heartbeatSeconds = 30;
         public string remoteAccess = "consent";
         public bool keepAwakeOnAc;
+        public bool accessControlActive;
+        public int blockedDomainsCount;
         public string powerSource = "unknown";
         public string ipAddress = "";
         public string macAddress = "";
@@ -1229,6 +1236,8 @@ namespace NexusITAM
             c.heartbeatSeconds = heartbeatSeconds;
             c.remoteAccess = remoteAccess;
             c.keepAwakeOnAc = keepAwakeOnAc;
+            c.accessControlActive = accessControlActive;
+            c.blockedDomainsCount = blockedDomainsCount;
             c.powerSource = powerSource;
             c.ipAddress = ipAddress;
             c.macAddress = macAddress;
@@ -2039,12 +2048,57 @@ namespace NexusITAM
         }
     }
 
+    internal class AccessRestrictionsPolicy
+    {
+        public bool Enabled = false;
+        public List<string> BlockedDomains = new List<string>();
+        public int DownloadRestriction = 0; // 0=normal, 1=perigosos, 2=maliciosos/incomuns, 3=todos
+        public bool BlockUserDirExecutables = false;
+        public bool BlockExtensions = false;
+        public bool DisableDnsOverHttps = false;
+        public List<string> BlockedProcesses = new List<string>();
+
+        public static AccessRestrictionsPolicy From(Dictionary<string, object> fields)
+        {
+            AccessRestrictionsPolicy p = new AccessRestrictionsPolicy();
+            if (fields == null) return p;
+            p.Enabled = Json.Bool(fields, "enabled", false);
+            long dl = Json.Long(fields, "downloadRestriction", 0);
+            if (dl < 0) dl = 0;
+            if (dl > 3) dl = 3;
+            p.DownloadRestriction = (int)dl;
+            p.BlockUserDirExecutables = Json.Bool(fields, "blockUserDirExecutables", false);
+            p.BlockExtensions = Json.Bool(fields, "blockExtensions", false);
+            p.DisableDnsOverHttps = Json.Bool(fields, "disableDnsOverHttps", false);
+            object domains;
+            if (fields.TryGetValue("blockedDomains", out domains) && domains is List<object>)
+            {
+                foreach (object item in (List<object>)domains)
+                {
+                    string s = item as string;
+                    if (!string.IsNullOrEmpty(s)) p.BlockedDomains.Add(s.Trim());
+                }
+            }
+            object procs;
+            if (fields.TryGetValue("blockedProcesses", out procs) && procs is List<object>)
+            {
+                foreach (object item in (List<object>)procs)
+                {
+                    string s = item as string;
+                    if (!string.IsNullOrEmpty(s)) p.BlockedProcesses.Add(s.Trim());
+                }
+            }
+            return p;
+        }
+    }
+
     internal class AgentPolicy
     {
         public string RemoteAccess = "consent";
         public bool CommandsEnabled = true;
         public int HeartbeatSeconds = 30;
         public bool KeepAwakeOnAc = false;
+        public AccessRestrictionsPolicy AccessRestrictions = new AccessRestrictionsPolicy();
         /// <summary>Tipos de comando liberados pela empresa (null = todos, empresas anteriores a 3.6).</summary>
         public HashSet<string> AllowedCommands;
 
@@ -2062,6 +2116,7 @@ namespace NexusITAM
             p.CommandsEnabled = Json.Bool(fields, "commandsEnabled", true);
             p.HeartbeatSeconds = (int)Math.Max(30, Math.Min(900, Json.Long(fields, "heartbeatSeconds", 30)));
             p.KeepAwakeOnAc = Json.Bool(fields, "keepAwakeOnAc", false);
+            p.AccessRestrictions = AccessRestrictionsPolicy.From(Json.Map(fields, "accessRestrictions"));
             object allowed;
             if (fields.TryGetValue("allowedCommands", out allowed) && allowed is List<object>)
             {
@@ -2073,6 +2128,711 @@ namespace NexusITAM
                 }
             }
             return p;
+        }
+    }
+
+    /// <summary>
+    /// Aplica e reverte politicas nativas de controle de acesso no Windows (3.9+):
+    ///  - Bloqueio de sites/redes sociais (Chrome/Edge/Firefox via HKLM\SOFTWARE\Policies + hosts)
+    ///  - Restricao de downloads e extensoes nos navegadores
+    ///  - Bloqueio de executaveis em Downloads/Desktop/Temp para usuarios padrao (SRP PolicyScope=1)
+    ///  - Encerramento automatico de processos bloqueados
+    /// Auto-protecao: nunca bloqueia hosts do Nexus ITAM/Firebase/Windows Update nem processos criticos.
+    /// </summary>
+    internal static class AccessPolicyEnforcer
+    {
+        private const string MarkerKeyPath = @"SOFTWARE\NexusITAM\AccessControl";
+        private const string ChromePolicyPath = @"SOFTWARE\Policies\Google\Chrome";
+        private const string EdgePolicyPath = @"SOFTWARE\Policies\Microsoft\Edge";
+        private const string FirefoxPolicyPath = @"SOFTWARE\Policies\Mozilla\Firefox";
+        private const string SrpRootPath = @"SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers";
+        private const string HostsBegin = "# BEGIN NEXUS ITAM BLOCKLIST";
+        private const string HostsEnd = "# END NEXUS ITAM BLOCKLIST";
+
+        private static readonly Regex DomainRegex = new Regex(
+            @"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex ProcessRegex = new Regex(
+            @"^[a-z0-9._-]{2,64}$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly string[] ProtectedDomainSuffixes =
+        {
+            "itam-nexus.web.app",
+            "portal-itam-nexus.web.app",
+            "itam-nexus.firebaseapp.com",
+            "googleapis.com",
+            "firebaseapp.com",
+            "firebaseio.com",
+            "gstatic.com",
+            "sslip.io",
+            "windowsupdate.com",
+            "digicert.com",
+            "localhost"
+        };
+
+        private static readonly HashSet<string> ProtectedProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "nexusagent", "explorer", "svchost", "lsass", "csrss", "winlogon", "wininit",
+            "services", "smss", "system", "registry", "dwm", "conhost", "cmd", "powershell",
+            "pwsh", "taskmgr", "mmc", "msiexec", "spoolsv", "searchindexer", "msmpeng",
+            "securityhealthservice", "sihost", "ctfmon", "taskhostw", "runtimebroker",
+            "applicationframehost", "dllhost", "fontdrvhost", "audiodg", "wmiprvse",
+            "trustedinstaller", "tiworker"
+        };
+
+        private static readonly string[] SrpDisallowedGuids =
+        {
+            "{9A0E4B10-3900-4C01-9F00-000000000001}",
+            "{9A0E4B10-3900-4C01-9F00-000000000002}",
+            "{9A0E4B10-3900-4C01-9F00-000000000003}",
+            "{9A0E4B10-3900-4C01-9F00-000000000004}",
+            "{9A0E4B10-3900-4C01-9F00-000000000005}"
+        };
+
+        private static readonly string[] SrpDisallowedPaths =
+        {
+            @"%USERPROFILE%\Downloads\*",
+            @"%USERPROFILE%\Desktop\*.exe",
+            @"%USERPROFILE%\Desktop\*.msi",
+            @"%LOCALAPPDATA%\Temp\*.exe",
+            @"%LOCALAPPDATA%\Temp\*.msi"
+        };
+
+        private static readonly string[] SrpDisallowedDescriptions =
+        {
+            "Nexus ITAM: bloqueia executaveis na pasta Downloads",
+            "Nexus ITAM: bloqueia .exe na Area de Trabalho",
+            "Nexus ITAM: bloqueia .msi na Area de Trabalho",
+            "Nexus ITAM: bloqueia .exe temporarios",
+            "Nexus ITAM: bloqueia .msi temporarios"
+        };
+
+        private const string SrpAllowNexusGuid = "{9A0E4B10-3900-4C01-9F00-000000000010}";
+
+        private static readonly object Sync = new object();
+        private static string _lastAppliedSignature;
+        private static int _lastBlockedDomainsCount;
+        private static int _lastBlockedProcessesCount;
+        private static readonly Dictionary<string, DateTime> _lastKillAudit = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        public static int LastBlockedDomainsCount { get { lock (Sync) { return _lastBlockedDomainsCount; } } }
+        public static int LastBlockedProcessesCount { get { lock (Sync) { return _lastBlockedProcessesCount; } } }
+
+        public static bool IsEffectivelyActive(AccessRestrictionsPolicy pol)
+        {
+            return pol != null && pol.Enabled && !LocalPolicy.DisableAccessControl;
+        }
+
+        public static Dictionary<string, object> Snapshot(AccessRestrictionsPolicy pol)
+        {
+            bool active = IsEffectivelyActive(pol);
+            Dictionary<string, object> s = new Dictionary<string, object>();
+            s["active"] = active;
+            s["blockedByLocalPolicy"] = LocalPolicy.DisableAccessControl;
+            s["blockedDomainsCount"] = active ? LastBlockedDomainsCount : 0;
+            s["downloadRestriction"] = active && pol != null ? pol.DownloadRestriction : 0;
+            s["blockUserDirExecutables"] = active && pol != null && pol.BlockUserDirExecutables;
+            s["blockExtensions"] = active && pol != null && pol.BlockExtensions;
+            s["disableDnsOverHttps"] = active && pol != null && pol.DisableDnsOverHttps;
+            s["blockedProcessesCount"] = active ? LastBlockedProcessesCount : 0;
+            return s;
+        }
+
+        private static bool IsProtectedDomain(string host, HashSet<string> trusted)
+        {
+            if (trusted != null && trusted.Contains(host)) return true;
+            for (int i = 0; i < ProtectedDomainSuffixes.Length; i++)
+            {
+                string suf = ProtectedDomainSuffixes[i];
+                if (string.Equals(host, suf, StringComparison.OrdinalIgnoreCase) ||
+                    host.EndsWith("." + suf, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static List<string> SanitizeDomains(IEnumerable<string> raw, AgentConfig cfg)
+        {
+            List<string> list = new List<string>();
+            if (raw == null) return list;
+            HashSet<string> trusted = TrustedHosts.For(cfg);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string entry in raw)
+            {
+                if (string.IsNullOrEmpty(entry)) continue;
+                string s = entry.Trim().ToLowerInvariant();
+                if (s.StartsWith("http://", StringComparison.Ordinal)) s = s.Substring(7);
+                else if (s.StartsWith("https://", StringComparison.Ordinal)) s = s.Substring(8);
+                int slash = s.IndexOfAny(new char[] { '/', '?', '#' });
+                if (slash >= 0) s = s.Substring(0, slash);
+                int colon = s.IndexOf(':');
+                if (colon >= 0) s = s.Substring(0, colon);
+                while (s.StartsWith("*.", StringComparison.Ordinal)) s = s.Substring(2);
+                if (s.StartsWith("www.", StringComparison.Ordinal) && s.Length > 4) s = s.Substring(4);
+                s = s.Trim('.');
+                if (s.Length < 4 || s.Length > 253) continue;
+                if (!DomainRegex.IsMatch(s)) continue;
+                if (IsProtectedDomain(s, trusted)) continue;
+                if (seen.Add(s))
+                {
+                    list.Add(s);
+                    if (list.Count >= 100) break;
+                }
+            }
+            list.Sort(StringComparer.Ordinal);
+            return list;
+        }
+
+        public static List<string> SanitizeProcesses(IEnumerable<string> raw)
+        {
+            List<string> list = new List<string>();
+            if (raw == null) return list;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string entry in raw)
+            {
+                if (string.IsNullOrEmpty(entry)) continue;
+                string s = entry.Trim().ToLowerInvariant();
+                int sep = s.LastIndexOfAny(new char[] { '\\', '/' });
+                if (sep >= 0) s = s.Substring(sep + 1);
+                if (s.EndsWith(".exe", StringComparison.Ordinal)) s = s.Substring(0, s.Length - 4);
+                s = s.Trim();
+                if (!ProcessRegex.IsMatch(s)) continue;
+                if (ProtectedProcesses.Contains(s)) continue;
+                if (seen.Add(s))
+                {
+                    list.Add(s);
+                    if (list.Count >= 40) break;
+                }
+            }
+            list.Sort(StringComparer.Ordinal);
+            return list;
+        }
+
+        private static bool HasManagedMarkers()
+        {
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey k = hklm.OpenSubKey(MarkerKeyPath))
+                {
+                    if (k != null) return true;
+                }
+            }
+            catch { }
+            try
+            {
+                string hostsPath = HostsFilePath();
+                if (File.Exists(hostsPath))
+                {
+                    string content = File.ReadAllText(hostsPath, Encoding.UTF8);
+                    if (content.IndexOf(HostsBegin, StringComparison.Ordinal) >= 0) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static string HostsFilePath()
+        {
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
+        }
+
+        public static void Apply(AccessRestrictionsPolicy pol, AgentConfig cfg)
+        {
+            lock (Sync)
+            {
+                bool active = IsEffectivelyActive(pol);
+                List<string> domains = active ? SanitizeDomains(pol.BlockedDomains, cfg) : new List<string>();
+                List<string> procs = active ? SanitizeProcesses(pol.BlockedProcesses) : new List<string>();
+                int dlLevel = active ? pol.DownloadRestriction : 0;
+                bool srp = active && pol.BlockUserDirExecutables;
+                bool ext = active && pol.BlockExtensions;
+                bool noDoh = active && pol.DisableDnsOverHttps;
+
+                string sig = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0}|{1}|{2}|{3}|{4}|{5}|{6}",
+                    active ? "1" : "0",
+                    dlLevel,
+                    srp ? "1" : "0",
+                    ext ? "1" : "0",
+                    noDoh ? "1" : "0",
+                    string.Join(",", domains.ToArray()),
+                    string.Join(",", procs.ToArray()));
+
+                if (string.Equals(sig, _lastAppliedSignature, StringComparison.Ordinal)) return;
+
+                _lastBlockedDomainsCount = domains.Count;
+                _lastBlockedProcessesCount = procs.Count;
+
+                if (!active)
+                {
+                    bool hadMarkers = HasManagedMarkers();
+                    if (hadMarkers)
+                    {
+                        RemoveAllInternal(true);
+                    }
+                    _lastAppliedSignature = sig;
+                    return;
+                }
+
+                try
+                {
+                    ApplyChromiumPolicies(ChromePolicyPath, domains, dlLevel, ext, noDoh);
+                    ApplyChromiumPolicies(EdgePolicyPath, domains, dlLevel, ext, noDoh);
+                    ApplyFirefoxPolicies(domains, ext, noDoh);
+                    UpdateHostsFile(domains);
+                    ApplySrpRules(srp);
+                    WriteMarker(domains.Count > 0, dlLevel > 0, ext, noDoh, srp, domains.Count);
+                    _lastAppliedSignature = sig;
+
+                    string summary = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Politica de controle de acesso aplicada: {0} dominio(s), downloads={1}, SRP={2}, extensoes={3}, DoH-off={4}, {5} processo(s).",
+                        domains.Count, dlLevel, srp ? "on" : "off", ext ? "on" : "off", noDoh ? "on" : "off", procs.Count);
+                    AgentLog.Write(summary);
+                    EventAudit.Write(EventAudit.AccessPolicyApplied, EventLogEntryType.Information, summary);
+                }
+                catch (Exception ex)
+                {
+                    AgentLog.Write("Falha ao aplicar politica de controle de acesso: {0}", ex.Message);
+                }
+            }
+        }
+
+        public static void RemoveAll()
+        {
+            lock (Sync)
+            {
+                RemoveAllInternal(HasManagedMarkers());
+                _lastAppliedSignature = null;
+                _lastBlockedDomainsCount = 0;
+                _lastBlockedProcessesCount = 0;
+            }
+        }
+
+        private static void RemoveAllInternal(bool logAudit)
+        {
+            try
+            {
+                bool managedUrls = ReadMarkerFlag("ManagedUrls", true);
+                bool managedDl = ReadMarkerFlag("ManagedDownload", true);
+                bool managedExt = ReadMarkerFlag("ManagedExtensions", true);
+                bool managedDoh = ReadMarkerFlag("ManagedDoh", true);
+
+                RemoveChromiumPolicies(ChromePolicyPath, managedUrls, managedDl, managedExt, managedDoh);
+                RemoveChromiumPolicies(EdgePolicyPath, managedUrls, managedDl, managedExt, managedDoh);
+                RemoveFirefoxPolicies(managedUrls, managedExt, managedDoh);
+                UpdateHostsFile(new List<string>());
+                ApplySrpRules(false);
+                DeleteMarker();
+
+                if (logAudit)
+                {
+                    string msg = LocalPolicy.DisableAccessControl
+                        ? "Politicas de controle de acesso removidas (desativadas por GPO local DisableAccessControl)."
+                        : "Politicas de controle de acesso removidas (desativadas pela empresa ou desinstalacao).";
+                    AgentLog.Write(msg);
+                    EventAudit.Write(EventAudit.AccessPolicyRemoved, EventLogEntryType.Information, msg);
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Falha ao remover politicas de controle de acesso: {0}", ex.Message);
+            }
+        }
+
+        private static bool ReadMarkerFlag(string name, bool fallback)
+        {
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey k = hklm.OpenSubKey(MarkerKeyPath))
+                {
+                    if (k == null) return fallback;
+                    object v = k.GetValue(name);
+                    if (v == null) return fallback;
+                    return Convert.ToInt32(v, CultureInfo.InvariantCulture) != 0;
+                }
+            }
+            catch { return fallback; }
+        }
+
+        private static void WriteMarker(bool urls, bool dl, bool ext, bool doh, bool srp, int domainsCount)
+        {
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey k = hklm.CreateSubKey(MarkerKeyPath))
+                {
+                    if (k == null) return;
+                    k.SetValue("Managed", 1, RegistryValueKind.DWord);
+                    k.SetValue("ManagedUrls", urls ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("ManagedDownload", dl ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("ManagedExtensions", ext ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("ManagedDoh", doh ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("ManagedSrp", srp ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("DomainsCount", domainsCount, RegistryValueKind.DWord);
+                    k.SetValue("UpdatedUtc", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), RegistryValueKind.String);
+                }
+            }
+            catch { }
+        }
+
+        private static void DeleteMarker()
+        {
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                {
+                    hklm.DeleteSubKeyTree(MarkerKeyPath, false);
+                }
+            }
+            catch { }
+        }
+
+        private static void ApplyChromiumPolicies(string basePath, List<string> domains, int dlLevel, bool blockExt, bool disableDoh)
+        {
+            using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (RegistryKey root = hklm.CreateSubKey(basePath))
+            {
+                if (root == null) return;
+
+                if (domains.Count > 0)
+                {
+                    try { root.DeleteSubKeyTree("URLBlocklist", false); } catch { }
+                    using (RegistryKey list = root.CreateSubKey("URLBlocklist"))
+                    {
+                        if (list != null)
+                        {
+                            for (int i = 0; i < domains.Count; i++)
+                            {
+                                list.SetValue((i + 1).ToString(CultureInfo.InvariantCulture), domains[i], RegistryValueKind.String);
+                            }
+                        }
+                    }
+                }
+                else if (ReadMarkerFlag("ManagedUrls", false))
+                {
+                    try { root.DeleteSubKeyTree("URLBlocklist", false); } catch { }
+                }
+
+                if (dlLevel > 0)
+                {
+                    root.SetValue("DownloadRestrictions", dlLevel, RegistryValueKind.DWord);
+                }
+                else if (ReadMarkerFlag("ManagedDownload", false))
+                {
+                    try { root.DeleteValue("DownloadRestrictions", false); } catch { }
+                }
+
+                if (blockExt)
+                {
+                    try { root.DeleteSubKeyTree("ExtensionInstallBlocklist", false); } catch { }
+                    using (RegistryKey extKey = root.CreateSubKey("ExtensionInstallBlocklist"))
+                    {
+                        if (extKey != null) extKey.SetValue("1", "*", RegistryValueKind.String);
+                    }
+                }
+                else if (ReadMarkerFlag("ManagedExtensions", false))
+                {
+                    try { root.DeleteSubKeyTree("ExtensionInstallBlocklist", false); } catch { }
+                }
+
+                if (disableDoh)
+                {
+                    root.SetValue("DnsOverHttpsMode", "off", RegistryValueKind.String);
+                }
+                else if (ReadMarkerFlag("ManagedDoh", false))
+                {
+                    try { root.DeleteValue("DnsOverHttpsMode", false); } catch { }
+                }
+            }
+        }
+
+        private static void RemoveChromiumPolicies(string basePath, bool managedUrls, bool managedDl, bool managedExt, bool managedDoh)
+        {
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey root = hklm.OpenSubKey(basePath, true))
+                {
+                    if (root == null) return;
+                    if (managedUrls) { try { root.DeleteSubKeyTree("URLBlocklist", false); } catch { } }
+                    if (managedDl) { try { root.DeleteValue("DownloadRestrictions", false); } catch { } }
+                    if (managedExt) { try { root.DeleteSubKeyTree("ExtensionInstallBlocklist", false); } catch { } }
+                    if (managedDoh) { try { root.DeleteValue("DnsOverHttpsMode", false); } catch { } }
+                }
+            }
+            catch { }
+        }
+
+        private static void ApplyFirefoxPolicies(List<string> domains, bool blockExt, bool disableDoh)
+        {
+            using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (RegistryKey root = hklm.CreateSubKey(FirefoxPolicyPath))
+            {
+                if (root == null) return;
+
+                if (domains.Count > 0)
+                {
+                    try { root.DeleteSubKeyTree(@"WebsiteFilter\Block", false); } catch { }
+                    using (RegistryKey block = root.CreateSubKey(@"WebsiteFilter\Block"))
+                    {
+                        if (block != null)
+                        {
+                            int idx = 1;
+                            for (int i = 0; i < domains.Count; i++)
+                            {
+                                block.SetValue((idx++).ToString(CultureInfo.InvariantCulture), "*://" + domains[i] + "/*", RegistryValueKind.String);
+                                block.SetValue((idx++).ToString(CultureInfo.InvariantCulture), "*://*." + domains[i] + "/*", RegistryValueKind.String);
+                            }
+                        }
+                    }
+                }
+                else if (ReadMarkerFlag("ManagedUrls", false))
+                {
+                    try { root.DeleteSubKeyTree(@"WebsiteFilter\Block", false); } catch { }
+                }
+
+                if (disableDoh)
+                {
+                    using (RegistryKey doh = root.CreateSubKey("DNSOverHTTPS"))
+                    {
+                        if (doh != null) doh.SetValue("Enabled", 0, RegistryValueKind.DWord);
+                    }
+                }
+                else if (ReadMarkerFlag("ManagedDoh", false))
+                {
+                    try { root.DeleteSubKeyTree("DNSOverHTTPS", false); } catch { }
+                }
+
+                if (blockExt)
+                {
+                    using (RegistryKey addons = root.CreateSubKey("InstallAddonsPermission"))
+                    {
+                        if (addons != null) addons.SetValue("Default", 0, RegistryValueKind.DWord);
+                    }
+                }
+                else if (ReadMarkerFlag("ManagedExtensions", false))
+                {
+                    try { root.DeleteSubKeyTree("InstallAddonsPermission", false); } catch { }
+                }
+            }
+        }
+
+        private static void RemoveFirefoxPolicies(bool managedUrls, bool managedExt, bool managedDoh)
+        {
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey root = hklm.OpenSubKey(FirefoxPolicyPath, true))
+                {
+                    if (root == null) return;
+                    if (managedUrls) { try { root.DeleteSubKeyTree(@"WebsiteFilter\Block", false); } catch { } }
+                    if (managedDoh) { try { root.DeleteSubKeyTree("DNSOverHTTPS", false); } catch { } }
+                    if (managedExt) { try { root.DeleteSubKeyTree("InstallAddonsPermission", false); } catch { } }
+                }
+            }
+            catch { }
+        }
+
+        private static void UpdateHostsFile(List<string> domains)
+        {
+            try
+            {
+                string path = HostsFilePath();
+                string existing = File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8) : "";
+                string[] lines = existing.Replace("\r\n", "\n").Split('\n');
+                List<string> kept = new List<string>();
+                bool inside = false;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string trimmed = lines[i].Trim();
+                    if (trimmed == HostsBegin) { inside = true; continue; }
+                    if (trimmed == HostsEnd) { inside = false; continue; }
+                    if (!inside) kept.Add(lines[i]);
+                }
+                while (kept.Count > 0 && string.IsNullOrEmpty(kept[kept.Count - 1].Trim()))
+                {
+                    kept.RemoveAt(kept.Count - 1);
+                }
+
+                if (domains.Count > 0)
+                {
+                    if (kept.Count > 0) kept.Add("");
+                    kept.Add(HostsBegin);
+                    for (int i = 0; i < domains.Count; i++)
+                    {
+                        kept.Add("0.0.0.0 " + domains[i]);
+                        kept.Add("0.0.0.0 www." + domains[i]);
+                    }
+                    kept.Add(HostsEnd);
+                }
+
+                string updated = kept.Count > 0 ? string.Join("\r\n", kept.ToArray()) + "\r\n" : "";
+                if (string.Equals(existing, updated, StringComparison.Ordinal)) return;
+
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        FileAttributes attrs = File.GetAttributes(path);
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                        {
+                            File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+                        }
+                    }
+                }
+                catch { }
+
+                File.WriteAllText(path, updated, new UTF8Encoding(false));
+                FlushDns();
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Falha ao atualizar arquivo hosts: {0}", ex.Message);
+            }
+        }
+
+        private static void FlushDns()
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "ipconfig.exe"),
+                    "/flushdns");
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(4000);
+                }
+            }
+            catch { }
+        }
+
+        private static void ApplySrpRules(bool enabled)
+        {
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                {
+                    if (!enabled)
+                    {
+                        using (RegistryKey dis = hklm.OpenSubKey(SrpRootPath + @"\0\Paths", true))
+                        {
+                            if (dis != null)
+                            {
+                                for (int i = 0; i < SrpDisallowedGuids.Length; i++)
+                                {
+                                    try { dis.DeleteSubKeyTree(SrpDisallowedGuids[i], false); } catch { }
+                                }
+                            }
+                        }
+                        using (RegistryKey allow = hklm.OpenSubKey(SrpRootPath + @"\262144\Paths", true))
+                        {
+                            if (allow != null)
+                            {
+                                try { allow.DeleteSubKeyTree(SrpAllowNexusGuid, false); } catch { }
+                            }
+                        }
+                        return;
+                    }
+
+                    using (RegistryKey root = hklm.CreateSubKey(SrpRootPath))
+                    {
+                        if (root == null) return;
+                        root.SetValue("DefaultLevel", 262144, RegistryValueKind.DWord);
+                        // PolicyScope = 1: aplica somente a usuarios padrao (administradores/SYSTEM continuam livres).
+                        root.SetValue("PolicyScope", 1, RegistryValueKind.DWord);
+                        root.SetValue("TransparentEnabled", 1, RegistryValueKind.DWord);
+                        root.SetValue("AuthenticodeEnabled", 0, RegistryValueKind.DWord);
+                    }
+
+                    long nowFt = DateTime.UtcNow.ToFileTimeUtc();
+                    for (int i = 0; i < SrpDisallowedGuids.Length; i++)
+                    {
+                        using (RegistryKey rule = hklm.CreateSubKey(SrpRootPath + @"\0\Paths\" + SrpDisallowedGuids[i]))
+                        {
+                            if (rule == null) continue;
+                            rule.SetValue("ItemData", SrpDisallowedPaths[i], RegistryValueKind.ExpandString);
+                            rule.SetValue("SaferFlags", 0, RegistryValueKind.DWord);
+                            rule.SetValue("Description", SrpDisallowedDescriptions[i], RegistryValueKind.String);
+                            rule.SetValue("LastModified", nowFt, RegistryValueKind.QWord);
+                        }
+                    }
+
+                    using (RegistryKey allowRule = hklm.CreateSubKey(SrpRootPath + @"\262144\Paths\" + SrpAllowNexusGuid))
+                    {
+                        if (allowRule != null)
+                        {
+                            allowRule.SetValue("ItemData", @"C:\ProgramData\NexusITAM\*", RegistryValueKind.String);
+                            allowRule.SetValue("SaferFlags", 0, RegistryValueKind.DWord);
+                            allowRule.SetValue("Description", "Nexus ITAM: garante execucao do agente corporativo", RegistryValueKind.String);
+                            allowRule.SetValue("LastModified", nowFt, RegistryValueKind.QWord);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Falha ao configurar SRP (bloqueio de executaveis): {0}", ex.Message);
+            }
+        }
+
+        public static void EnforceBlockedProcesses(AccessRestrictionsPolicy pol)
+        {
+            if (!IsEffectivelyActive(pol) || pol.BlockedProcesses == null || pol.BlockedProcesses.Count == 0) return;
+            List<string> blocked = SanitizeProcesses(pol.BlockedProcesses);
+            if (blocked.Count == 0) return;
+            HashSet<string> blockedSet = new HashSet<string>(blocked, StringComparer.OrdinalIgnoreCase);
+
+            int selfPid = 0;
+            try { selfPid = Process.GetCurrentProcess().Id; } catch { }
+
+            Process[] all = null;
+            try { all = Process.GetProcesses(); } catch { return; }
+
+            DateTime now = DateTime.UtcNow;
+            for (int i = 0; i < all.Length; i++)
+            {
+                Process proc = all[i];
+                try
+                {
+                    if (proc.Id == selfPid) continue;
+                    string name = (proc.ProcessName ?? "").Trim().ToLowerInvariant();
+                    if (name.Length == 0 || ProtectedProcesses.Contains(name)) continue;
+                    if (!blockedSet.Contains(name)) continue;
+
+                    proc.Kill();
+                    bool shouldAudit = false;
+                    lock (Sync)
+                    {
+                        DateTime last;
+                        if (!_lastKillAudit.TryGetValue(name, out last) || (now - last).TotalMinutes >= 5)
+                        {
+                            _lastKillAudit[name] = now;
+                            shouldAudit = true;
+                        }
+                    }
+                    if (shouldAudit)
+                    {
+                        string msg = string.Format(CultureInfo.InvariantCulture, "Processo bloqueado pela politica da empresa encerrado: {0}.exe (PID {1}).", name, proc.Id);
+                        AgentLog.Write(msg);
+                        EventAudit.Write(EventAudit.ProcessBlocked, EventLogEntryType.Warning, msg);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { proc.Dispose(); } catch { }
+                }
+            }
         }
     }
 
@@ -4206,6 +4966,7 @@ namespace NexusITAM
         private DateTime _relayBackoffUntil = DateTime.MinValue;
         private DateTime _wsBackoffUntil = DateTime.MinValue;
         private DateTime _lastTraySpawnAttempt = DateTime.MinValue;
+        private DateTime _lastProcessEnforceAt = DateTime.MinValue;
         private DateTime _awakeUntil = DateTime.MinValue;
         private DateTime _localAwakeUntil = DateTime.MinValue;
         private DateTime _displayWakeUntil = DateTime.MinValue;
@@ -4259,6 +5020,7 @@ namespace NexusITAM
         public string SessionOperator { get { return _session.Operator; } }
         public string RemoteAccessPolicy { get { return _policy != null ? _policy.RemoteAccess : "consent"; } }
         public bool KeepAwakeOnAcEnabled { get { return _policy != null && _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake; } }
+        public bool AccessControlActive { get { return AccessPolicyEnforcer.IsEffectivelyActive(_policy != null ? _policy.AccessRestrictions : null); } }
         public int HeartbeatIntervalSeconds { get { return _policy != null ? _policy.HeartbeatSeconds : 30; } }
         public string LastErrorMessage { get { return _cloud != null ? _cloud.LastError : ""; } }
 
@@ -4292,6 +5054,8 @@ namespace NexusITAM
                     snap.heartbeatSeconds = _policy.HeartbeatSeconds;
                     snap.remoteAccess = _policy.RemoteAccess;
                     snap.keepAwakeOnAc = _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake;
+                    snap.accessControlActive = AccessPolicyEnforcer.IsEffectivelyActive(_policy.AccessRestrictions);
+                    snap.blockedDomainsCount = AccessPolicyEnforcer.LastBlockedDomainsCount;
                     snap.powerSource = PowerManager.PowerSourceLabel();
                     snap.inventoryRunning = inventoryRunning;
                     snap.lastError = lastError ?? "";
@@ -4662,6 +5426,17 @@ namespace NexusITAM
             PowerManager.ApplyExecutionState(holdSystem, holdDisplay);
         }
 
+        private void ApplyAccessPolicy(DateTime now)
+        {
+            if (!DoesTelemetry() || (!_isService && !Installer.IsAdmin())) return;
+            AccessPolicyEnforcer.Apply(_policy.AccessRestrictions, _cfg);
+            if ((now - _lastProcessEnforceAt).TotalSeconds >= 15)
+            {
+                _lastProcessEnforceAt = now;
+                AccessPolicyEnforcer.EnforceBlockedProcesses(_policy.AccessRestrictions);
+            }
+        }
+
         private int Tick()
         {
             if (_cred == null)
@@ -4684,6 +5459,7 @@ namespace NexusITAM
             if (_revoked) return 1000;
             RefreshPolicy(false);
             ApplyPowerPolicy(now);
+            ApplyAccessPolicy(now);
 
             if (_isService && (now - _lastTraySpawnAttempt).TotalSeconds >= 20)
             {
@@ -4800,6 +5576,7 @@ namespace NexusITAM
         {
             if (!_revoked) AgentLog.Write("Matricula revogada ou inexistente: o agente para de enviar dados.");
             _revoked = true;
+            if (_isService || Installer.IsAdmin()) AccessPolicyEnforcer.RemoveAll();
             lock (_sync)
             {
                 if (_session.Active) _session.State = "ended";
@@ -4809,13 +5586,17 @@ namespace NexusITAM
 
         private void RefreshPolicy(bool force)
         {
-            if (!force && (DateTime.UtcNow - _policyAt).TotalMinutes < 30) return;
+            if (!force && (DateTime.UtcNow - _policyAt).TotalMinutes < 5) return;
             int status;
             RemoteDoc doc = _cloud.Get("agentPolicies", _cred.tenantId, out status);
             if (status == 200 || status == 404)
             {
                 _policy = AgentPolicy.From(doc != null ? doc.Fields : null);
                 _policyAt = DateTime.UtcNow;
+                if (DoesTelemetry() && (_isService || Installer.IsAdmin()))
+                {
+                    AccessPolicyEnforcer.Apply(_policy.AccessRestrictions, _cfg);
+                }
                 if (!DoesTelemetry() && _failures > 0) NoteSuccess();
             }
             else if (status == 403)
@@ -4873,6 +5654,7 @@ namespace NexusITAM
             caps["wakeOnLan"] = true;
             caps["wakeDisplay"] = true;
             caps["keepAwakeOnAc"] = _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake;
+            caps["accessRestrictions"] = AccessPolicyEnforcer.Snapshot(_policy.AccessRestrictions);
             caps["powerSource"] = PowerManager.PowerSourceLabel();
             caps["wolMacs"] = wolMacs.ToArray();
             caps["wolBroadcasts"] = wolBroadcasts.ToArray();
@@ -4908,6 +5690,7 @@ namespace NexusITAM
             {
                 try { File.WriteAllText(AgentPaths.WakeFile, _awakeUntil.ToString("o", CultureInfo.InvariantCulture)); } catch { }
             }
+            _policyAt = DateTime.MinValue;
             _forceHeartbeat = true;
         }
 
@@ -5947,9 +6730,13 @@ namespace NexusITAM
             }
             else
             {
-                source = "NexusAgent.exe (Windows, coleta basica)";
+                source = "NexusAgent.exe (Windows, coleta nativa)";
             }
-            if (payload == null) payload = BasicInventory();
+            if (payload == null || !payload.ContainsKey("hardware"))
+            {
+                payload = BasicInventory();
+                source = _isService ? "NexusAgent.exe (Windows, coleta nativa)" : "NexusAgent.exe (Windows, portatil)";
+            }
             payload.Remove("deviceKey");
             payload["agentVersion"] = AgentInfo.Version;
             if (!string.IsNullOrEmpty(_cfg.patrimony)) payload["internalId"] = _cfg.patrimony;
@@ -6032,31 +6819,431 @@ namespace NexusITAM
             }
         }
 
+        private static string WmiStr(ManagementBaseObject obj, string prop)
+        {
+            if (obj == null) return "";
+            try
+            {
+                object v = obj[prop];
+                return v != null ? Convert.ToString(v, CultureInfo.InvariantCulture).Trim() : "";
+            }
+            catch { return ""; }
+        }
+
+        private static long WmiLong(ManagementBaseObject obj, string prop)
+        {
+            if (obj == null) return 0;
+            try
+            {
+                object v = obj[prop];
+                return v != null ? Convert.ToInt64(v, CultureInfo.InvariantCulture) : 0;
+            }
+            catch { return 0; }
+        }
+
+        private static string CimToIso(string cimDate)
+        {
+            if (string.IsNullOrEmpty(cimDate)) return "";
+            try
+            {
+                return ManagementDateTimeConverter.ToDateTime(cimDate).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+            }
+            catch { return ""; }
+        }
+
+        private static List<object> CollectInstalledSoftwareNative()
+        {
+            List<object> list = new List<object>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] regPaths =
+            {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+            };
+
+            for (int r = 0; r < regPaths.Length; r++)
+            {
+                try
+                {
+                    using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                    using (RegistryKey root = hklm.OpenSubKey(regPaths[r]))
+                    {
+                        if (root == null) continue;
+                        foreach (string subName in root.GetSubKeyNames())
+                        {
+                            if (list.Count >= 500) break;
+                            try
+                            {
+                                using (RegistryKey sub = root.OpenSubKey(subName))
+                                {
+                                    if (sub == null) continue;
+                                    object sysComp = sub.GetValue("SystemComponent");
+                                    if (sysComp != null && Convert.ToInt32(sysComp, CultureInfo.InvariantCulture) == 1) continue;
+                                    object parent = sub.GetValue("ParentKeyName");
+                                    if (parent != null && !string.IsNullOrEmpty(Convert.ToString(parent, CultureInfo.InvariantCulture))) continue;
+                                    string name = Convert.ToString(sub.GetValue("DisplayName"), CultureInfo.InvariantCulture);
+                                    if (string.IsNullOrEmpty(name)) continue;
+                                    name = name.Trim();
+                                    if (name.Length == 0) continue;
+                                    if (name.StartsWith("Update for", StringComparison.OrdinalIgnoreCase) ||
+                                        name.StartsWith("Security Update", StringComparison.OrdinalIgnoreCase) ||
+                                        name.StartsWith("Hotfix", StringComparison.OrdinalIgnoreCase)) continue;
+                                    string ver = Convert.ToString(sub.GetValue("DisplayVersion"), CultureInfo.InvariantCulture) ?? "";
+                                    string pub = Convert.ToString(sub.GetValue("Publisher"), CultureInfo.InvariantCulture) ?? "";
+                                    string key = name.ToLowerInvariant() + "|" + ver.Trim();
+                                    if (!seen.Add(key)) continue;
+                                    Dictionary<string, object> item = new Dictionary<string, object>();
+                                    item["name"] = name;
+                                    item["version"] = ver.Trim();
+                                    item["publisher"] = pub.Trim();
+                                    list.Add(item);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return list;
+        }
+
         private Dictionary<string, object> BasicInventory()
         {
-            int ramPct, diskPct;
-            double ramUsed, ramTotal, diskFree, diskTotal;
+            int ramPct;
+            double ramUsed, ramTotal;
             Telemetry.Memory(out ramPct, out ramUsed, out ramTotal);
-            Telemetry.SystemDrive(out diskPct, out diskFree, out diskTotal);
-            string ip, mac;
-            MachineIdentity.PrimaryNetwork(out ip, out mac);
+
+            // 1. Sistema operacional
+            string osName = MachineIdentity.OsCaption;
+            string osVersion = "";
+            string osBuild = "";
+            string osArch = Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit";
+            string osInstall = "";
+            string osLastBoot = "";
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\cimv2", "SELECT Caption, Version, BuildNumber, OSArchitecture, InstallDate, LastBootUpTime FROM Win32_OperatingSystem"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject o in items)
+                    {
+                        string cap = WmiStr(o, "Caption");
+                        if (!string.IsNullOrEmpty(cap)) osName = cap;
+                        osVersion = WmiStr(o, "Version");
+                        osBuild = WmiStr(o, "BuildNumber");
+                        string arch = WmiStr(o, "OSArchitecture");
+                        if (!string.IsNullOrEmpty(arch)) osArch = arch;
+                        osInstall = CimToIso(WmiStr(o, "InstallDate"));
+                        osLastBoot = CimToIso(WmiStr(o, "LastBootUpTime"));
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            // 2. Computador, placa-mae, chassi, CPU, RAM fisica, GPU, BIOS
+            string manufacturer = "";
+            string model = "";
+            string domain = "";
+            int pcSystemType = 0;
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\cimv2", "SELECT Manufacturer, Model, Domain, PCSystemType FROM Win32_ComputerSystem"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject cs in items)
+                    {
+                        manufacturer = WmiStr(cs, "Manufacturer");
+                        model = WmiStr(cs, "Model");
+                        domain = WmiStr(cs, "Domain");
+                        pcSystemType = (int)WmiLong(cs, "PCSystemType");
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            string board = MachineIdentity.Wmi("Win32_BaseBoard", "Product");
+            string biosVersion = MachineIdentity.Wmi("Win32_BIOS", "SMBIOSBIOSVersion");
+            string serial = MachineIdentity.SerialNumber;
+            string uuid = MachineIdentity.SmbiosUuid;
+
+            string assetTag = "";
+            string chassisSerial = "";
+            string chassisTypes = "";
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\cimv2", "SELECT SMBIOSAssetTag, SerialNumber, ChassisTypes FROM Win32_SystemEnclosure"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject enc in items)
+                    {
+                        assetTag = WmiStr(enc, "SMBIOSAssetTag");
+                        chassisSerial = WmiStr(enc, "SerialNumber");
+                        ushort[] ct = enc["ChassisTypes"] as ushort[];
+                        if (ct != null && ct.Length > 0)
+                        {
+                            string[] parts = new string[ct.Length];
+                            for (int i = 0; i < ct.Length; i++) parts[i] = ct[i].ToString(CultureInfo.InvariantCulture);
+                            chassisTypes = string.Join(",", parts);
+                        }
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            string processor = "";
+            int cores = Environment.ProcessorCount;
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\cimv2", "SELECT Name, NumberOfCores FROM Win32_Processor"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject cpu in items)
+                    {
+                        processor = WmiStr(cpu, "Name");
+                        long c = WmiLong(cpu, "NumberOfCores");
+                        if (c > 0) cores = (int)c;
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            double ramGb = ramTotal;
+            try
+            {
+                long totalBytes = 0;
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\cimv2", "SELECT Capacity FROM Win32_PhysicalMemory"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject mem in items) totalBytes += WmiLong(mem, "Capacity");
+                }
+                if (totalBytes > 0) ramGb = Math.Round(totalBytes / 1073741824.0, 1);
+            }
+            catch { }
+
+            List<string> gpus = new List<string>();
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\cimv2", "SELECT Name FROM Win32_VideoController"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject vc in items)
+                    {
+                        string g = WmiStr(vc, "Name");
+                        if (!string.IsNullOrEmpty(g)) gpus.Add(g);
+                    }
+                }
+            }
+            catch { }
+
+            // 3. Discos fisicos e volumes
+            List<object> disks = new List<object>();
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\cimv2", "SELECT Model, Size, SerialNumber, MediaType FROM Win32_DiskDrive"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject d in items)
+                    {
+                        long sz = WmiLong(d, "Size");
+                        Dictionary<string, object> dk = new Dictionary<string, object>();
+                        dk["model"] = WmiStr(d, "Model");
+                        dk["sizeGb"] = sz > 0 ? Math.Round(sz / 1073741824.0, 0) : 0.0;
+                        dk["serial"] = WmiStr(d, "SerialNumber");
+                        dk["media"] = WmiStr(d, "MediaType");
+                        disks.Add(dk);
+                    }
+                }
+            }
+            catch { }
+
+            List<object> volumes = new List<object>();
+            try
+            {
+                foreach (DriveInfo di in DriveInfo.GetDrives())
+                {
+                    if (di.DriveType != DriveType.Fixed || !di.IsReady) continue;
+                    Dictionary<string, object> vol = new Dictionary<string, object>();
+                    vol["drive"] = di.Name.TrimEnd('\\');
+                    vol["label"] = di.VolumeLabel ?? "";
+                    vol["sizeGb"] = Math.Round(di.TotalSize / 1073741824.0, 1);
+                    vol["freeGb"] = Math.Round(di.AvailableFreeSpace / 1073741824.0, 1);
+                    volumes.Add(vol);
+                }
+            }
+            catch { }
+
+            // 4. Rede (todas interfaces operacionais com MAC/IP)
+            List<object> network = new List<object>();
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    byte[] macBytes = ni.GetPhysicalAddress().GetAddressBytes();
+                    if (macBytes == null || macBytes.Length != 6) continue;
+                    string macStr = BitConverter.ToString(macBytes).Replace('-', ':');
+                    string ipStr = "";
+                    string gwStr = "";
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ua.Address))
+                        {
+                            ipStr = ua.Address.ToString();
+                            break;
+                        }
+                    }
+                    foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                    {
+                        if (gw.Address != null && gw.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            gwStr = gw.Address.ToString();
+                            break;
+                        }
+                    }
+                    if (string.IsNullOrEmpty(ipStr) && ni.OperationalStatus != OperationalStatus.Up) continue;
+                    Dictionary<string, object> netItem = new Dictionary<string, object>();
+                    netItem["name"] = ni.Description ?? ni.Name ?? "";
+                    netItem["mac"] = macStr;
+                    netItem["ip"] = ipStr;
+                    netItem["gateway"] = gwStr;
+                    network.Add(netItem);
+                }
+            }
+            catch { }
+
+            // 5. Bateria (identifica notebooks mesmo quando ChassisTypes vem vazio)
+            Dictionary<string, object> battery = null;
+            try
+            {
+                double designCap = 0;
+                double fullCap = 0;
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\wmi", "SELECT DesignedCapacity FROM BatteryStaticData"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject b in items) { designCap = WmiLong(b, "DesignedCapacity"); break; }
+                }
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\wmi", "SELECT FullChargedCapacity FROM BatteryFullChargedCapacity"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject b in items) { fullCap = WmiLong(b, "FullChargedCapacity"); break; }
+                }
+                if (designCap > 0 && fullCap > 0)
+                {
+                    battery = new Dictionary<string, object>();
+                    battery["present"] = true;
+                    battery["designCapacity"] = designCap;
+                    battery["fullCapacity"] = fullCap;
+                }
+            }
+            catch { }
+            if (battery == null)
+            {
+                try
+                {
+                    NativeMethods.SYSTEM_POWER_STATUS ps;
+                    if (NativeMethods.GetSystemPowerStatus(out ps) && ps.BatteryFlag != 255 && (ps.BatteryFlag & 128) == 0)
+                    {
+                        battery = new Dictionary<string, object>();
+                        battery["present"] = true;
+                    }
+                }
+                catch { }
+            }
+
+            // 6. Seguranca (antivirus + reboot pendente)
+            List<object> antivirus = new List<object>();
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("root\\SecurityCenter2", "SELECT displayName, productState FROM AntivirusProduct"))
+                using (ManagementObjectCollection items = s.Get())
+                {
+                    foreach (ManagementBaseObject av in items)
+                    {
+                        string avName = WmiStr(av, "displayName");
+                        if (string.IsNullOrEmpty(avName)) continue;
+                        int state = (int)WmiLong(av, "productState");
+                        string hex = state.ToString("X6", CultureInfo.InvariantCulture);
+                        string mid = hex.Length >= 4 ? hex.Substring(2, 2) : "";
+                        string tail = hex.Length >= 6 ? hex.Substring(4, 2) : "";
+                        Dictionary<string, object> avObj = new Dictionary<string, object>();
+                        avObj["name"] = avName;
+                        avObj["enabled"] = (mid == "10" || mid == "11");
+                        avObj["upToDate"] = (tail == "00");
+                        antivirus.Add(avObj);
+                    }
+                }
+            }
+            catch { }
+
+            bool pendingReboot = false;
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                {
+                    using (RegistryKey k1 = hklm.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"))
+                    {
+                        if (k1 != null) pendingReboot = true;
+                    }
+                    if (!pendingReboot)
+                    {
+                        using (RegistryKey k2 = hklm.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"))
+                        {
+                            if (k2 != null) pendingReboot = true;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            Dictionary<string, object> osDict = new Dictionary<string, object>();
+            osDict["name"] = osName;
+            osDict["version"] = osVersion;
+            osDict["build"] = osBuild;
+            osDict["arch"] = osArch;
+            osDict["installDate"] = osInstall;
+            osDict["lastBoot"] = osLastBoot;
+
+            Dictionary<string, object> hwDict = new Dictionary<string, object>();
+            hwDict["manufacturer"] = manufacturer;
+            hwDict["model"] = model;
+            hwDict["board"] = board;
+            hwDict["processor"] = processor;
+            hwDict["cores"] = cores;
+            hwDict["ramGb"] = ramGb;
+            hwDict["gpu"] = string.Join(", ", gpus.ToArray());
+            hwDict["biosVersion"] = biosVersion;
+            hwDict["pc_system_type"] = pcSystemType;
+            hwDict["chassis_types"] = chassisTypes;
+            hwDict["smbios_uuid"] = uuid;
+            hwDict["chassis_serial"] = chassisSerial;
+
+            Dictionary<string, object> secDict = new Dictionary<string, object>();
+            secDict["antivirus"] = antivirus;
+            secDict["pendingReboot"] = pendingReboot;
+
             Dictionary<string, object> p = new Dictionary<string, object>();
-            p["collectedAt"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+            p["collectedAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
             p["hostname"] = Environment.MachineName;
-            p["serialNumber"] = MachineIdentity.SerialNumber;
+            p["domain"] = domain;
+            p["loggedUser"] = MachineIdentity.LoggedUser(_isService);
+            p["serialNumber"] = serial;
             p["deviceId"] = MachineIdentity.DeviceId;
-            p["manufacturer"] = MachineIdentity.Wmi("Win32_ComputerSystem", "Manufacturer");
-            p["model"] = MachineIdentity.Wmi("Win32_ComputerSystem", "Model");
-            p["type"] = "Computador";
-            p["os_caption"] = MachineIdentity.OsCaption;
-            p["os_arch"] = Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit";
-            p["processor"] = MachineIdentity.Wmi("Win32_Processor", "Name");
-            p["cpu_cores"] = Environment.ProcessorCount;
-            p["ram_total_gb"] = ramTotal;
-            p["ip_address"] = ip;
-            p["mac_address"] = mac;
-            p["logged_user"] = MachineIdentity.LoggedUser(_isService);
-            p["uptime_hours"] = Telemetry.UptimeHours();
+            p["assetTag"] = assetTag;
+            p["os"] = osDict;
+            p["hardware"] = hwDict;
+            p["network"] = network;
+            p["disks"] = disks;
+            p["volumes"] = volumes;
+            if (battery != null) p["battery"] = battery;
+            p["security"] = secDict;
+            p["software"] = CollectInstalledSoftwareNative();
             return p;
         }
     }
@@ -7109,6 +8296,7 @@ namespace NexusITAM
             {
                 try { File.Delete(Path.Combine(desktop, name)); } catch { }
             }
+            AccessPolicyEnforcer.RemoveAll();
             ProtocolRegistrar.Unregister();
             KillOthers();
             // O executavel em uso so sai depois que este processo termina.
@@ -8284,7 +9472,12 @@ namespace NexusITAM
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Matricula: {1}  |  Empresa: {2}  |  ID: {3}", _engine.Enrolled ? "OK" : "PENDENTE", _engine.Enrolled ? "Ativa" : "Nao matriculado", string.IsNullOrEmpty(_engine.TenantId) ? "-" : _engine.TenantId, _engine.AccessId));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Equipamento: {0}  |  Patrimonio: {1}  |  Usuario: {2}", Environment.MachineName, patrimonyLabel, Environment.UserName));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Rede (IPv4 / MAC): {1} / {2}", string.IsNullOrEmpty(ip) ? "AVISO" : "OK", string.IsNullOrEmpty(ip) ? "sem IP" : ip, string.IsNullOrEmpty(mac) ? "sem MAC" : mac));
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Politica Remota: {0}  |  Anti-Standby AC: {1}", Ui.FormatPolicyPt(policyMode), keepAc ? "Ativo" : "Inativo"));
+                bool accessCtrl = svcUp ? health.accessControlActive : _engine.AccessControlActive;
+                int blockedDomCount = svcUp ? health.blockedDomainsCount : AccessPolicyEnforcer.LastBlockedDomainsCount;
+                string accessCtrlText = LocalPolicy.DisableAccessControl
+                    ? "Travado por GPO local"
+                    : (accessCtrl ? string.Format(CultureInfo.InvariantCulture, "Ativo ({0} dominio(s) bloqueado(s))", blockedDomCount) : "Inativo");
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Politica Remota: {0}  |  Anti-Standby AC: {1}  |  Restricao Web/Apps: {2}", Ui.FormatPolicyPt(policyMode), keepAc ? "Ativo" : "Inativo", accessCtrlText));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Recursos: CPU {0}% | RAM {1}% ({2}/{3} GB) | Disco {4}% ({5} GB livres)", cpu, ramPct, ramUsed, ramTotal, diskPct, diskFree));
                 string err = !string.IsNullOrEmpty(health.lastError) ? health.lastError : _engine.LastErrorMessage;
                 if (!string.IsNullOrEmpty(err) && _currentBadgeText != "CONECTADO")

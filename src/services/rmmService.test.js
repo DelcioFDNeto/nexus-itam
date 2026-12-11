@@ -23,6 +23,7 @@ vi.mock('./firebase', () => ({ db: {} }));
 const { deleteDoc, setDoc, updateDoc } = await import('firebase/firestore');
 const {
   ALL_REMOTE_COMMANDS,
+  DEFAULT_ACCESS_RESTRICTIONS,
   HIGH_RISK_COMMANDS,
   MAX_COMMAND_LENGTH,
   buildAgentSelfUpdateScript,
@@ -38,7 +39,10 @@ const {
   extractDeviceMacs,
   findLiveDeviceForAsset,
   normalizeMacAddress,
+  resolveAccessRestrictions,
   sanitizeAuditDetail,
+  sanitizeBlockedDomains,
+  sanitizeBlockedProcesses,
   selectWakeRelayPeers,
   stopRemoteSession,
   dispatchRemoteCommand,
@@ -100,6 +104,7 @@ describe('rmmService', () => {
       heartbeatSeconds: 30,
       keepAwakeOnAc: false,
       allowedCommands: ALL_REMOTE_COMMANDS,
+      accessRestrictions: DEFAULT_ACCESS_RESTRICTIONS,
     });
     expect(resolveRuntimePolicy({ remoteAccess: 'sempre', heartbeatSeconds: 5, keepAwakeOnAc: true })).toMatchObject({
       remoteAccess: 'consent',
@@ -361,5 +366,41 @@ describe('rmmService', () => {
     const allDisp = writes();
     expect(allDisp['agentControl/acme_dev-peer'].pendingCommand.type).toBe('wake_display');
     expect(JSON.parse(allDisp['agentControl/acme_dev-peer'].pendingCommand.command)).toEqual({ holdMinutes: 20 });
+  });
+
+  it('sanitiza dominios e processos de accessRestrictions protegendo Nexus/Firebase e sistema operacional', () => {
+    expect(
+      sanitizeBlockedDomains([
+        'https://www.Instagram.com/reels/123',
+        '*.facebook.com',
+        'instagram.com',
+        'itam-nexus.web.app',
+        'firestore.googleapis.com',
+        'itam-api-164-152-195-199.sslip.io',
+        'invalido',
+      ])
+    ).toEqual(['instagram.com', 'facebook.com']);
+
+    expect(
+      sanitizeBlockedProcesses(['uTorrent', 'utorrent.exe', 'explorer.exe', 'NexusAgent.exe', 'steam'])
+    ).toEqual(['utorrent.exe', 'steam.exe']);
+
+    expect(
+      resolveAccessRestrictions({
+        enabled: true,
+        downloadRestriction: 99,
+        blockedDomains: ['tiktok.com', 'itam-nexus.web.app'],
+        blockUserDirExecutables: true,
+        blockedProcesses: ['anydesk', 'svchost.exe'],
+      })
+    ).toEqual({
+      enabled: true,
+      blockedDomains: ['tiktok.com'],
+      downloadRestriction: 0,
+      blockUserDirExecutables: true,
+      blockExtensions: false,
+      disableDnsOverHttps: true,
+      blockedProcesses: ['anydesk.exe'],
+    });
   });
 });

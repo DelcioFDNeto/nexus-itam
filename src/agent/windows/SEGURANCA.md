@@ -1,4 +1,4 @@
-# NexusAgent — segurança, confiança e controle local (3.7)
+# NexusAgent — segurança, confiança e controle local (3.9)
 
 ## Por que o Windows bloqueava o agente
 
@@ -52,6 +52,7 @@ travado. Chave `HKLM\SOFTWARE\Policies\NexusITAM` (GPO/Intune), valores DWORD
 | `RequireConsent` | Sessão "sem supervisão" vira "com consentimento" (o colaborador precisa aceitar). |
 | `DisableAgentUpdate` | Recusa atualização remota. |
 | `DisableKeepAwake` | Impede o agente de manter o computador acordado na tomada (AC) pela política da empresa. |
+| `DisableAccessControl` | Desativa bloqueios de sites/downloads/executáveis/processos na máquina (exceção local para diretoria/TI). |
 | `TrustedHosts` (REG_MULTI_SZ) | Hosts extras da empresa (ex.: domínio próprio do gateway). |
 
 Exemplo (`.reg`):
@@ -78,6 +79,8 @@ Logs do Windows > Aplicativo, origem **Nexus ITAM Agent**:
 | 1200 / 1201 / 1202 | Sessão remota iniciada / encerrada / não iniciada |
 | 1300 / 1301 | Atualização aplicada / recusada ou revertida |
 | 1400 | Abertura `nexusvault://` recusada |
+| 1500 / 1501 | Política de controle de acesso (sites/downloads/apps) aplicada / removida |
+| 1502 | Processo proibido encerrado automaticamente pela política da empresa |
 
 ## Política da empresa (console)
 

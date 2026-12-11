@@ -74,6 +74,104 @@ export const HIGH_RISK_COMMANDS = [
 
 export const isHighRiskCommand = (type) => HIGH_RISK_COMMANDS.includes(type);
 
+export const DOWNLOAD_RESTRICTION_LEVELS = {
+  0: 'Liberado (padrão do navegador)',
+  1: 'Bloquear downloads perigosos',
+  2: 'Bloquear executáveis e downloads indesejados (Recomendado)',
+  3: 'Bloquear todos os downloads nos navegadores',
+};
+
+export const ACCESS_RESTRICTION_PRESETS = {
+  social: {
+    label: 'Redes Sociais',
+    domains: ['instagram.com', 'facebook.com', 'tiktok.com', 'x.com', 'twitter.com', 'threads.net', 'snapchat.com', 'kwai.com'],
+  },
+  streaming: {
+    label: 'Streaming & Jogos',
+    domains: ['netflix.com', 'twitch.tv', 'primevideo.com', 'disneyplus.com', 'roblox.com', 'steampowered.com', 'epicgames.com'],
+  },
+  messengers: {
+    label: 'Mensageiros Web',
+    domains: ['web.whatsapp.com', 'web.telegram.org', 'discord.com'],
+  },
+};
+
+const DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const PROTECTED_DOMAINS = new Set([
+  'itam-nexus.web.app',
+  'portal-itam-nexus.web.app',
+  'itam-nexus.firebaseapp.com',
+  'firestore.googleapis.com',
+  'identitytoolkit.googleapis.com',
+  'securetoken.googleapis.com',
+  'googleapis.com',
+]);
+const PROCESS_PATTERN = /^[a-z0-9][a-z0-9._-]{1,63}$/i;
+const PROTECTED_PROCESSES = new Set([
+  'explorer.exe', 'svchost.exe', 'lsass.exe', 'csrss.exe', 'winlogon.exe',
+  'services.exe', 'smss.exe', 'system', 'nexusagent.exe', 'cmd.exe', 'powershell.exe',
+]);
+
+export const sanitizeBlockedDomains = (input) => {
+  const raw = Array.isArray(input) ? input : String(input || '').split(/[\r\n,;]+/);
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    let d = String(item || '').trim().toLowerCase();
+    d = d.replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/:\d+$/, '').replace(/^\*\.?/, '').replace(/^www\./, '').replace(/\.$/, '');
+    if (!d || !DOMAIN_PATTERN.test(d)) continue;
+    if (PROTECTED_DOMAINS.has(d) || d.endsWith('.sslip.io') || d.endsWith('.googleapis.com') || d.endsWith('.firebaseapp.com')) continue;
+    if (!seen.has(d)) {
+      seen.add(d);
+      out.push(d);
+      if (out.length >= 100) break;
+    }
+  }
+  return out;
+};
+
+export const sanitizeBlockedProcesses = (input) => {
+  const raw = Array.isArray(input) ? input : String(input || '').split(/[\r\n,;]+/);
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    let p = String(item || '').trim().toLowerCase();
+    if (!p) continue;
+    if (!p.endsWith('.exe')) p = `${p}.exe`;
+    if (!PROCESS_PATTERN.test(p) || PROTECTED_PROCESSES.has(p)) continue;
+    if (!seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+      if (out.length >= 40) break;
+    }
+  }
+  return out;
+};
+
+export const DEFAULT_ACCESS_RESTRICTIONS = {
+  enabled: false,
+  blockedDomains: [],
+  downloadRestriction: 0,
+  blockUserDirExecutables: false,
+  blockExtensions: false,
+  disableDnsOverHttps: true,
+  blockedProcesses: [],
+};
+
+export const resolveAccessRestrictions = (raw = {}) => {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const level = Number(r.downloadRestriction);
+  return {
+    enabled: Boolean(r.enabled),
+    blockedDomains: sanitizeBlockedDomains(r.blockedDomains),
+    downloadRestriction: Number.isInteger(level) && level >= 0 && level <= 3 ? level : 0,
+    blockUserDirExecutables: Boolean(r.blockUserDirExecutables),
+    blockExtensions: Boolean(r.blockExtensions),
+    disableDnsOverHttps: typeof r.disableDnsOverHttps === 'boolean' ? r.disableDnsOverHttps : true,
+    blockedProcesses: sanitizeBlockedProcesses(r.blockedProcesses),
+  };
+};
+
 /** Politica de execucao das maquinas quando a empresa ainda nao gravou a sua. */
 export const DEFAULT_RUNTIME_POLICY = {
   remoteAccess: 'consent',
@@ -81,6 +179,7 @@ export const DEFAULT_RUNTIME_POLICY = {
   heartbeatSeconds: 30,
   keepAwakeOnAc: false,
   allowedCommands: ALL_REMOTE_COMMANDS,
+  accessRestrictions: DEFAULT_ACCESS_RESTRICTIONS,
 };
 
 /** Primeira versao do agente com update_agent verificado (SHA-256 + assinatura) e relay com token. */
@@ -235,19 +334,29 @@ export const compareDevicesByPriority = (a, b, nowMs = Date.now()) => {
   return 0;
 };
 
+const compactDeviceId = (v) => normDeviceStr(v).replace(/[^A-Z0-9]/g, '');
+
+const normalizeTagForMatch = (v) => {
+  const parts = normDeviceStr(v).split(/[\s_-]+/).filter(Boolean);
+  if (!parts.length) return '';
+  const last = parts[parts.length - 1];
+  if (/^\d+$/.test(last)) parts[parts.length - 1] = String(Number(last));
+  return parts.join('-');
+};
+
 const deviceMatchesAsset = (d, asset) => {
   if (!d || !asset || d.status === 'revoked') return false;
   const assetKey = normDeviceStr(asset.agent?.deviceKey || asset.agentDeviceKey);
-  const assetSn = normDeviceStr(asset.serialNumber);
+  const assetSn = compactDeviceId(asset.serialNumber);
   const assetDid = normDeviceStr(asset.agent?.deviceId || asset.deviceId);
-  const assetInternal = normDeviceStr(asset.internalId);
+  const assetInternal = normalizeTagForMatch(asset.internalId);
   const assetHost = normDeviceStr(asset.agent?.hostname || asset.hostname);
 
   if (d.assetId && d.assetId === asset.id) return true;
   if (assetKey && normDeviceStr(d.deviceKey) === assetKey) return true;
   if (assetDid && normDeviceStr(d.deviceId) === assetDid) return true;
-  if (isUsableSerialForMatch(assetSn) && normDeviceStr(d.serialNumber) === assetSn) return true;
-  if (assetInternal && (normDeviceStr(d.internalId) === assetInternal || normDeviceStr(d.hostname) === assetInternal)) return true;
+  if (isUsableSerialForMatch(asset.serialNumber) && compactDeviceId(d.serialNumber) === assetSn) return true;
+  if (assetInternal && (normalizeTagForMatch(d.internalId) === assetInternal || normalizeTagForMatch(d.hostname) === assetInternal)) return true;
   if (assetHost && normDeviceStr(d.hostname) === assetHost) return true;
   return false;
 };
@@ -397,6 +506,7 @@ export const resolveRuntimePolicy = (data = {}) => ({
   commandsEnabled: typeof data?.commandsEnabled === 'boolean' ? data.commandsEnabled : DEFAULT_RUNTIME_POLICY.commandsEnabled,
   heartbeatSeconds: Math.min(900, Math.max(30, Number(data?.heartbeatSeconds) || DEFAULT_RUNTIME_POLICY.heartbeatSeconds)),
   keepAwakeOnAc: typeof data?.keepAwakeOnAc === 'boolean' ? data.keepAwakeOnAc : DEFAULT_RUNTIME_POLICY.keepAwakeOnAc,
+  accessRestrictions: resolveAccessRestrictions(data?.accessRestrictions),
   // Sem lista gravada (empresas anteriores a 3.6): todos os tipos, como antes.
   allowedCommands: Array.isArray(data?.allowedCommands)
     ? ALL_REMOTE_COMMANDS.filter((type) => data.allowedCommands.includes(type))

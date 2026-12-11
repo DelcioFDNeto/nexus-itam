@@ -145,7 +145,7 @@ import { buildZipArchive } from '../../service-storage/src/services/zipBuilder.j
 import { buildOpenApiSpec, renderDocsHtml } from './openapiSpec.js';
 
 const GATEWAY_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CURRENT_AGENT_VERSION = '3.8.0';
+const CURRENT_AGENT_VERSION = '3.9.0';
 const COMPUTER_ASSET_TYPES_RE = /note|laptop|comp|desk|serv|workstation|all-in-one|pc/i;
 
 function loadBundledAgentBinary() {
@@ -160,6 +160,24 @@ function loadBundledAgentBinary() {
       if (fs.existsSync(filePath)) {
         const buf = fs.readFileSync(filePath);
         if (buf.length > 30_000) return buf;
+      }
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return null;
+}
+
+function loadBundledCollectorScript() {
+  const candidates = [
+    path.resolve(GATEWAY_DIR, '../../shared/assets/NexusAgent.ps1'),
+    '/app/shared/assets/NexusAgent.ps1',
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const buf = fs.readFileSync(filePath);
+        if (buf.length > 500) return buf;
       }
     } catch {
       /* try next candidate */
@@ -952,11 +970,14 @@ export async function buildApiGateway(opts = {}) {
         : 'Aviso: token de matrícula do tenant ainda não sincronizado pelo administrador de TI.',
     ].join('\r\n');
 
-    const zipBuffer = buildZipArchive([
+    const collectorBuf = loadBundledCollectorScript();
+    const zipEntries = [
       { name: 'NexusAgent.exe', buffer: exeBuf },
+      ...(collectorBuf ? [{ name: 'NexusAgent.ps1', buffer: collectorBuf }] : []),
       { name: 'config.json', buffer: Buffer.from(JSON.stringify(configPayload, null, 2), 'utf8') },
       { name: 'LEIA-ME.txt', buffer: Buffer.from(`\uFEFF${readmeLines}`, 'utf8') },
-    ]);
+    ];
+    const zipBuffer = buildZipArchive(zipEntries);
 
     const safeTag = (resolvedPatrimony || tenantId).replace(/[^A-Za-z0-9._-]+/g, '-');
     const fileName = `NexusAgent-${safeTag}.zip`;

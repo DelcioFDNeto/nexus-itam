@@ -215,6 +215,7 @@ const pickInternalId = (inventory, assets, naming) => {
 };
 
 export const MATCH_LABELS = {
+  deviceKey: 'chave do agente',
   deviceId: 'identificador do dispositivo',
   internalId: 'patrimônio',
   serialNumber: 'número de série',
@@ -222,12 +223,25 @@ export const MATCH_LABELS = {
   'hostname+mac': 'nome e MAC',
 };
 
-const modelFrom = (inventory) => {
-  const model = [vendorName(inventory.hardware.manufacturer), isUsableId(inventory.hardware.model) ? inventory.hardware.model : '']
-    .filter(Boolean)
-    .join(' ')
-    .trim();
-  return model || inventory.hostname || 'Equipamento coletado pelo Agente ITAM';
+const hardwareModelFrom = (inventory) => {
+  const vendor = vendorName(inventory.hardware.manufacturer);
+  const rawModel = isUsableId(inventory.hardware.model) ? inventory.hardware.model : '';
+  if (!rawModel) return '';
+  if (vendor && rawModel.toLowerCase().startsWith(vendor.toLowerCase())) return rawModel.trim();
+  return [vendor, rawModel].filter(Boolean).join(' ').trim();
+};
+
+const modelFrom = (inventory) =>
+  hardwareModelFrom(inventory) || inventory.hostname || 'Equipamento coletado pelo Agente ITAM';
+
+const isPlaceholderAssetModel = (current, inventory) => {
+  const cur = text(current?.model).toUpperCase();
+  if (!cur) return true;
+  if (/EQUIPAMENTO COLETADO PELO AGENTE/i.test(cur)) return true;
+  const host = text(inventory.hostname).toUpperCase();
+  const prevHost = text(current?.agent?.hostname).toUpperCase();
+  const internal = text(current?.internalId).toUpperCase();
+  return (Boolean(host) && cur === host) || (Boolean(prevHost) && cur === prevHost) || (Boolean(internal) && cur === internal);
 };
 
 /**
@@ -282,8 +296,17 @@ export const registerAgentAsset = async (payload, options = {}) => {
       specs: specsFrom(inventory, current.specs),
       updatedAt: serverTimestamp(),
     };
+    const realHwModel = hardwareModelFrom(inventory);
+    if (realHwModel && isPlaceholderAssetModel(current, inventory)) {
+      patch.model = realHwModel;
+    }
+    if (current.type === 'Computador' && inventory.type === 'Notebook') {
+      patch.type = 'Notebook';
+    }
     if (!isUsableId(current.serialNumber) && inventory.serialNumber) patch.serialNumber = inventory.serialNumber;
-    if (!text(current.brand) && vendorName(inventory.hardware.manufacturer)) patch.brand = vendorName(inventory.hardware.manufacturer);
+    if ((!text(current.brand) || text(current.brand).toLowerCase() === 'geral') && vendorName(inventory.hardware.manufacturer)) {
+      patch.brand = vendorName(inventory.hardware.manufacturer);
+    }
     const tag = inventory.explicitInternalId || inventory.assetTag || inventory.hostnameTag;
     if (!text(current.internalId) && tag && !(ctx.existingAssets || []).some((a) => a.id !== current.id && text(a.internalId).toUpperCase() === tag.toUpperCase())) {
       patch.internalId = tag;
@@ -528,9 +551,16 @@ export const processAgentInbox = async ({ tenantId, user, ids = null, max = 50, 
       continue;
     }
     try {
-      const inventory = normalizeInventory(claimed.payload || {});
+      const mergedPayload = {
+        ...(claimed.payload || {}),
+        ...(claimed.deviceKey && !claimed.payload?.deviceKey ? { deviceKey: claimed.deviceKey } : {}),
+        ...(claimed.internalId && !claimed.payload?.internalId ? { internalId: claimed.internalId } : {}),
+        ...(claimed.serialNumber && !claimed.payload?.serialNumber ? { serialNumber: claimed.serialNumber } : {}),
+        ...(claimed.hostname && !claimed.payload?.hostname ? { hostname: claimed.hostname } : {}),
+      };
+      const inventory = normalizeInventory(mergedPayload);
       if (canCreate && !findAgentAsset(inventory, ctx.existingAssets)) await canCreate();
-      const result = await registerAgentAsset(claimed.payload || {}, { tenantId, user, context: ctx, namingConfig: ctx.namingConfig, source: claimed.source, deviceKey: claimed.deviceKey });
+      const result = await registerAgentAsset(mergedPayload, { tenantId, user, context: ctx, namingConfig: ctx.namingConfig, source: claimed.source, deviceKey: claimed.deviceKey });
       await finishSubmission(claimed, { status: 'processed', result, error: deleteField() });
       summary.processed += 1;
       summary[result.action] += 1;
