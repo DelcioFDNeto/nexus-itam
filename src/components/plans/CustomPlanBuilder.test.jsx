@@ -83,19 +83,20 @@ describe('CustomPlanBuilder', () => {
     fireEvent.click(screen.getByRole('switch', { name: /Whitelabel completo/i }));
     expect(screen.getByText(/Alterações não salvas/i)).toBeInTheDocument();
 
-    const dirtyEvent = new Event('beforeunload', { cancelable: true });
-    window.dispatchEvent(dirtyEvent);
-    expect(dirtyEvent.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      const dirtyEvent = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(dirtyEvent);
+      expect(dirtyEvent.defaultPrevented).toBe(true);
+    });
 
     fireEvent.click(screen.getByRole('button', { name: /Salvar e Aplicar Plano Personalizado/i }));
 
     await waitFor(() => {
       expect(screen.queryByText(/Alterações não salvas/i)).not.toBeInTheDocument();
+      const afterSaveEvent = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(afterSaveEvent);
+      expect(afterSaveEvent.defaultPrevented).toBe(false);
     });
-
-    const afterSaveEvent = new Event('beforeunload', { cancelable: true });
-    window.dispatchEvent(afterSaveEvent);
-    expect(afterSaveEvent.defaultPrevented).toBe(false);
   });
 
   it('mantém estado dirty quando onApplyContract falha', async () => {

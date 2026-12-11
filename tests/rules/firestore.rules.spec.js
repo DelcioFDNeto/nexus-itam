@@ -292,11 +292,15 @@ describe('suspensao e isolamento', () => {
 
 // -----------------------------------------------------------------------------
 describe('empresa, configuracoes e segredos', () => {
-  it('owner renomeia a empresa, mas nao troca plano, status ou limites', async () => {
+  it('owner renomeia a empresa e personaliza contrato, mas nao altera status, ownerUid ou chaves extras; admin nao edita tenant', async () => {
     const db = as('owner1');
     await assertSucceeds(updateDoc(doc(db, 'tenants', 'acme'), { companyName: 'ACME S.A.' }));
-    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { plan: 'enterprise' }));
-    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { status: 'active', overrides: { maxAssets: 1 } }));
+    await assertSucceeds(updateDoc(doc(db, 'tenants', 'acme'), { plan: 'custom', overrides: { maxAssets: 250 } }));
+    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { status: 'suspended' }));
+    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { ownerUid: 'admin1' }));
+    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { id: 'outro' }));
+    await assertFails(updateDoc(doc(db, 'tenants', 'acme'), { billingBypass: true }));
+    await assertFails(updateDoc(doc(as('admin1'), 'tenants', 'acme'), { plan: 'enterprise' }));
   });
 
   it('master altera plano e ajustes da empresa', async () => {

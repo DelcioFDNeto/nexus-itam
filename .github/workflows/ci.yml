@@ -26,6 +26,9 @@ jobs:
     - name: Install Root Dependencies (React 19 Console)
       run: npm ci
 
+    - name: Install Collaborator Portal Dependencies (Vue 3 E2E Tests)
+      run: npm --prefix portal-colaborador ci
+
     - name: Run Linter (React 19 + Fastify Microservices)
       run: npm run lint
 
