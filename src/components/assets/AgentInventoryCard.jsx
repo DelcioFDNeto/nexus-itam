@@ -516,11 +516,11 @@ const AgentInventoryCard = ({ asset }) => {
       )}
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4 rounded-2xl bg-gray-50 dark:bg-zinc-900/50 border border-gray-100 dark:border-zinc-800 p-4">
-        <Fact label="Hostname" value={asset.agent?.hostname || liveDevice?.hostname} mono />
-        <Fact label="Usuário logado" value={asset.agent?.loggedUser || liveDevice?.loggedUser} />
-        <Fact label="IP / MAC" value={[asset.agent?.ip || liveDevice?.ipAddress, asset.agent?.mac || liveDevice?.macAddress].filter(Boolean).join(' · ')} mono />
+        <Fact label="Hostname" value={liveDevice?.hostname || asset.agent?.hostname} mono />
+        <Fact label="Usuário logado" value={liveDevice?.loggedUser || asset.agent?.loggedUser} />
+        <Fact label="IP / MAC" value={[liveDevice?.ipAddress || asset.agent?.ip, liveDevice?.macAddress || asset.agent?.mac].filter(Boolean).join(' · ')} mono />
         <Fact label="Domínio" value={asset.agent?.domain || inventory?.domain} />
-        <Fact label="Sistema" value={[asset.agent?.os || liveDevice?.osCaption, asset.agent?.osBuild && `build ${asset.agent.osBuild}`].filter(Boolean).join(' ')} />
+        <Fact label="Sistema" value={[liveDevice?.osCaption || asset.agent?.os, asset.agent?.osBuild && `build ${asset.agent.osBuild}`].filter(Boolean).join(' ')} />
         <Fact label="Ligado desde" value={formatDate(asset.agent?.lastBoot)} />
         <Fact label="Antivírus" value={antivirus} />
         <Fact label="Firewall" value={sec?.firewall || '—'} />

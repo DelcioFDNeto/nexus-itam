@@ -293,14 +293,20 @@ export const registerAgentAsset = async (payload, options = {}) => {
     ? { at: new Date().toISOString(), summary: changes.map((c) => c.label).join(', ') }
     : current?.agent?.lastChange || null;
   const agent = agentSummary(inventory, alerts, lastChange, payload.source || options.source, options.deviceKey || payload.deviceKey);
-  // Coleta sem identidade (agente antigo, sem permissao) nao apaga a ja conhecida.
-  if (current?.agent) {
+  // Coleta sem identidade (agente antigo, sem permissao) nao apaga a ja conhecida,
+  // mas nao preserva dados antigos se o vinculo anterior era de outra maquina/hostname.
+  const samePreviousMachine =
+    !current?.agent?.hostname ||
+    !inventory.hostname ||
+    text(current.agent.hostname).toLowerCase() === text(inventory.hostname).toLowerCase();
+  if (current?.agent && samePreviousMachine) {
     if (!agent.deviceId && current.agent.deviceId) agent.deviceId = current.agent.deviceId;
     if (!agent.deviceKey && current.agent.deviceKey) agent.deviceKey = current.agent.deviceKey;
     if (!agent.mac && current.agent.mac) agent.mac = current.agent.mac;
   }
   const batch = writeBatch(db);
   let result;
+  let appliedPatch = null;
 
   if (current) {
     const patch = {
@@ -331,6 +337,7 @@ export const registerAgentAsset = async (payload, options = {}) => {
       }
     }
     if (!text(current.location) && networkLocation && !current.transit) patch.location = networkLocation.name;
+    appliedPatch = patch;
     batch.update(assetRef, patch);
     result = { action: 'updated', assetId: current.id, internalId: current.internalId || patch.internalId || '', matchField: match.matchField };
   } else {
@@ -418,12 +425,12 @@ export const registerAgentAsset = async (payload, options = {}) => {
         .syncAssetsBatch([
           {
             internalId: syncTag,
-            type: current?.type || inventory.type || 'Computador',
-            brand: current?.brand || vendorName(inventory.hardware.manufacturer) || 'Geral',
-            model: current?.model || modelFrom(inventory),
-            serialNumber: current?.serialNumber || inventory.serialNumber || null,
+            type: appliedPatch?.type || current?.type || inventory.type || 'Computador',
+            brand: appliedPatch?.brand || current?.brand || vendorName(inventory.hardware.manufacturer) || 'Geral',
+            model: appliedPatch?.model || current?.model || modelFrom(inventory),
+            serialNumber: appliedPatch?.serialNumber || current?.serialNumber || inventory.serialNumber || null,
             status: current?.status || 'Em Uso',
-            location: current?.location || networkLocation?.name || undefined,
+            location: appliedPatch?.location || current?.location || networkLocation?.name || undefined,
             assignedToName,
             assignedToEmail,
             specs: specsFrom(inventory, current?.specs),

@@ -22,14 +22,16 @@ import { AGENT_VERSION, agentHealth, ALERT_LABELS, isAgentOutdated } from '../..
 import { isRetired } from '../../utils/assetStatus';
 import { can } from '../../utils/permissions';
 import {
+  assignLiveDevicesToAssets,
+  detectDuplicateAgentAssets,
   detectDuplicateLiveDevices,
   dispatchAgentUpdate,
   dispatchBatchAgentUpdate,
   dispatchWakeDevice,
   extractDeviceMacs,
-  findLiveDeviceForAsset,
   formatAccessId,
   isDeviceOnline,
+  reconcileDuplicateAgentAssets,
   revokeAgentDevice,
   unifyAgentDevices,
 } from '../../services/rmmService';
@@ -74,10 +76,23 @@ const FleetTab = ({
   const [wakingKey, setWakingKey] = useState('');
   const [batchUpdating, setBatchUpdating] = useState(false);
   const [unifyingDuplicates, setUnifyingDuplicates] = useState(false);
+  const [reconcilingAssets, setReconcilingAssets] = useState(false);
   const [removingKey, setRemovingKey] = useState('');
 
   const canManageAgents = can(currentUser, 'agent:manage');
   const active = useMemo(() => assets.filter((a) => !isRetired(a.status) || a.agent), [assets]);
+
+  // Atribuicao exclusiva 1-para-1: garante que o mesmo agente (ex.: 458 346 018) nunca apareca em 2 ativos
+  const assignedLiveByAssetId = useMemo(
+    () => assignLiveDevicesToAssets(active, liveDevices),
+    [active, liveDevices]
+  );
+
+  // Detecta ativos duplicados criados antes (ex.: SHL-BEL-CPU-001 com hostname SHL-ANA-NTB-005)
+  const duplicateAssetPairs = useMemo(
+    () => detectDuplicateAgentAssets(active, liveDevices),
+    [active, liveDevices]
+  );
 
   // Detecta matrículas duplicadas/antigas (ex.: máquina formatada que gerou novo deviceKey)
   const duplicateGroups = useMemo(
@@ -101,9 +116,9 @@ const FleetTab = ({
   const managed = useMemo(() => {
     const matchedDeviceKeys = new Set();
     const list = active
-      .filter((a) => a.agent || findLiveDeviceForAsset(a, liveDevices))
+      .filter((a) => a.agent || assignedLiveByAssetId.has(a.id))
       .map((a) => {
-        const live = findLiveDeviceForAsset(a, liveDevices);
+        const live = assignedLiveByAssetId.get(a.id) || null;
         if (live?.deviceKey) matchedDeviceKeys.add(live.deviceKey);
         const onlineNow = isDeviceOnline(live);
         const accessId = formatAccessId(live || a.agent?.deviceKey || a.serialNumber || a.internalId);
@@ -154,7 +169,7 @@ const FleetTab = ({
     });
 
     return list;
-  }, [active, liveDevices, staleDays, supersededDeviceKeys]);
+  }, [active, assignedLiveByAssetId, liveDevices, staleDays, supersededDeviceKeys]);
 
   const outdatedItems = useMemo(
     () => managed.filter((a) => a.outdated && (a.liveDevice?.deviceKey || a.agent?.deviceKey)),
@@ -162,8 +177,8 @@ const FleetTab = ({
   );
 
   const uncovered = useMemo(
-    () => active.filter((a) => !a.agent && !findLiveDeviceForAsset(a, liveDevices) && !isRetired(a.status) && AGENT_TYPES.has(a.type)),
-    [active, liveDevices]
+    () => active.filter((a) => !a.agent && !assignedLiveByAssetId.has(a.id) && !isRetired(a.status) && AGENT_TYPES.has(a.type)),
+    [active, assignedLiveByAssetId]
   );
 
   const alertCounts = useMemo(() => {
@@ -194,10 +209,13 @@ const FleetTab = ({
           a.accessId,
           a.accessId?.replace(/\s+/g, ''),
           a.model,
+          a.liveDevice?.hostname,
           a.agent?.hostname,
+          a.liveDevice?.loggedUser,
           a.agent?.loggedUser,
           a.assignedTo,
           a.location,
+          a.liveDevice?.ipAddress,
           a.agent?.ip,
           a.agentVersion,
         ].join(' ')
@@ -329,6 +347,32 @@ const FleetTab = ({
       toast.error(e?.message || 'Falha na atualização em lote.');
     } finally {
       setBatchUpdating(false);
+    }
+  };
+
+  const handleReconcileDuplicateAssets = async () => {
+    if (!tenantId || !duplicateAssetPairs.length) return;
+    const summaryList = duplicateAssetPairs
+      .map((p) => `${p.duplicateAsset.internalId || p.duplicateAsset.id} → ${p.primaryAsset.internalId}`)
+      .join(', ');
+    const ok = await confirm({
+      title: `Unificar ${duplicateAssetPairs.length} ativo(s) duplicado(s)?`,
+      message: `Os dados de hardware, serial e inventário de ${summaryList} serão transferidos para o patrimônio correto e os cadastros duplicados serão removidos.`,
+      confirmLabel: 'Unificar e corrigir',
+    });
+    if (!ok) return;
+    setReconcilingAssets(true);
+    try {
+      const res = await reconcileDuplicateAgentAssets({
+        tenantId,
+        duplicates: duplicateAssetPairs,
+        user: currentUser,
+      });
+      toast.success(`${res.merged} vínculo(s) corrigido(s) e ${res.deleted} duplicata(s) removida(s)!`);
+    } catch (e) {
+      toast.error(e?.message || 'Não foi possível unificar os ativos duplicados.');
+    } finally {
+      setReconcilingAssets(false);
     }
   };
 
@@ -483,6 +527,39 @@ const FleetTab = ({
           </button>
         </div>
       </form>
+
+      {/* Banner de Unificacao de Ativos Duplicados (ex.: SHL-BEL-CPU-001 -> SHL-ANA-NTB-005) */}
+      {canManageAgents && duplicateAssetPairs.length > 0 && (
+        <div className="p-3.5 rounded-xl bg-rose-50/90 dark:bg-rose-950/25 border border-rose-300/80 dark:border-rose-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="w-9 h-9 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-700 dark:text-rose-300 flex items-center justify-center shrink-0">
+              <GitMerge size={17} aria-hidden="true" />
+            </div>
+            <div>
+              <h3 className="font-bold text-xs sm:text-sm text-rose-950 dark:text-rose-100">
+                {duplicateAssetPairs.length === 1
+                  ? '1 ativo duplicado com vínculo trocado detectado'
+                  : `${duplicateAssetPairs.length} ativos duplicados com vínculo trocado detectados`}
+              </h3>
+              <p className="text-xs text-rose-800 dark:text-rose-200/90 mt-0.5">
+                {duplicateAssetPairs
+                  .map((p) => `${p.duplicateAsset.internalId || p.duplicateAsset.id} → ${p.primaryAsset.internalId}`)
+                  .join(' · ')}{' '}
+                (transfere hardware, serial e inventário para o patrimônio correto e remove a duplicata).
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleReconcileDuplicateAssets}
+            disabled={reconcilingAssets}
+            className="inline-flex min-h-[44px] items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-black text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 shrink-0 tabular-nums"
+          >
+            <GitMerge size={14} className={reconcilingAssets ? 'animate-spin' : ''} />
+            {reconcilingAssets ? 'Corrigindo…' : `Unificar e Corrigir (${duplicateAssetPairs.length})`}
+          </button>
+        </div>
+      )}
 
       {/* Banner de Unificacao Pos-Formatacao / Matriculas Antigas Duplicadas */}
       {canManageAgents && duplicateGroups.length > 0 && (
@@ -678,14 +755,14 @@ const FleetTab = ({
                           />
                           {a.isStandaloneLive ? (
                             <span className="font-mono font-black text-sm text-gray-900 dark:text-[#fafafa] truncate">
-                              {a.agent?.hostname || a.internalId}
+                              {a.liveDevice?.hostname || a.agent?.hostname || a.internalId}
                             </span>
                           ) : (
                             <Link
                               to={`/assets/${a.id}`}
                               className="min-h-[44px] inline-flex items-center font-mono font-black text-sm text-gray-900 dark:text-[#fafafa] hover:text-brand-aa truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
                             >
-                              {a.agent?.hostname || a.internalId}
+                              {a.liveDevice?.hostname || a.agent?.hostname || a.internalId}
                             </Link>
                           )}
                           <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-mono text-xs font-bold tabular-nums">
@@ -826,14 +903,14 @@ const FleetTab = ({
                             />
                             {a.isStandaloneLive ? (
                               <span className="font-mono font-black whitespace-nowrap text-gray-900 dark:text-[#fafafa]">
-                                {a.agent?.hostname || a.internalId}
+                                {a.liveDevice?.hostname || a.agent?.hostname || a.internalId}
                               </span>
                             ) : (
                               <Link
                                 to={`/assets/${a.id}`}
                                 className="min-h-[44px] inline-flex items-center font-mono font-black whitespace-nowrap text-gray-900 dark:text-[#fafafa] hover:text-brand-aa focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
                               >
-                                {a.agent?.hostname || a.internalId}
+                                {a.liveDevice?.hostname || a.agent?.hostname || a.internalId}
                               </Link>
                             )}
                             <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-mono text-xs font-bold tabular-nums whitespace-nowrap shrink-0">

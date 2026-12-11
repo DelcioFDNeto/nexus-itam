@@ -1,12 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const batch = { set: vi.fn(), commit: vi.fn().mockResolvedValue() };
+const batch = { set: vi.fn(), update: vi.fn(), delete: vi.fn(), commit: vi.fn().mockResolvedValue() };
 
 vi.mock('firebase/firestore', () => ({
   collection: vi.fn((_db, name) => ({ name })),
   doc: vi.fn((_db, name, id) => ({ path: `${name}/${id}`, id })),
   deleteDoc: vi.fn(),
   deleteField: vi.fn(() => '__delete__'),
+  getDoc: vi.fn().mockResolvedValue({ exists: () => false }),
   getDocs: vi.fn().mockResolvedValue({ docs: [], size: 0 }),
   limit: vi.fn(),
   onSnapshot: vi.fn(),
@@ -26,11 +27,13 @@ const {
   DEFAULT_ACCESS_RESTRICTIONS,
   HIGH_RISK_COMMANDS,
   MAX_COMMAND_LENGTH,
+  assignLiveDevicesToAssets,
   buildAgentSelfUpdateScript,
   isCommandAllowed,
   newRemoteSessionId,
   clearRemoteInputEvents,
   computeSubnetPrefix24,
+  detectDuplicateAgentAssets,
   detectDuplicateLiveDevices,
   dispatchAgentUpdate,
   dispatchBatchAgentUpdate,
@@ -39,6 +42,7 @@ const {
   extractDeviceMacs,
   findLiveDeviceForAsset,
   normalizeMacAddress,
+  reconcileDuplicateAgentAssets,
   resolveAccessRestrictions,
   sanitizeAuditDetail,
   sanitizeBlockedDomains,
@@ -58,6 +62,8 @@ const writes = () => Object.fromEntries(batch.set.mock.calls.map(([ref, data]) =
 describe('rmmService', () => {
   beforeEach(() => {
     batch.set.mockClear();
+    batch.update.mockClear();
+    batch.delete.mockClear();
     batch.commit.mockClear();
     deleteDoc.mockClear();
     setDoc.mockClear();
@@ -402,5 +408,78 @@ describe('rmmService', () => {
       disableDnsOverHttps: true,
       blockedProcesses: ['anydesk.exe'],
     });
+  });
+
+  it('atribui liveDevices 1-para-1 sem duplicar 458 346 018 e detecta/unifica SHL-BEL-CPU-001 em SHL-ANA-NTB-005', async () => {
+    const now = Date.parse('2026-12-11T20:35:00Z');
+    const seenNow = new Date(now - 5000).toISOString();
+    const assets = [
+      {
+        id: 'asset-005',
+        internalId: 'SHL-ANA-NTB-005',
+        type: 'Notebook',
+        location: 'Ananindeua',
+        agent: { hostname: 'SHL-ANA-NTB-004' }, // vinculo antigo cruzado
+      },
+      {
+        id: 'asset-004',
+        internalId: 'SHL-ANA-NTB-004',
+        type: 'Notebook',
+        location: 'Ananindeua',
+      },
+      {
+        id: 'asset-dup-cpu',
+        internalId: 'SHL-BEL-CPU-001',
+        type: 'Computador',
+        model: 'SHL-ANA-NTB-005',
+        serialNumber: 'NXKMDAL001512193C19501',
+        location: '',
+        notes: 'Cadastrado automaticamente pelo Agente ITAM (SHL-ANA-NTB-005).',
+        specs: { processor: 'Intel Core i5', ram: '16 GB' },
+        agent: { deviceKey: 'dk-458', hostname: 'SHL-ANA-NTB-005', ip: '192.168.100.15' },
+      },
+    ];
+    const liveDevices = [
+      {
+        deviceKey: 'dk-458',
+        accessId: '458 346 018',
+        hostname: 'SHL-ANA-NTB-005',
+        serialNumber: 'NXKMDAL001512193C19501',
+        ipAddress: '192.168.100.15',
+        loggedUser: 'SHL-ANA-NTB-005\\SHINERAY',
+        lastSeenAt: seenNow,
+      },
+      {
+        deviceKey: 'dk-795',
+        accessId: '795 311 624',
+        hostname: 'SHL-ANA-NTB-004',
+        serialNumber: 'PE0BBS2X',
+        ipAddress: '192.168.100.30',
+        loggedUser: 'SHL-ANA-NTB-004\\gleds',
+        lastSeenAt: new Date(now - 120_000).toISOString(),
+      },
+    ];
+
+    const assigned = assignLiveDevicesToAssets(assets, liveDevices, now);
+    expect(assigned.get('asset-005')?.deviceKey).toBe('dk-458');
+    expect(assigned.get('asset-004')?.deviceKey).toBe('dk-795');
+    expect(assigned.get('asset-dup-cpu')).toBeUndefined();
+
+    const dups = detectDuplicateAgentAssets(assets, liveDevices, now);
+    expect(dups).toHaveLength(1);
+    expect(dups[0].primaryAsset.id).toBe('asset-005');
+    expect(dups[0].duplicateAsset.id).toBe('asset-dup-cpu');
+
+    const res = await reconcileDuplicateAgentAssets({ tenantId: 'acme', duplicates: dups, user });
+    expect(res).toEqual({ merged: 1, deleted: 1 });
+    expect(batch.update).toHaveBeenCalledWith(
+      { path: 'assets/asset-005', id: 'asset-005' },
+      expect.objectContaining({
+        serialNumber: 'NXKMDAL001512193C19501',
+        agent: expect.objectContaining({ hostname: 'SHL-ANA-NTB-005', deviceKey: 'dk-458' }),
+        specs: expect.objectContaining({ processor: 'Intel Core i5', ram: '16 GB' }),
+      })
+    );
+    expect(batch.delete).toHaveBeenCalledWith({ path: 'assets/asset-dup-cpu', id: 'asset-dup-cpu' });
   });
 });

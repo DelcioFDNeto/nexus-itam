@@ -192,6 +192,24 @@ describe('findAgentAsset', () => {
         dupVsReal
       )
     ).toMatchObject({ asset: { id: 'real-004' }, matchField: 'internalId' });
+
+    // Mesmo se o ativo real SHL-ANA-NTB-005 tiver a.agent obsoleto/cruzado (hostname SHL-ANA-NTB-004),
+    // prioriza o ativo real em vez da duplicata SHL-BEL-CPU-001.
+    const dupVsCrossed = [
+      { id: 'dup-cpu-1', internalId: 'SHL-BEL-CPU-001', serialNumber: 'NXKMDAL001512193C19501', agent: { deviceKey: 'dk-458', deviceId: 'guid-458', hostname: 'SHL-ANA-NTB-005' } },
+      { id: 'real-005', internalId: 'SHL-ANA-NTB-005', serialNumber: '', agent: { hostname: 'SHL-ANA-NTB-004' } },
+    ];
+    expect(
+      findAgentAsset(
+        normalizeInventory({
+          hostname: 'SHL-ANA-NTB-005',
+          deviceKey: 'dk-458',
+          deviceId: 'guid-458',
+          serialNumber: 'NXKMDAL001512193C19501',
+        }),
+        dupVsCrossed
+      )
+    ).toMatchObject({ asset: { id: 'real-005' }, matchField: 'internalId' });
   });
 });
 

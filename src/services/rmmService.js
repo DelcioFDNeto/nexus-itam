@@ -20,6 +20,7 @@ import {
   deleteDoc,
   deleteField,
   doc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -33,7 +34,7 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { getGatewayBaseUrl } from './microservicesClient';
-import { AGENT_VERSION, compareAgentVersion } from '../utils/agentInventory';
+import { AGENT_VERSION, compareAgentVersion, hostnameAssetTag } from '../utils/agentInventory';
 
 export const ONLINE_THRESHOLD_MS = 65 * 1000;
 
@@ -344,21 +345,259 @@ const normalizeTagForMatch = (v) => {
   return parts.join('-');
 };
 
-const deviceMatchesAsset = (d, asset) => {
-  if (!d || !asset || d.status === 'revoked') return false;
+const scoreDeviceAssetMatch = (d, asset, nowMs = Date.now()) => {
+  if (!d || !asset || d.status === 'revoked') return 0;
   const assetKey = normDeviceStr(asset.agent?.deviceKey || asset.agentDeviceKey);
   const assetSn = compactDeviceId(asset.serialNumber);
   const assetDid = normDeviceStr(asset.agent?.deviceId || asset.deviceId);
   const assetInternal = normalizeTagForMatch(asset.internalId);
   const assetHost = normDeviceStr(asset.agent?.hostname || asset.hostname);
+  const devHost = normDeviceStr(d.hostname);
+  const devHostTag = normalizeTagForMatch(hostnameAssetTag(d.hostname));
+  const devInternalTag = normalizeTagForMatch(d.internalId);
 
-  if (d.assetId && d.assetId === asset.id) return true;
-  if (assetKey && normDeviceStr(d.deviceKey) === assetKey) return true;
-  if (assetDid && normDeviceStr(d.deviceId) === assetDid) return true;
-  if (isUsableSerialForMatch(asset.serialNumber) && compactDeviceId(d.serialNumber) === assetSn) return true;
-  if (assetInternal && (normalizeTagForMatch(d.internalId) === assetInternal || normalizeTagForMatch(d.hostname) === assetInternal)) return true;
-  if (assetHost && normDeviceStr(d.hostname) === assetHost) return true;
-  return false;
+  // Protecao contra cruzamento entre patrimonios diferentes: se o ativo e o hostname ao vivo
+  // sao etiquetas corporativas distintas (ex.: SHL-ANA-NTB-005 vs SHL-ANA-NTB-004), nunca casar por hostname antigo.
+  const assetTagNorm = normalizeTagForMatch(hostnameAssetTag(asset.internalId));
+  const conflictingCorpTags = Boolean(assetTagNorm && devHostTag && assetTagNorm !== devHostTag);
+
+  let score = 0;
+  if (d.assetId && d.assetId === asset.id && !conflictingCorpTags) score += 1000;
+  if (assetInternal && devHostTag && assetInternal === devHostTag) score += 900;
+  else if (assetInternal && normalizeTagForMatch(d.hostname) === assetInternal) score += 700;
+  if (assetInternal && devInternalTag && assetInternal === devInternalTag && !conflictingCorpTags) score += 350;
+  if (assetKey && normDeviceStr(d.deviceKey) === assetKey && !conflictingCorpTags) score += 250;
+  if (assetDid && normDeviceStr(d.deviceId) === assetDid && !conflictingCorpTags) score += 200;
+  if (isUsableSerialForMatch(asset.serialNumber) && compactDeviceId(d.serialNumber) === assetSn && !conflictingCorpTags) score += 180;
+  if (assetHost && devHost && devHost === assetHost && !conflictingCorpTags) score += 100;
+
+  if (score === 0) return 0;
+
+  // Desempate: prefere ativo real cadastrado com local sobre duplicata orfa criada automaticamente.
+  if (String(asset.location || '').trim()) score += 40;
+  if (!String(asset.notes || '').includes('Cadastrado automaticamente pelo Agente ITAM')) score += 30;
+  if (isDeviceOnline(d, nowMs)) score += 20;
+  return score;
+};
+
+const deviceMatchesAsset = (d, asset) => scoreDeviceAssetMatch(d, asset) > 0;
+
+/**
+ * Atribui dispositivos ao vivo a ativos de forma exclusiva (1 para 1),
+ * garantindo que o mesmo agente (ex.: 458 346 018) nunca apareca duplicado em dois ativos.
+ * @returns {Map<string, object>} Mapa assetId -> liveDevice
+ */
+export const assignLiveDevicesToAssets = (assets = [], liveDevices = [], nowMs = Date.now()) => {
+  const result = new Map();
+  const validAssets = Array.isArray(assets) ? assets.filter((a) => a?.id) : [];
+  const validDevices = (Array.isArray(liveDevices) ? liveDevices : []).filter(
+    (d) => d && d.deviceKey && d.status !== 'revoked'
+  );
+  if (!validAssets.length || !validDevices.length) return result;
+
+  const pairs = [];
+  for (const asset of validAssets) {
+    for (const dev of validDevices) {
+      const score = scoreDeviceAssetMatch(dev, asset, nowMs);
+      if (score > 0) pairs.push({ asset, dev, score });
+    }
+  }
+
+  pairs.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return compareDevicesByPriority(a.dev, b.dev, nowMs);
+  });
+
+  const usedAssets = new Set();
+  const usedDevices = new Set();
+  for (const { asset, dev } of pairs) {
+    if (usedAssets.has(asset.id) || usedDevices.has(dev.deviceKey)) continue;
+    usedAssets.add(asset.id);
+    usedDevices.add(dev.deviceKey);
+    result.set(asset.id, dev);
+  }
+  return result;
+};
+
+/**
+ * Detecta ativos duplicados criados pelo agente (ex.: SHL-BEL-CPU-001 criado com hostname SHL-ANA-NTB-005
+ * quando ja existe o ativo real SHL-ANA-NTB-005) e ativos com agent.hostname desatualizado/cruzado.
+ */
+export const detectDuplicateAgentAssets = (assets = [], liveDevices = [], nowMs = Date.now()) => {
+  const validAssets = Array.isArray(assets) ? assets.filter((a) => a?.id) : [];
+  const assigned = assignLiveDevicesToAssets(validAssets, liveDevices, nowMs);
+  const duplicates = [];
+  const seenDupIds = new Set();
+
+  for (const dup of validAssets) {
+    if (seenDupIds.has(dup.id)) continue;
+    // Se este ativo venceu uma atribuicao 1-para-1 de dispositivo ao vivo proprio, NUNCA e duplicata a excluir.
+    if (assigned.has(dup.id)) continue;
+
+    const dupInternalNorm = normalizeTagForMatch(dup.internalId);
+    const dupHostTag = hostnameAssetTag(dup.agent?.hostname || dup.model || '');
+    const dupHostNorm = normalizeTagForMatch(dupHostTag);
+    if (!dupHostNorm || dupInternalNorm === dupHostNorm) continue;
+
+    // Procura o ativo real cujo patrimonio corresponde ao hostname corporativo do duplicado.
+    const primary = validAssets.find(
+      (a) =>
+        a.id !== dup.id &&
+        normalizeTagForMatch(a.internalId) === dupHostNorm &&
+        (!isUsableSerialForMatch(a.serialNumber) ||
+          !isUsableSerialForMatch(dup.serialNumber) ||
+          compactDeviceId(a.serialNumber) === compactDeviceId(dup.serialNumber))
+    );
+    if (!primary) continue;
+
+    // Garantia adicional: so sugere exclusao automatica de duplicata obvia (orfa sem local,
+    // criada automaticamente pelo agente, modelo igual ao hostname, ou mesmo deviceKey/serial do liveDevice do ativo real).
+    const primaryLive = assigned.get(primary.id) || findLiveDeviceForAsset(primary, liveDevices, nowMs);
+    const sharesLiveIdentity = Boolean(
+      primaryLive &&
+        ((dup.agent?.deviceKey && normDeviceStr(dup.agent.deviceKey) === normDeviceStr(primaryLive.deviceKey)) ||
+          (isUsableSerialForMatch(dup.serialNumber) &&
+            isUsableSerialForMatch(primaryLive.serialNumber) &&
+            compactDeviceId(dup.serialNumber) === compactDeviceId(primaryLive.serialNumber)))
+    );
+    const looksAutoOrphan =
+      !String(dup.location || '').trim() ||
+      String(dup.notes || '').includes('Cadastrado automaticamente pelo Agente ITAM') ||
+      normalizeTagForMatch(dup.model) === dupHostNorm;
+    if (!sharesLiveIdentity && !looksAutoOrphan) continue;
+
+    seenDupIds.add(dup.id);
+    duplicates.push({
+      primaryAsset: primary,
+      duplicateAsset: dup,
+      liveDevice: primaryLive || findLiveDeviceForAsset(dup, liveDevices, nowMs) || null,
+      reason: `Duplicata ${dup.internalId || dup.id} aponta para ${primary.internalId} (hostname ${dupHostTag})`,
+    });
+  }
+
+  return duplicates;
+};
+
+/**
+ * Mescla ativos duplicados para o ativo patrimonial real: transfere hardware, serial,
+ * agent e /assetInventory para o ativo principal, amarra agentDevices.assetId e exclui a duplicata.
+ */
+export const reconcileDuplicateAgentAssets = async ({ tenantId, duplicates = [], user }) => {
+  if (!tenantId || !Array.isArray(duplicates) || !duplicates.length) {
+    return { merged: 0, deleted: 0 };
+  }
+  const actor = user?.email || user?.name || 'Sistema';
+  let merged = 0;
+  let deleted = 0;
+
+  for (const item of duplicates) {
+    const primary = item?.primaryAsset;
+    const dup = item?.duplicateAsset;
+    const live = item?.liveDevice;
+    if (!primary?.id || !dup?.id || primary.id === dup.id) continue;
+
+    const dupInvSnap = await getDoc(doc(db, 'assetInventory', dup.id)).catch(() => null);
+    const primaryInvSnap = await getDoc(doc(db, 'assetInventory', primary.id)).catch(() => null);
+    const dupInv = dupInvSnap?.exists?.() ? dupInvSnap.data() : null;
+
+    const mergedAgent = {
+      ...(primary.agent || {}),
+      ...(dup.agent || {}),
+      ...(live?.deviceKey ? { deviceKey: live.deviceKey } : {}),
+      ...(live?.deviceId ? { deviceId: live.deviceId } : {}),
+      ...(live?.hostname ? { hostname: live.hostname } : {}),
+      ...(live?.ipAddress ? { ip: live.ipAddress } : {}),
+      ...(live?.macAddress ? { mac: live.macAddress } : {}),
+      ...(live?.loggedUser ? { loggedUser: live.loggedUser } : {}),
+      ...(live?.osCaption ? { os: live.osCaption } : {}),
+      ...(live?.agentVersion ? { version: live.agentVersion } : {}),
+    };
+
+    const patch = {
+      agent: mergedAgent,
+      specs: { ...(primary.specs || {}), ...(dup.specs || {}) },
+      updatedAt: serverTimestamp(),
+    };
+    if (!isUsableSerialForMatch(primary.serialNumber) && isUsableSerialForMatch(dup.serialNumber)) {
+      patch.serialNumber = dup.serialNumber;
+    }
+    if (
+      dup.brand &&
+      dup.brand.toLowerCase() !== 'geral' &&
+      (!primary.brand || primary.brand.toLowerCase() === 'geral')
+    ) {
+      patch.brand = dup.brand;
+    }
+    const primaryModelUpper = normDeviceStr(primary.model);
+    const dupModelUpper = normDeviceStr(dup.model);
+    const dupModelIsReal =
+      dupModelUpper &&
+      dupModelUpper !== normDeviceStr(dup.agent?.hostname) &&
+      dupModelUpper !== normDeviceStr(primary.internalId) &&
+      !dupModelUpper.includes('EQUIPAMENTO COLETADO');
+    if (dupModelIsReal && (!primaryModelUpper || primaryModelUpper === normDeviceStr(primary.internalId) || primaryModelUpper === 'NOTEBOOK' || primaryModelUpper === 'COMPUTADOR')) {
+      patch.model = dup.model;
+    }
+    if (primary.type === 'Computador' && (dup.type === 'Notebook' || /-NTB-/i.test(primary.internalId || ''))) {
+      patch.type = 'Notebook';
+    }
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'assets', primary.id), patch);
+
+    if (dupInv?.inventory && !primaryInvSnap?.exists?.()) {
+      batch.set(doc(db, 'assetInventory', primary.id), {
+        tenantId,
+        assetId: primary.id,
+        inventory: dupInv.inventory,
+        updatedAt: serverTimestamp(),
+      });
+    } else if (dupInv?.inventory) {
+      batch.set(
+        doc(db, 'assetInventory', primary.id),
+        {
+          tenantId,
+          assetId: primary.id,
+          inventory: dupInv.inventory,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    batch.delete(doc(db, 'assets', dup.id));
+    if (dupInvSnap?.exists?.()) {
+      batch.delete(doc(db, 'assetInventory', dup.id));
+    }
+
+    batch.set(doc(collection(db, 'history')), {
+      assetId: primary.id,
+      tenantId,
+      type: 'agent-sync',
+      action: 'Vínculo de Agente Unificado',
+      date: serverTimestamp(),
+      user: actor,
+      details: `Duplicata ${dup.internalId || dup.id} unificada em ${primary.internalId || primary.id} (hardware e inventário preservados).`,
+    });
+
+    await batch.commit();
+    merged += 1;
+    deleted += 1;
+
+    const devKey = live?.deviceKey || mergedAgent.deviceKey;
+    if (devKey) {
+      try {
+        await updateDoc(doc(db, 'agentDevices', buildAgentDocId(tenantId, devKey)), {
+          tenantId,
+          deviceKey: devKey,
+          assetId: primary.id,
+          internalId: primary.internalId || live?.hostname || '',
+        });
+      } catch { /* opcional */ }
+    }
+  }
+
+  return { merged, deleted };
 };
 
 /**
@@ -367,15 +606,12 @@ const deviceMatchesAsset = (d, asset) => {
  */
 export const findAllLiveDevicesForAsset = (asset, liveDevices = [], nowMs = Date.now()) => {
   if (!asset || !Array.isArray(liveDevices) || !liveDevices.length) return [];
-  const assetKey = normDeviceStr(asset.agent?.deviceKey || asset.agentDeviceKey);
   return liveDevices
     .filter((d) => deviceMatchesAsset(d, asset))
     .sort((a, b) => {
       const prio = compareDevicesByPriority(a, b, nowMs);
       if (prio !== 0) return prio;
-      const aExact = (a.assetId && a.assetId === asset.id) || (assetKey && normDeviceStr(a.deviceKey) === assetKey) ? 1 : 0;
-      const bExact = (b.assetId && b.assetId === asset.id) || (assetKey && normDeviceStr(b.deviceKey) === assetKey) ? 1 : 0;
-      return bExact - aExact;
+      return scoreDeviceAssetMatch(b, asset, nowMs) - scoreDeviceAssetMatch(a, asset, nowMs);
     });
 };
 

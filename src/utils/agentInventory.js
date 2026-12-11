@@ -327,18 +327,27 @@ export const findAgentAsset = (inventory, assets = []) => {
     if (byExplicit) return { asset: byExplicit, matchField: 'internalId' };
   }
 
-  // Se existe um ativo real com patrimonio igual ao hostnameTag ainda sem agente vinculado,
-  // evita continuar mandando dados para uma duplicata antiga criada com outro patrimonio.
-  const unlinkedTagAsset = inventory.hostnameTag
-    ? assets.find((a) => !a.agent && sameCode(a.internalId, inventory.hostnameTag) && !serialConflict(a))
+  // Se existe um ativo real com patrimonio igual ao hostnameTag (ex.: SHL-ANA-NTB-005),
+  // prioriza esse ativo sobre duplicatas antigas com outro patrimonio (ex.: SHL-BEL-CPU-001),
+  // mesmo que o ativo real tenha um a.agent obsoleto/cruzado (hostname antigo != internalId).
+  const preferredTagAsset = inventory.hostnameTag
+    ? assets.find(
+        (a) =>
+          sameCode(a.internalId, inventory.hostnameTag) &&
+          !serialConflict(a) &&
+          (!a.agent ||
+            sameId(a.agent.deviceId, inventory.deviceId) ||
+            (text(a.agent.deviceKey) && text(a.agent.deviceKey).toLowerCase() === text(inventory.deviceKey).toLowerCase()) ||
+            !sameCode(a.agent.hostname, a.internalId))
+      )
     : null;
 
   // deviceKey inclui MachineGuid + serial + SMBIOS UUID da placa: sobrevive a troca de Wi-Fi/Cabo.
   if (text(inventory.deviceKey)) {
     const asset = assets.find((a) => text(a.agent?.deviceKey) && text(a.agent.deviceKey).toLowerCase() === text(inventory.deviceKey).toLowerCase() && !serialConflict(a));
     if (asset) {
-      if (unlinkedTagAsset && !sameCode(asset.internalId, inventory.hostnameTag)) {
-        return { asset: unlinkedTagAsset, matchField: 'internalId' };
+      if (preferredTagAsset && preferredTagAsset.id !== asset.id && !sameCode(asset.internalId, inventory.hostnameTag)) {
+        return { asset: preferredTagAsset, matchField: 'internalId' };
       }
       return { asset, matchField: 'deviceKey' };
     }
@@ -346,8 +355,8 @@ export const findAgentAsset = (inventory, assets = []) => {
   if (isUsableId(inventory.deviceId)) {
     const asset = assets.find((a) => sameId(a.agent?.deviceId, inventory.deviceId) && !conflicts(a));
     if (asset) {
-      if (unlinkedTagAsset && !sameCode(asset.internalId, inventory.hostnameTag)) {
-        return { asset: unlinkedTagAsset, matchField: 'internalId' };
+      if (preferredTagAsset && preferredTagAsset.id !== asset.id && !sameCode(asset.internalId, inventory.hostnameTag)) {
+        return { asset: preferredTagAsset, matchField: 'internalId' };
       }
       return { asset, matchField: 'deviceId' };
     }
@@ -360,8 +369,8 @@ export const findAgentAsset = (inventory, assets = []) => {
   if (isUsableId(inventory.serialNumber)) {
     const asset = assets.find((a) => sameSerial(a.serialNumber, inventory.serialNumber));
     if (asset) {
-      if (unlinkedTagAsset && !sameCode(asset.internalId, inventory.hostnameTag)) {
-        return { asset: unlinkedTagAsset, matchField: 'internalId' };
+      if (preferredTagAsset && preferredTagAsset.id !== asset.id && !sameCode(asset.internalId, inventory.hostnameTag)) {
+        return { asset: preferredTagAsset, matchField: 'internalId' };
       }
       return { asset, matchField: 'serialNumber' };
     }
