@@ -232,14 +232,15 @@ export const normalizeInventory = (payload = {}) => {
   const hw = payload.hardware || {};
   const os = payload.os || {};
   const security = payload.security || {};
-  const volumes = (payload.volumes || []).map((v) => ({
+  const asList = (v) => (Array.isArray(v) ? v : v && typeof v === 'object' ? [v] : []);
+  const volumes = asList(payload.volumes).map((v) => ({
     drive: text(v.drive || v.mount),
     label: text(v.label),
     sizeGb: round(num(v.sizeGb)),
     freeGb: round(num(v.freeGb)),
     encrypted: v.encrypted === undefined || v.encrypted === null || v.encrypted === '' ? null : v.encrypted === true || v.encrypted === 'true',
   })).filter((v) => v.drive && v.sizeGb);
-  const network = (payload.network || []).map((n) => ({ name: text(n.name), mac: text(n.mac).toUpperCase(), ip: text(n.ip), gateway: text(n.gateway) })).filter((n) => n.mac || n.ip);
+  const network = asList(payload.network).map((n) => ({ name: text(n.name), mac: text(n.mac).toUpperCase(), ip: text(n.ip), gateway: text(n.gateway) })).filter((n) => n.mac || n.ip);
   const primary = network.find((n) => n.gateway) || network[0] || {};
 
   const serialNumber = firstUsable(payload.serialNumber, payload.serial_number, hw.serial, hw.bios_serial, hw.chassis_serial, hw.placa_mae_serial);
@@ -278,7 +279,7 @@ export const normalizeInventory = (payload = {}) => {
       gpu: text(hw.gpu || payload.gpu),
       biosVersion: text(hw.biosVersion || hw.bios_version || payload.bios_version),
     },
-    disks: (payload.disks || []).map((d) => ({ model: text(d.model), sizeGb: round(num(d.sizeGb), 0), serial: text(d.serial), media: text(d.media) })).filter((d) => d.model || d.serial),
+    disks: asList(payload.disks).map((d) => ({ model: text(d.model), sizeGb: round(num(d.sizeGb), 0), serial: text(d.serial), media: text(d.media) })).filter((d) => d.model || d.serial),
     storageText: text(hw.storage || hw.discos || payload.storage),
     volumes,
     network,
@@ -320,14 +321,36 @@ export const findAgentAsset = (inventory, assets = []) => {
     serialConflict(asset) ||
     (text(asset.agent?.mac) && inventory.mac && !isUsableId(inventory.serialNumber) && text(asset.agent.mac).toUpperCase() !== inventory.mac);
 
+  // 1. Patrimonio configurado explicitamente no config.json tem prioridade sobre duplicatas antigas.
+  if (isUsableId(inventory.explicitInternalId)) {
+    const byExplicit = assets.find((a) => sameCode(a.internalId, inventory.explicitInternalId) && !serialConflict(a));
+    if (byExplicit) return { asset: byExplicit, matchField: 'internalId' };
+  }
+
+  // Se existe um ativo real com patrimonio igual ao hostnameTag ainda sem agente vinculado,
+  // evita continuar mandando dados para uma duplicata antiga criada com outro patrimonio.
+  const unlinkedTagAsset = inventory.hostnameTag
+    ? assets.find((a) => !a.agent && sameCode(a.internalId, inventory.hostnameTag) && !serialConflict(a))
+    : null;
+
   // deviceKey inclui MachineGuid + serial + SMBIOS UUID da placa: sobrevive a troca de Wi-Fi/Cabo.
   if (text(inventory.deviceKey)) {
     const asset = assets.find((a) => text(a.agent?.deviceKey) && text(a.agent.deviceKey).toLowerCase() === text(inventory.deviceKey).toLowerCase() && !serialConflict(a));
-    if (asset) return { asset, matchField: 'deviceKey' };
+    if (asset) {
+      if (unlinkedTagAsset && !sameCode(asset.internalId, inventory.hostnameTag)) {
+        return { asset: unlinkedTagAsset, matchField: 'internalId' };
+      }
+      return { asset, matchField: 'deviceKey' };
+    }
   }
   if (isUsableId(inventory.deviceId)) {
     const asset = assets.find((a) => sameId(a.agent?.deviceId, inventory.deviceId) && !conflicts(a));
-    if (asset) return { asset, matchField: 'deviceId' };
+    if (asset) {
+      if (unlinkedTagAsset && !sameCode(asset.internalId, inventory.hostnameTag)) {
+        return { asset: unlinkedTagAsset, matchField: 'internalId' };
+      }
+      return { asset, matchField: 'deviceId' };
+    }
   }
   for (const tag of [inventory.explicitInternalId, inventory.assetTag]) {
     if (!isUsableId(tag)) continue;
@@ -336,7 +359,12 @@ export const findAgentAsset = (inventory, assets = []) => {
   }
   if (isUsableId(inventory.serialNumber)) {
     const asset = assets.find((a) => sameSerial(a.serialNumber, inventory.serialNumber));
-    if (asset) return { asset, matchField: 'serialNumber' };
+    if (asset) {
+      if (unlinkedTagAsset && !sameCode(asset.internalId, inventory.hostnameTag)) {
+        return { asset: unlinkedTagAsset, matchField: 'internalId' };
+      }
+      return { asset, matchField: 'serialNumber' };
+    }
   }
   // Correspondencias fracas (nome): uma maquina substituta costuma herdar o
   // hostname da antiga. Se o ativo ja tem OUTRO dispositivo vinculado, nao e ela.

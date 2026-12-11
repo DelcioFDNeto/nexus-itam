@@ -72,6 +72,7 @@ vi.mock('../services/rmmService', () => ({
 
 vi.mock('../services/agentService', () => ({
   processAgentInbox: vi.fn().mockResolvedValue({ processed: 0 }),
+  syncAssetInventoryNow: vi.fn().mockResolvedValue({ synced: false }),
 }));
 
 vi.mock('../services/microservicesClient', () => ({

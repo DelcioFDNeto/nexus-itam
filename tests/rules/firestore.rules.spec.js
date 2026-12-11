@@ -77,6 +77,7 @@ beforeEach(async () => {
       ['tenantSecrets/susp', { agentToken: 'tok-susp' }],
       ['tenantInternal/acme', { notes: 'cliente estrategico' }],
       ['assets/a1', { tenantId: 'acme', model: 'Notebook' }],
+      ['assets/aNoInv', { tenantId: 'acme', model: 'Notebook sem coleta' }],
       ['assets/b1', { tenantId: 'beta', model: 'Desktop' }],
       ['assets/s1', { tenantId: 'susp', model: 'Impressora' }],
       ['agentInbox/in1', { tenantId: 'acme', status: 'pending', agentToken: 'tok-acme' }],
@@ -755,13 +756,19 @@ describe('agente: politica e trilha de acessos', () => {
 
 // -----------------------------------------------------------------------------
 describe('inventario das maquinas e trilha de auditoria', () => {
-  it('inventario: empresa le, operador grava, outra empresa nao', async () => {
+  it('inventario: empresa le, operador grava, outra empresa nao (inclusive doc ainda inexistente)', async () => {
     await assertSucceeds(getDoc(doc(as('viewer1'), 'assetInventory', 'a1')));
+    // Ativo da propria empresa ainda sem inventario coletado nao deve dar PERMISSION_DENIED
+    await assertSucceeds(getDoc(doc(as('viewer1'), 'assetInventory', 'aNoInv')));
+    await assertFails(getDoc(doc(as('betaOwner'), 'assetInventory', 'aNoInv')));
     await assertSucceeds(setDoc(doc(as('op1'), 'assetInventory', 'a2'), { tenantId: 'acme', assetId: 'a2', inventory: {} }));
     await assertFails(setDoc(doc(as('op1'), 'assetInventory', 'a3'), { tenantId: 'acme', assetId: 'outro', inventory: {} }));
     await assertFails(getDoc(doc(as('betaOwner'), 'assetInventory', 'a1')));
     await assertFails(getDoc(doc(as('master'), 'assetInventory', 'a1')));
     await assertFails(setDoc(doc(as('viewer1'), 'assetInventory', 'a4'), { tenantId: 'acme', assetId: 'a4', inventory: {} }));
+    // Gestor tambem pode reservar/atualizar fila agentInbox (nao apenas owner/admin)
+    await assertSucceeds(updateDoc(doc(as('manager1'), 'agentInbox', 'in1'), { status: 'processing', tenantId: 'acme' }));
+    await assertFails(updateDoc(doc(as('op1'), 'agentInbox', 'in1'), { status: 'processing', tenantId: 'acme' }));
   });
 
   it('relatorio de auditoria: operador registra, ninguem reescreve, gestor exclui', async () => {

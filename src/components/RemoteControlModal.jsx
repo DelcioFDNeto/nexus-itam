@@ -60,7 +60,7 @@ import {
   updateRemoteQuality,
   wakeAgentDevice,
 } from '../services/rmmService';
-import { processAgentInbox } from '../services/agentService';
+import { processAgentInbox, syncAssetInventoryNow } from '../services/agentService';
 import { microservicesApi } from '../services/microservicesClient';
 import { AGENT_VERSION, isAgentOutdated } from '../utils/agentInventory';
 import { can } from '../utils/permissions';
@@ -433,6 +433,31 @@ export default function RemoteControlModal({
       if (!tenantId) return null;
       try {
         setSyncingInventory(true);
+        // Quando aberto a partir de um ativo especifico, garante a vinculacao direta do envio da maquina nele.
+        if (asset?.id && deviceKey && typeof syncAssetInventoryNow === 'function') {
+          const direct = await syncAssetInventoryNow({
+            tenantId,
+            assetId: asset.id,
+            deviceKey,
+            user: currentUser?.email || operatorName,
+          }).catch(() => null);
+          if (direct?.synced) {
+            const tagLabel = direct.result?.internalId || asset.internalId || hostLabel || 'Equipamento';
+            const note = `\n[Inventário Incorporado] ${tagLabel} atualizado no patrimônio.`;
+            if (targetCmdId) {
+              setCommandHistory((prev) =>
+                prev.map((entry) =>
+                  entry.commandId === targetCmdId && !String(entry.output || '').includes('[Inventário Incorporado]')
+                    ? { ...entry, output: `${entry.output || ''}${note}`.trim() }
+                    : entry,
+                ),
+              );
+            }
+            toast.success(`Inventário de ${tagLabel} incorporado com sucesso neste ativo!`);
+            void processAgentInbox({ tenantId, user: currentUser?.email || operatorName }).catch(() => {});
+            return { processed: 1, created: 0, updated: 1, items: [{ internalId: tagLabel, action: direct.result?.action || 'updated' }] };
+          }
+        }
         const summary = await processAgentInbox({
           tenantId,
           user: currentUser?.email || operatorName,
@@ -459,17 +484,32 @@ export default function RemoteControlModal({
           toast.success(`Inventário de ${tagLabel} incorporado com sucesso na base de ativos!`);
           return summary;
         }
+        if (summary?.errors?.length > 0) {
+          const errMsg = summary.errors[0]?.message || 'Falha ao incorporar envio do agente.';
+          if (targetCmdId) {
+            setCommandHistory((prev) =>
+              prev.map((entry) =>
+                entry.commandId === targetCmdId && !String(entry.output || '').includes('[Erro ao incorporar]')
+                  ? { ...entry, output: `${entry.output || ''}\n[Erro ao incorporar] ${errMsg}`.trim() }
+                  : entry,
+              ),
+            );
+          }
+          toast.error(`Erro ao incorporar inventário: ${errMsg}`);
+          return summary;
+        }
         if (notifyWhenEmpty) {
           toast.info('Nenhum envio pendente na fila de inventário neste momento.');
         }
       } catch (err) {
         console.warn('Falha ao incorporar fila do agente:', err);
+        if (notifyWhenEmpty) toast.error(err?.message || 'Falha ao incorporar inventário.');
       } finally {
         setSyncingInventory(false);
       }
       return null;
     },
-    [tenantId, currentUser?.email, operatorName, hostLabel],
+    [tenantId, asset?.id, asset?.internalId, deviceKey, currentUser?.email, operatorName, hostLabel],
   );
 
   const scheduleInventoryIncorporation = useCallback(

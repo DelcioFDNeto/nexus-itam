@@ -615,7 +615,7 @@ service cloud.firestore {
 
       allow read: if canManage(resource.data.tenantId);
       allow create: if canOperate(request.resource.data.tenantId) || scriptSubmission() || enrolledSubmission();
-      allow update: if (isTenantAdmin(resource.data.tenantId) && request.resource.data.tenantId == resource.data.tenantId)
+      allow update: if (canManage(resource.data.tenantId) && request.resource.data.tenantId == resource.data.tenantId)
         || ((scriptSubmission() || enrolledSubmission()) &&
             'deviceKey' in request.resource.data &&
             resource.data.tenantId == request.resource.data.tenantId);
@@ -624,8 +624,13 @@ service cloud.firestore {
 
     // Inventario completo de cada maquina (programas, discos, rede, seguranca),
     // separado do ativo para a lista de ativos continuar leve.
+    // allow get trata resource == null (ativo ainda sem 1a coleta) consultando o
+    // tenant do proprio ativo em /assets/{assetId}, evitando PERMISSION_DENIED.
     match /assetInventory/{assetId} {
-      allow read: if sameTenant(resource.data.tenantId);
+      allow get: if resource == null
+        ? (signedIn() && exists(/databases/$(database)/documents/assets/$(assetId)) && sameTenant(get(/databases/$(database)/documents/assets/$(assetId)).data.tenantId))
+        : sameTenant(resource.data.tenantId);
+      allow list: if sameTenant(resource.data.tenantId);
       allow create: if canOperate(request.resource.data.tenantId) && request.resource.data.assetId == assetId;
       allow update: if canOperate(resource.data.tenantId) &&
         request.resource.data.tenantId == resource.data.tenantId &&

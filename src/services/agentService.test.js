@@ -11,7 +11,7 @@ vi.mock('firebase/firestore', () => ({
     return { path: `${ref.name}/novo-id`, id: 'novo-id' };
   }),
   addDoc: vi.fn().mockResolvedValue({ id: 'inbox1' }),
-  updateDoc: vi.fn(),
+  updateDoc: vi.fn().mockResolvedValue(),
   deleteField: vi.fn(() => '__delete__'),
   getDoc: vi.fn(async (ref) => {
     if (ref.path.startsWith('assetInventory/')) return { exists: () => Boolean(store.inventory), data: () => ({ inventory: store.inventory }) };
@@ -37,7 +37,7 @@ vi.mock('firebase/firestore', () => ({
 vi.mock('./firebase', () => ({ db: {} }));
 vi.mock('./licenseService', () => ({ getLicenses: vi.fn().mockResolvedValue([]), assignLicense: vi.fn(), unassignLicense: vi.fn() }));
 
-const { registerAgentAsset, processAgentInbox, matchLicensesForSoftware, enqueueAgentSubmission } = await import('./agentService');
+const { registerAgentAsset, processAgentInbox, syncAssetInventoryNow, matchLicensesForSoftware, enqueueAgentSubmission } = await import('./agentService');
 const { assignLicense } = await import('./licenseService');
 const { normalizeInventory } = await import('../utils/agentInventory');
 
@@ -203,6 +203,35 @@ describe('processAgentInbox', () => {
     });
     const summary = await processAgentInbox({ tenantId: 'acme', user: 'ti@acme.com', ids: ['e4'] });
     expect(summary).toMatchObject({ processed: 1, updated: 1, created: 0 });
+  });
+
+  it('syncAssetInventoryNow vincula diretamente o envio do agentInbox ao ativo aberto mesmo se ja processado antes', async () => {
+    store.inbox['acme_dk-004'] = {
+      tenantId: 'acme',
+      deviceKey: 'dk-004',
+      status: 'processed',
+      hostname: 'SHL-ANA-NTB-004',
+      internalId: 'SHL-ANA-NTB-004',
+      serialNumber: 'PE0BBS2X',
+      source: 'NexusAgent.exe (Windows, servico)',
+      payload: payload({
+        hostname: 'SHL-ANA-NTB-004',
+        serialNumber: 'PE0BBS2X',
+        hardware: { manufacturer: 'Lenovo', model: 'IdeaPad 1 15AMN7', processor: 'AMD Ryzen 5', ramGb: 8, pc_system_type: 2 },
+      }),
+    };
+    const { getDocs } = await import('firebase/firestore');
+    getDocs.mockImplementation(async () => ({
+      docs: [{ id: 'asset-real-004', data: () => ({ tenantId: 'acme', internalId: 'SHL-ANA-NTB-004', model: 'Notebook', type: 'Notebook' }) }],
+    }));
+    const res = await syncAssetInventoryNow({
+      tenantId: 'acme',
+      assetId: 'asset-real-004',
+      deviceKey: 'dk-004',
+      user: 'ti@acme.com',
+    });
+    expect(res.synced).toBe(true);
+    expect(res.result).toMatchObject({ action: 'updated', assetId: 'asset-real-004', matchField: 'manual' });
   });
 });
 

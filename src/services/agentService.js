@@ -215,6 +215,7 @@ const pickInternalId = (inventory, assets, naming) => {
 };
 
 export const MATCH_LABELS = {
+  manual: 'vinculação direta ao ativo',
   deviceKey: 'chave do agente',
   deviceId: 'identificador do dispositivo',
   internalId: 'patrimônio',
@@ -255,7 +256,18 @@ export const registerAgentAsset = async (payload, options = {}) => {
   const ctx = options.context || (await loadAgentContext(tenantId));
   const user = text(options.user) || 'Agente ITAM';
   const inventory = normalizeInventory(payload);
-  const match = findAgentAsset(inventory, ctx.existingAssets || []);
+  let match = null;
+  if (options.targetAssetId) {
+    let forced = (ctx.existingAssets || []).find((a) => a.id === options.targetAssetId) || null;
+    if (!forced) {
+      const snap = await getDoc(doc(db, 'assets', options.targetAssetId)).catch(() => null);
+      if (snap?.exists?.() && snap.data()?.tenantId === tenantId) {
+        forced = { id: snap.id, ...snap.data() };
+      }
+    }
+    if (forced) match = { asset: forced, matchField: 'manual' };
+  }
+  if (!match) match = findAgentAsset(inventory, ctx.existingAssets || []);
   const current = match?.asset || null;
   const assetRef = current ? doc(db, 'assets', current.id) : doc(collection(db, 'assets'));
   const inventoryRef = doc(db, 'assetInventory', assetRef.id);
@@ -518,7 +530,7 @@ const finishSubmission = (submission, patch) =>
  *   canCreate: lanca erro quando o plano nao comporta mais ativos.
  *   trustedOnly: so processa envios de IP nas redes confiaveis (aceite automatico).
  */
-export const processAgentInbox = async ({ tenantId, user, ids = null, max = 50, canCreate = null, trustedOnly = false, onProgress = null }) => {
+export const processAgentInbox = async ({ tenantId, user, ids = null, max = 50, canCreate = null, trustedOnly = false, targetAssetId = null, onProgress = null }) => {
   requireTenant(tenantId);
   const summary = { processed: 0, created: 0, updated: 0, alerts: 0, skipped: 0, errors: [], items: [] };
 
@@ -527,7 +539,8 @@ export const processAgentInbox = async ({ tenantId, user, ids = null, max = 50, 
     const snaps = await Promise.all(ids.map((id) => getDoc(doc(db, 'agentInbox', id))));
     candidates = snaps.filter((s) => s.exists()).map((s) => ({ id: s.id, ...s.data() }));
   } else {
-    const snap = await getDocs(query(agentInboxCollection, where('tenantId', '==', tenantId), where('status', 'in', ['pending', 'processing']), limit(max)));
+    const statuses = trustedOnly ? ['pending', 'processing'] : ['pending', 'processing', 'error'];
+    const snap = await getDocs(query(agentInboxCollection, where('tenantId', '==', tenantId), where('status', 'in', statuses), limit(max)));
     candidates = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
   }
   candidates = candidates.filter((c) => c.tenantId === tenantId);
@@ -559,8 +572,17 @@ export const processAgentInbox = async ({ tenantId, user, ids = null, max = 50, 
         ...(claimed.hostname && !claimed.payload?.hostname ? { hostname: claimed.hostname } : {}),
       };
       const inventory = normalizeInventory(mergedPayload);
-      if (canCreate && !findAgentAsset(inventory, ctx.existingAssets)) await canCreate();
-      const result = await registerAgentAsset(mergedPayload, { tenantId, user, context: ctx, namingConfig: ctx.namingConfig, source: claimed.source, deviceKey: claimed.deviceKey });
+      const forcedTarget = targetAssetId && ids?.length === 1 ? targetAssetId : null;
+      if (canCreate && !forcedTarget && !findAgentAsset(inventory, ctx.existingAssets)) await canCreate();
+      const result = await registerAgentAsset(mergedPayload, {
+        tenantId,
+        user,
+        context: ctx,
+        namingConfig: ctx.namingConfig,
+        source: claimed.source,
+        deviceKey: claimed.deviceKey,
+        targetAssetId: forcedTarget,
+      });
       await finishSubmission(claimed, { status: 'processed', result, error: deleteField() });
       summary.processed += 1;
       summary[result.action] += 1;
@@ -605,6 +627,62 @@ export const enqueueAgentSubmission = async (payload, source = 'manual', tenantI
     ip_address: inventory.ip,
     createdAt: serverTimestamp(),
   });
+};
+
+/**
+ * Incorpora diretamente o ultimo inventario enviado em /agentInbox/{tenantId}_{deviceKey}
+ * para um ativo especifico (mesmo se o envio ja foi processado antes em uma duplicata ou deu erro).
+ */
+export const syncAssetInventoryNow = async ({ tenantId, assetId, deviceKey, user }) => {
+  requireTenant(tenantId);
+  const cleanKey = text(deviceKey);
+  if (!assetId || !cleanKey) return { synced: false, reason: 'missing_ids' };
+
+  const inboxId = `${tenantId}_${cleanKey}`;
+  const snap = await getDoc(doc(db, 'agentInbox', inboxId)).catch(() => null);
+  if (!snap?.exists?.()) return { synced: false, reason: 'no_inbox' };
+
+  const data = snap.data() || {};
+  if (data.tenantId !== tenantId || !data.payload || typeof data.payload !== 'object') {
+    return { synced: false, reason: 'invalid_inbox' };
+  }
+
+  const mergedPayload = {
+    ...data.payload,
+    ...(cleanKey && !data.payload.deviceKey ? { deviceKey: cleanKey } : {}),
+    ...(data.internalId && !data.payload.internalId ? { internalId: data.internalId } : {}),
+    ...(data.serialNumber && !data.payload.serialNumber ? { serialNumber: data.serialNumber } : {}),
+    ...(data.hostname && !data.payload.hostname ? { hostname: data.hostname } : {}),
+  };
+
+  const result = await registerAgentAsset(mergedPayload, {
+    tenantId,
+    user: text(user) || 'Agente ITAM',
+    source: data.source,
+    deviceKey: cleanKey,
+    targetAssetId: assetId,
+  });
+
+  try {
+    await updateDoc(doc(db, 'agentInbox', inboxId), {
+      status: 'processed',
+      result,
+      error: deleteField(),
+      agentToken: deleteField(),
+      processedAt: serverTimestamp(),
+    });
+  } catch { /* opcional: se o usuario nao puder atualizar agentInbox, o ativo ja foi salvo */ }
+
+  // Amarra tambem o documento RMM ao vivo a este assetId para evitar desencontros futuros.
+  try {
+    await updateDoc(doc(db, 'agentDevices', inboxId), {
+      tenantId,
+      deviceKey: cleanKey,
+      assetId,
+    });
+  } catch { /* opcional */ }
+
+  return { synced: true, result };
 };
 
 /** Inventario completo (programas, discos, rede, seguranca) de um ativo. */

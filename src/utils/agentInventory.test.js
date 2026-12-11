@@ -174,6 +174,24 @@ describe('findAgentAsset', () => {
     expect(findAgentAsset(normalizeInventory({ internalId: 'SHL ANA NTB 5' }), storeAssets)).toMatchObject({ asset: { id: 'n-ana' }, matchField: 'internalId' });
     expect(findAgentAsset(normalizeInventory({ hostname: 'SHL-ANA-NTB-009', deviceId: 'GUID-NEW-009' }), storeAssets)).toMatchObject({ asset: { id: 'n-model' }, matchField: 'hostname' });
     expect(findAgentAsset(normalizeInventory({ deviceKey: 'dk_abc123456', network: [{ mac: 'AA:BB:CC:DD:EE:11', ip: '10.0.0.5' }] }), storeAssets)).toMatchObject({ asset: { id: 'n-key' }, matchField: 'deviceKey' });
+
+    // Se existe ativo real com patrimonio SHL-ANA-NTB-004 ainda sem agente E uma duplicata antiga com deviceKey/serial,
+    // prioriza o ativo real em vez de alimentar a duplicata.
+    const dupVsReal = [
+      { id: 'dup-cpu', internalId: 'SHL-BEL-CPU-002', serialNumber: 'PE0BBS2X', agent: { deviceKey: 'dk-004', deviceId: 'guid-004' } },
+      { id: 'real-004', internalId: 'SHL-ANA-NTB-004', serialNumber: '' },
+    ];
+    expect(
+      findAgentAsset(
+        normalizeInventory({
+          hostname: 'SHL-ANA-NTB-004',
+          deviceKey: 'dk-004',
+          deviceId: 'guid-004',
+          serialNumber: 'PE0BBS2X',
+        }),
+        dupVsReal
+      )
+    ).toMatchObject({ asset: { id: 'real-004' }, matchField: 'internalId' });
   });
 });
 

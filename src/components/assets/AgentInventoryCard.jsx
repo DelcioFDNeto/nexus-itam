@@ -1,21 +1,23 @@
 // src/components/assets/AgentInventoryCard.jsx
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity, AlertTriangle, Battery, CheckCircle2, Cpu, Download, HardDrive, Monitor, Network, Package, Search, ShieldAlert, ShieldCheck, Terminal, UserCheck, Users, Wifi, Zap,
+  Activity, AlertTriangle, Battery, CheckCircle2, Cpu, Download, HardDrive, Monitor, Network, Package, RefreshCw, Search, ShieldAlert, ShieldCheck, Terminal, UserCheck, Users, Wifi, Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTenantSettings } from '../../hooks/useTenantSettings';
-import { getAssetInventory } from '../../services/agentService';
+import { getAssetInventory, syncAssetInventoryNow } from '../../services/agentService';
 import { moveAsset } from '../../services/assetService';
 import { firebaseConfig } from '../../services/firebase';
 import { getGatewayBaseUrl, microservicesApi } from '../../services/microservicesClient';
 import { getAgentToken } from '../../services/tenantSecretService';
 import {
+  dispatchRemoteCommand,
   dispatchWakeDevice,
   findLiveDeviceForAsset,
   formatAccessId,
   isDeviceOnline,
+  REMOTE_COMMANDS,
   subscribeAgentDevices,
 } from '../../services/rmmService';
 import { AGENT_VERSION, agentHealth, ALERT_LEVELS, resolveAgentPolicy } from '../../utils/agentInventory';
@@ -65,9 +67,18 @@ const AgentInventoryCard = ({ asset }) => {
   const [busy, setBusy] = useState(false);
   const [downloadingPkg, setDownloadingPkg] = useState(false);
   const [waking, setWaking] = useState(false);
+  const [syncingInv, setSyncingInv] = useState(false);
+  const [reloadInvKey, setReloadInvKey] = useState(0);
   const [liveDevices, setLiveDevices] = useState([]);
   const [remoteModal, setRemoteModal] = useState({ open: false, tab: 'screen' });
+  const autoSyncedRef = useRef('');
+  const syncTimersRef = useRef([]);
   const lastSeenKey = String(asset.agent?.collectedAt || '');
+
+  useEffect(() => () => {
+    syncTimersRef.current.forEach((t) => clearTimeout(t));
+    syncTimersRef.current = [];
+  }, []);
 
   useEffect(() => {
     if (!currentUser?.tenantId || !canRemote) return undefined;
@@ -83,13 +94,18 @@ const AgentInventoryCard = ({ asset }) => {
     getAssetInventory(asset.id)
       .then((doc) => active && setState({ assetId: asset.id, inventory: doc?.inventory || null, error: false }))
       .catch((error) => {
+        // Se o ativo ainda nunca teve coleta incorporada, nao tratar ausencia como falha critica.
+        if (error?.code === 'permission-denied' && !asset.agent?.collectedAt) {
+          if (active) setState({ assetId: asset.id, inventory: null, error: false });
+          return;
+        }
         console.error('Falha ao carregar inventário do agente:', error);
         if (active) setState({ assetId: asset.id, inventory: null, error: true });
       });
     return () => {
       active = false;
     };
-  }, [asset.id, lastSeenKey, ownTenant]);
+  }, [asset.id, asset.agent?.collectedAt, lastSeenKey, ownTenant, reloadInvKey]);
 
   const inventory = state.assetId === asset.id ? state.inventory : null;
   const health = agentHealth(asset, { staleDays: policy.staleDays });
@@ -235,6 +251,99 @@ const AgentInventoryCard = ({ asset }) => {
   const onlineNow = isDeviceOnline(liveDevice);
   const accessId = formatAccessId(liveDevice || asset.agent?.deviceKey || asset.serialNumber || asset.internalId);
 
+  // Se o agente ja esta online para este ativo mas o inventario ainda nao foi incorporado nele
+  // (ex.: duplicata antiga ou primeira sincronizacao pendente), vincula automaticamente do agentInbox.
+  useEffect(() => {
+    if (!ownTenant || !canRemote || asset.agent?.collectedAt || !liveDevice?.deviceKey || !currentUser?.tenantId) return;
+    const syncKey = `${asset.id}:${liveDevice.deviceKey}`;
+    if (autoSyncedRef.current === syncKey) return;
+    autoSyncedRef.current = syncKey;
+    syncAssetInventoryNow({
+      tenantId: currentUser.tenantId,
+      assetId: asset.id,
+      deviceKey: liveDevice.deviceKey,
+      user: currentUser?.email || currentUser?.name || 'Agente ITAM',
+    })
+      .then((res) => {
+        if (res?.synced) {
+          setReloadInvKey((k) => k + 1);
+          toast.success(`Inventário de ${asset.internalId || liveDevice.hostname || 'equipamento'} carregado e vinculado!`);
+        }
+      })
+      .catch(() => {});
+  }, [ownTenant, canRemote, asset.id, asset.internalId, asset.agent?.collectedAt, liveDevice?.deviceKey, liveDevice?.hostname, currentUser?.tenantId, currentUser?.email, currentUser?.name]);
+
+  const handleSyncInventoryNow = async () => {
+    const tenantId = currentUser?.tenantId;
+    const deviceKey = liveDevice?.deviceKey || asset.agent?.deviceKey;
+    if (!tenantId || !deviceKey) {
+      toast.info('Agente ainda não vinculado a este ativo. Instale ou abra o NexusAgent na máquina.');
+      return;
+    }
+    setSyncingInv(true);
+    try {
+      // 1. Se ainda nao ha inventario neste ativo, tenta primeiro incorporar o que ja chegou no agentInbox.
+      if (!asset.agent?.collectedAt) {
+        const direct = await syncAssetInventoryNow({
+          tenantId,
+          assetId: asset.id,
+          deviceKey,
+          user: currentUser?.email || currentUser?.name || 'Agente ITAM',
+        });
+        if (direct?.synced) {
+          setReloadInvKey((k) => k + 1);
+          toast.success('Inventário completo carregado e vinculado a este ativo!');
+          return;
+        }
+      }
+
+      // 2. Se online, dispara coleta fresca na maquina e incorpora automaticamente ao concluir.
+      if (onlineNow) {
+        await dispatchRemoteCommand({
+          tenantId,
+          deviceKey,
+          hostname: liveDevice?.hostname || asset.agent?.hostname || asset.internalId,
+          type: REMOTE_COMMANDS.FORCE_INVENTORY,
+          command: 'sync',
+          user: currentUser,
+        });
+        toast.info('Coleta de hardware solicitada ao agente. Atualizando automaticamente…');
+        syncTimersRef.current.forEach((t) => clearTimeout(t));
+        syncTimersRef.current = [5_000, 12_000, 22_000].map((delayMs) =>
+          setTimeout(() => {
+            syncAssetInventoryNow({
+              tenantId,
+              assetId: asset.id,
+              deviceKey,
+              user: currentUser?.email || currentUser?.name || 'Agente ITAM',
+            })
+              .then((res) => {
+                if (res?.synced) setReloadInvKey((k) => k + 1);
+              })
+              .catch(() => {});
+          }, delayMs)
+        );
+      } else {
+        const direct = await syncAssetInventoryNow({
+          tenantId,
+          assetId: asset.id,
+          deviceKey,
+          user: currentUser?.email || currentUser?.name || 'Agente ITAM',
+        });
+        if (direct?.synced) {
+          setReloadInvKey((k) => k + 1);
+          toast.success('Último inventário recebido foi incorporado neste ativo!');
+        } else {
+          toast.info('Equipamento offline e sem envio pendente na fila.');
+        }
+      }
+    } catch (error) {
+      toast.error(error?.message || 'Não foi possível sincronizar o inventário agora.');
+    } finally {
+      setSyncingInv(false);
+    }
+  };
+
   const healthBadge = onlineNow
     ? <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-black uppercase text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"><Wifi size={12} aria-hidden="true" /> Online Ao Vivo (.EXE)</span>
     : health.state === 'online'
@@ -298,7 +407,12 @@ const AgentInventoryCard = ({ asset }) => {
             </span>
           </div>
           <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5 tabular-nums">
-            Última coleta {formatDate(asset.agent?.collectedAt)} · agente {liveDevice?.agentVersion || asset.agent?.version || '1.x'} · {asset.agent?.source || 'Agente ITAM'}
+            {asset.agent?.collectedAt
+              ? `Última coleta ${formatDate(asset.agent.collectedAt)}`
+              : onlineNow
+                ? 'Online agora (aguardando incorporação da coleta)'
+                : 'Aguardando primeira coleta'}{' '}
+            · agente {liveDevice?.agentVersion || asset.agent?.version || '1.x'} · {asset.agent?.source || 'Agente ITAM'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -329,6 +443,16 @@ const AgentInventoryCard = ({ asset }) => {
                 className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-brand hover:bg-brand-dark text-brand-fg font-black text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
               >
                 <Monitor size={14} aria-hidden="true" /> NexusDesk
+              </button>
+              <button
+                type="button"
+                onClick={handleSyncInventoryNow}
+                disabled={syncingInv}
+                title="Sincronizar e incorporar o inventário completo de hardware e softwares neste ativo"
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 font-bold text-xs transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+              >
+                <RefreshCw size={13} className={syncingInv ? 'animate-spin' : ''} aria-hidden="true" />
+                {syncingInv ? 'Sincronizando…' : 'Sincronizar'}
               </button>
               <button
                 type="button"
@@ -392,11 +516,11 @@ const AgentInventoryCard = ({ asset }) => {
       )}
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4 rounded-2xl bg-gray-50 dark:bg-zinc-900/50 border border-gray-100 dark:border-zinc-800 p-4">
-        <Fact label="Hostname" value={asset.agent?.hostname} mono />
-        <Fact label="Usuário logado" value={asset.agent?.loggedUser} />
-        <Fact label="IP / MAC" value={[asset.agent?.ip, asset.agent?.mac].filter(Boolean).join(' · ')} mono />
-        <Fact label="Domínio" value={asset.agent?.domain} />
-        <Fact label="Sistema" value={[asset.agent?.os, asset.agent?.osBuild && `build ${asset.agent.osBuild}`].filter(Boolean).join(' ')} />
+        <Fact label="Hostname" value={asset.agent?.hostname || liveDevice?.hostname} mono />
+        <Fact label="Usuário logado" value={asset.agent?.loggedUser || liveDevice?.loggedUser} />
+        <Fact label="IP / MAC" value={[asset.agent?.ip || liveDevice?.ipAddress, asset.agent?.mac || liveDevice?.macAddress].filter(Boolean).join(' · ')} mono />
+        <Fact label="Domínio" value={asset.agent?.domain || inventory?.domain} />
+        <Fact label="Sistema" value={[asset.agent?.os || liveDevice?.osCaption, asset.agent?.osBuild && `build ${asset.agent.osBuild}`].filter(Boolean).join(' ')} />
         <Fact label="Ligado desde" value={formatDate(asset.agent?.lastBoot)} />
         <Fact label="Antivírus" value={antivirus} />
         <Fact label="Firewall" value={sec?.firewall || '—'} />
@@ -411,7 +535,18 @@ const AgentInventoryCard = ({ asset }) => {
           O inventário detalhado coletado pelo agente é visível apenas para a gestão da empresa dona do ativo.
         </p>
       )}
-      {state.error && <p className="text-xs text-rose-600">Não foi possível carregar o inventário completo.</p>}
+      {state.error && (
+        <div className="flex flex-wrap items-center gap-3 text-xs text-rose-600 dark:text-rose-400">
+          <span>Não foi possível carregar o inventário completo.</span>
+          <button
+            type="button"
+            onClick={() => setReloadInvKey((k) => k + 1)}
+            className="font-bold underline hover:opacity-80"
+          >
+            Tentar novamente
+          </button>
+        </div>
+      )}
 
       {inventory && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
