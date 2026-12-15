@@ -561,14 +561,14 @@ export const getMetricBarTone = (percent) => {
 
 export const SORT_OPTIONS = [
   { id: 'status', label: 'Online primeiro' },
-  { id: 'name', label: 'Patrimônio / Hostname (A–Z)' },
+  { id: 'name', label: 'Patrimônio (A–Z)' },
   { id: 'location', label: 'Filial (A–Z)' },
   { id: 'user', label: 'Responsável (A–Z)' },
   { id: 'ram', label: 'Maior uso de RAM' },
   { id: 'cpu', label: 'Maior uso de CPU' },
   { id: 'disk', label: 'Maior uso de Disco' },
   { id: 'alerts', label: 'Mais alertas' },
-  { id: 'lastSeen', label: 'Última comunicação' },
+  { id: 'lastSeen', label: 'Último sinal' },
 ];
 
 export const GROUP_OPTIONS = [

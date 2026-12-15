@@ -109,7 +109,7 @@ const writeStorage = (key, value) => {
 const csvCell = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
 
 const selectCls =
-  'min-h-[44px] w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700 text-xs font-semibold text-slate-800 dark:text-[#fafafa] dark:[&_option]:bg-[#111113] dark:[&_option]:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand transition-colors';
+  'h-[44px] w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700 text-xs font-semibold text-slate-800 dark:text-[#fafafa] dark:[&_option]:bg-[#111113] dark:[&_option]:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand transition-colors truncate';
 
 const TableMetricPill = ({ label, value }) => {
   const pct = Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
@@ -1489,42 +1489,57 @@ const FleetTab = ({
         </div>
       )}
 
-      {/* Painel de Controle: Status, Visualizacao, Agrupamento e Filtros */}
+      {/* Painel de Controle: Busca, Visualizacao, Status e Filtros */}
       <div className="bg-white dark:bg-[#111113] rounded-xl border border-slate-200/90 dark:border-zinc-800 p-3 space-y-3 shadow-sm">
-        {/* Linha 1: Abas de Status + Seletor de Modo (Cards/Lista) + Agrupar + CSV */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-          <div className="flex gap-1 overflow-x-auto no-scrollbar" role="group" aria-label="Filtrar por situação">
-            {STATUS_FILTERS.map((f) => {
-              const count = statusCounts[f.id] ?? 0;
-              const isSelected = filter === f.id;
-              return (
+        {/* Linha 1: Busca + Agrupar por + Cards/Lista + CSV */}
+        <div className="flex flex-col lg:flex-row lg:items-center gap-2.5">
+          <div className="flex items-center gap-2 flex-1 min-w-0">
+            <div className="relative flex-1 min-w-0">
+              <label htmlFor="fleet-search" className="sr-only">
+                Buscar na frota por patrimônio, hostname, ID NexusDesk, usuário, filial ou IP
+              </label>
+              <Search
+                size={14}
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500"
+                aria-hidden="true"
+              />
+              <input
+                id="fleet-search"
+                name="fleetSearch"
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar patrimônio, ID NexusDesk, usuário, filial, IP…"
+                aria-label="Buscar na frota"
+                className="w-full h-[44px] pl-9 pr-9 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 text-xs text-slate-800 dark:text-[#fafafa] placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+              />
+              {search && (
                 <button
-                  key={f.id}
                   type="button"
-                  onClick={() => handleSelectStatusFilter(f.id)}
-                  aria-pressed={isSelected}
-                  className={`min-h-[44px] px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums inline-flex items-center gap-1.5 ${
-                    isSelected
-                      ? 'bg-slate-900 text-white dark:bg-[#fafafa] dark:text-[#09090b] shadow-sm'
-                      : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-[#18181b]'
-                  }`}
+                  onClick={() => setSearch('')}
+                  aria-label="Limpar busca"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
                 >
-                  <span>{f.label}</span>
-                  <span
-                    className={`text-[11px] font-mono ${
-                      isSelected ? 'opacity-80' : 'text-slate-400 dark:text-zinc-500'
-                    }`}
-                  >
-                    {count}
-                  </span>
+                  <X size={13} aria-hidden="true" />
                 </button>
-              );
-            })}
+              )}
+            </div>
+
+            {/* Botao de filtros colapsaveis apenas no mobile */}
+            <button
+              type="button"
+              onClick={() => setShowMobileFilters((v) => !v)}
+              aria-expanded={showMobileFilters}
+              className="md:hidden h-[44px] px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-[#18181b] text-xs font-bold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>Filtros{secondaryFilterCount > 0 ? ` (${secondaryFilterCount})` : ''}</span>
+            </button>
           </div>
 
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
             {/* Agrupar por */}
-            <div className="inline-flex items-center gap-1.5">
+            <div className="inline-flex items-center">
               <label htmlFor="fleet-group-by" className="sr-only">
                 Agrupar máquinas por
               </label>
@@ -1539,7 +1554,7 @@ const FleetTab = ({
                   aria-label="Agrupar por"
                   value={effectiveGroupBy}
                   onChange={(e) => handleChangeGroupBy(e.target.value)}
-                  className="min-h-[44px] pl-8 pr-7 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 text-xs font-semibold text-slate-800 dark:text-[#fafafa] dark:[&_option]:bg-[#111113] dark:[&_option]:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                  className="h-[44px] pl-8 pr-7 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 text-xs font-semibold text-slate-800 dark:text-[#fafafa] dark:[&_option]:bg-[#111113] dark:[&_option]:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
                 >
                   {GROUP_OPTIONS.filter((opt) => opt.id !== 'sector' || facets.hasRealSectors).map((opt) => (
                     <option key={opt.id} value={opt.id}>
@@ -1552,7 +1567,7 @@ const FleetTab = ({
 
             {/* Alternar Cards / Lista */}
             <div
-              className="inline-flex rounded-lg bg-slate-100 dark:bg-[#18181b] p-1 border border-slate-200/80 dark:border-zinc-800"
+              className="inline-flex h-[44px] items-center rounded-lg bg-slate-100 dark:bg-[#18181b] p-1 border border-slate-200/80 dark:border-zinc-800"
               role="group"
               aria-label="Modo de visualização"
             >
@@ -1560,7 +1575,7 @@ const FleetTab = ({
                 type="button"
                 onClick={() => handleChangeViewMode('cards')}
                 aria-pressed={viewMode === 'cards'}
-                className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+                className={`h-[34px] inline-flex items-center gap-1.5 px-3 rounded-md text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
                   viewMode === 'cards'
                     ? 'bg-white dark:bg-[#111113] text-slate-900 dark:text-[#fafafa] shadow-sm'
                     : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
@@ -1573,7 +1588,7 @@ const FleetTab = ({
                 type="button"
                 onClick={() => handleChangeViewMode('table')}
                 aria-pressed={viewMode === 'table'}
-                className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+                className={`h-[34px] inline-flex items-center gap-1.5 px-3 rounded-md text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
                   viewMode === 'table'
                     ? 'bg-white dark:bg-[#111113] text-slate-900 dark:text-[#fafafa] shadow-sm'
                     : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
@@ -1593,7 +1608,7 @@ const FleetTab = ({
                   ? `Exportar ${filteredAndSorted.length} máquina(s) filtrada(s) em CSV`
                   : 'Exportar frota em CSV'
               }
-              className="min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-800 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-[#18181b] flex items-center gap-1.5 disabled:opacity-40 shrink-0 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums"
+              className="h-[44px] px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-800 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-[#18181b] flex items-center gap-1.5 disabled:opacity-40 shrink-0 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums"
             >
               <Download size={14} aria-hidden="true" />
               <span>CSV{hasAnyFilter ? ` (${filteredAndSorted.length})` : ''}</span>
@@ -1601,57 +1616,46 @@ const FleetTab = ({
           </div>
         </div>
 
-        {/* Linha 2: Busca + Filtros (Filial, Usuario, Setor, Tipo, Versao) + Ordenar */}
-        <div className="pt-2.5 border-t border-slate-100 dark:border-zinc-800/80 space-y-2.5">
-          <div className="flex items-center gap-2">
-            <div className="relative flex-1">
-              <label htmlFor="fleet-search" className="sr-only">
-                Buscar na frota por patrimônio, hostname, ID NexusDesk, usuário, filial ou IP
-              </label>
-              <Search
-                size={14}
-                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500"
-                aria-hidden="true"
-              />
-              <input
-                id="fleet-search"
-                name="fleetSearch"
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Buscar por patrimônio, hostname, ID NexusDesk, usuário, filial, IP ou modelo…"
-                aria-label="Buscar na frota"
-                className="w-full min-h-[44px] pl-9 pr-9 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 text-xs text-slate-800 dark:text-[#fafafa] placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-              />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  aria-label="Limpar busca"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+        {/* Linha 2: Abas de Status em largura total (todas visiveis sem corte no desktop) */}
+        <div
+          className="flex gap-1 overflow-x-auto no-scrollbar pt-2 border-t border-slate-100 dark:border-zinc-800/80"
+          role="group"
+          aria-label="Filtrar por situação"
+        >
+          {STATUS_FILTERS.map((f) => {
+            const count = statusCounts[f.id] ?? 0;
+            const isSelected = filter === f.id;
+            return (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => handleSelectStatusFilter(f.id)}
+                aria-pressed={isSelected}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums inline-flex items-center gap-1.5 ${
+                  isSelected
+                    ? 'bg-slate-900 text-white dark:bg-[#fafafa] dark:text-[#09090b] shadow-sm'
+                    : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-[#18181b]'
+                }`}
+              >
+                <span>{f.label}</span>
+                <span
+                  className={`text-[11px] font-mono ${
+                    isSelected ? 'opacity-80' : 'text-slate-400 dark:text-zinc-500'
+                  }`}
                 >
-                  <X size={13} aria-hidden="true" />
-                </button>
-              )}
-            </div>
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
 
-            {/* Botao de filtros colapsaveis apenas no mobile */}
-            <button
-              type="button"
-              onClick={() => setShowMobileFilters((v) => !v)}
-              aria-expanded={showMobileFilters}
-              className="md:hidden min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-[#18181b] text-xs font-bold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-            >
-              <SlidersHorizontal size={14} aria-hidden="true" />
-              <span>Filtros{secondaryFilterCount > 0 ? ` (${secondaryFilterCount})` : ''}</span>
-            </button>
-          </div>
-
-          <div
-            className={`${
-              showMobileFilters ? 'grid' : 'hidden md:grid'
-            } grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 xl:grid-cols-6 gap-2`}
-          >
+        {/* Linha 3: Filtros dedicados (Filial, Usuario, Setor, Tipo, Versao) + Ordenar */}
+        <div
+          className={`${
+            showMobileFilters ? 'grid' : 'hidden md:grid'
+          } grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2 pt-2 border-t border-slate-100 dark:border-zinc-800/80`}
+        >
             {/* Filial */}
             <div>
               <label htmlFor="fleet-filter-location" className="sr-only">
@@ -1782,12 +1786,11 @@ const FleetTab = ({
               >
                 {SORT_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id}>
-                    Ordenar: {opt.label}
+                    {opt.label}
                   </option>
                 ))}
               </select>
             </div>
-          </div>
         </div>
 
         {/* Resumo da exibicao + Chips de filtros ativos + Recolher/Expandir grupos */}
@@ -1889,7 +1892,7 @@ const FleetTab = ({
                   type="button"
                   onClick={() => toggleGroupCollapsed(group.key)}
                   aria-expanded={!isCollapsed}
-                  className="w-full min-h-[52px] px-4 py-3 bg-slate-50/80 dark:bg-[#18181b]/80 hover:bg-slate-100/80 dark:hover:bg-zinc-800/70 border-b border-slate-200/70 dark:border-zinc-800 flex items-center justify-between gap-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand"
+                  className="w-full min-h-[52px] px-4 py-3 bg-slate-50/80 dark:bg-[#18181b]/80 hover:bg-slate-100/80 dark:hover:bg-zinc-800/70 border-b border-slate-200/70 dark:border-zinc-800 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span className="text-slate-400 dark:text-zinc-500 shrink-0">
