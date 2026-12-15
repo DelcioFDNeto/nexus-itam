@@ -55,11 +55,16 @@ const TABS = [
   { id: 'simulador', label: 'Simulador' },
 ];
 
-const Kpi = ({ icon: Icon, label, value, tone, onClick }) => (
+const Kpi = ({ icon: Icon, label, value, tone, active = false, onClick }) => (
   <button
     type="button"
     onClick={onClick}
-    className="min-h-[44px] text-left bg-white dark:bg-[#111113] rounded-xl border border-slate-200/90 dark:border-zinc-800 p-3.5 shadow-sm flex items-center gap-3 transition-colors active:scale-[0.98] hover:border-slate-300 dark:hover:border-zinc-700 hover:bg-slate-50/50 dark:hover:bg-[#18181b] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+    aria-pressed={active}
+    className={`min-h-[44px] text-left bg-white dark:bg-[#111113] rounded-xl border p-3.5 shadow-sm flex items-center gap-3 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+      active
+        ? 'border-brand ring-1 ring-brand/30 bg-brand/[0.03] dark:bg-brand/[0.06]'
+        : 'border-slate-200/90 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700 hover:bg-slate-50/50 dark:hover:bg-[#18181b]'
+    }`}
   >
     <span className={`p-2 rounded-lg shrink-0 ${tone}`}>
       <Icon size={17} aria-hidden="true" />
@@ -104,6 +109,12 @@ const AgentManager = () => {
   const [liveDevices, setLiveDevices] = useState([]);
   const [loadingInbox, setLoadingInbox] = useState(true);
   const [processing, setProcessing] = useState(false);
+  const [fleetStatusFilter, setFleetStatusFilter] = useState('todas');
+
+  const jumpToFleetFilter = (nextFilter) => {
+    setTab('frota');
+    setFleetStatusFilter(nextFilter);
+  };
 
   // Estado do Modal de Acesso Remoto NexusDesk / RMM
   const [remoteModal, setRemoteModal] = useState({
@@ -357,41 +368,47 @@ const AgentManager = () => {
           label="Online Ao Vivo (.EXE)"
           value={liveOnlineCount}
           tone="text-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 dark:text-emerald-300"
-          onClick={() => setTab('frota')}
+          active={tab === 'frota' && fleetStatusFilter === 'online-agora'}
+          onClick={() => jumpToFleetFilter('online-agora')}
         />
         <Kpi
           icon={Laptop}
           label="Com agente"
           value={Math.max(fleet.managed, liveDevices.length)}
           tone="text-brand-aa bg-brand/10"
-          onClick={() => setTab('frota')}
+          active={tab === 'frota' && fleetStatusFilter === 'todas'}
+          onClick={() => jumpToFleetFilter('todas')}
         />
         <Kpi
           icon={Activity}
           label="Comunicaram em 24h"
           value={Math.max(fleet.online24h, liveOnlineCount)}
           tone="text-cyan-600 bg-cyan-50 dark:bg-cyan-950/40 dark:text-cyan-300"
-          onClick={() => setTab('frota')}
+          active={tab === 'frota' && fleetStatusFilter === 'comunicando-24h'}
+          onClick={() => jumpToFleetFilter('comunicando-24h')}
         />
         <Kpi
           icon={WifiOff}
           label={`Sem comunicação (+${policy.staleDays}d)`}
           value={fleet.stale}
           tone="text-rose-600 bg-rose-50 dark:bg-rose-950/40 dark:text-rose-300"
-          onClick={() => setTab('frota')}
+          active={tab === 'frota' && fleetStatusFilter === 'sem-comunicacao'}
+          onClick={() => jumpToFleetFilter('sem-comunicacao')}
         />
         <Kpi
           icon={ShieldAlert}
           label={`Com alertas (${fleet.critical} críticos)`}
           value={fleet.withAlerts}
           tone="text-amber-600 bg-amber-50 dark:bg-amber-950/40 dark:text-amber-300"
-          onClick={() => setTab('frota')}
+          active={tab === 'frota' && fleetStatusFilter === 'alertas'}
+          onClick={() => jumpToFleetFilter('alertas')}
         />
         <Kpi
           icon={Inbox}
           label="Na fila"
           value={pending}
           tone="text-blue-600 bg-blue-50 dark:bg-blue-950/40 dark:text-blue-300"
+          active={tab === 'fila'}
           onClick={() => setTab('fila')}
         />
       </div>
@@ -445,6 +462,8 @@ const AgentManager = () => {
             tenantId={tenantId}
             currentUser={currentUser}
             onOpenRemote={handleOpenRemote}
+            statusFilter={fleetStatusFilter}
+            onStatusFilterChange={setFleetStatusFilter}
           />
         )}
         {tab === 'fila' && (

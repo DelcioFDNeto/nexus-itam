@@ -1,19 +1,36 @@
 // src/components/agent/FleetTab.jsx
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowUpCircle,
+  ArrowUpDown,
+  Building2,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   Download,
+  Filter,
   GitMerge,
+  Laptop,
+  Layers,
+  LayoutGrid,
+  List,
+  MapPin,
   Monitor,
   Play,
+  RotateCcw,
   Search,
+  Server,
   ShieldAlert,
+  SlidersHorizontal,
   Terminal,
   Trash2,
+  User,
   Wifi,
   WifiOff,
+  X,
   Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -35,12 +52,31 @@ import {
   revokeAgentDevice,
   unifyAgentDevices,
 } from '../../services/rmmService';
+import FleetDeviceCard from './FleetDeviceCard';
+import {
+  buildFleetFacets,
+  extractDisplayUser,
+  extractLocation,
+  extractMachineType,
+  extractSector,
+  filterFleetItems,
+  getMachineDisplayName,
+  getMetricBarTone,
+  GROUP_OPTIONS,
+  groupFleetItems,
+  isCommunicating24h,
+  LATEST_VERSION_LABEL,
+  normText,
+  SORT_OPTIONS,
+  sortFleetItems,
+} from './fleetUtils';
 
 const AGENT_TYPES = new Set(['Computador', 'Notebook', 'Servidor', 'Desktop', 'All-in-One']);
 
-const FILTERS = [
+const STATUS_FILTERS = [
   { id: 'todas', label: 'Todas' },
   { id: 'online-agora', label: 'Online Ao Vivo' },
+  { id: 'comunicando-24h', label: '24h' },
   { id: 'desatualizados', label: 'Desatualizados' },
   { id: 'alertas', label: 'Com alertas' },
   { id: 'criticos', label: 'Críticos' },
@@ -48,13 +84,124 @@ const FILTERS = [
   { id: 'sem-agente', label: 'Sem agente' },
 ];
 
-const norm = (value) =>
-  String(value ?? '')
-    .normalize('NFD')
-    .replace(/\p{Diacritic}/gu, '')
-    .toLowerCase();
+const STORAGE_VIEW_KEY = 'nexus_fleet_view_mode';
+const STORAGE_GROUP_KEY = 'nexus_fleet_group_by';
+const STORAGE_SORT_KEY = 'nexus_fleet_sort_by';
+
+const readStorage = (key, fallback, allowed) => {
+  try {
+    const val = window.localStorage?.getItem(key);
+    if (val && (!allowed || allowed.includes(val))) return val;
+  } catch {
+    // ambiente sem storage disponivel
+  }
+  return fallback;
+};
+
+const writeStorage = (key, value) => {
+  try {
+    window.localStorage?.setItem(key, value);
+  } catch {
+    // ignora erro de quota ou modo privado
+  }
+};
 
 const csvCell = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+
+const selectCls =
+  'min-h-[44px] w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700 text-xs font-semibold text-slate-800 dark:text-[#fafafa] dark:[&_option]:bg-[#111113] dark:[&_option]:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand transition-colors';
+
+const TableMetricPill = ({ label, value }) => {
+  const pct = Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
+  const tone = getMetricBarTone(pct);
+  return (
+    <div className="min-w-[68px] space-y-1">
+      <div className="flex items-center justify-between gap-1 text-[11px] leading-none">
+        <span className="text-slate-500 dark:text-zinc-400 font-medium">{label}</span>
+        <span className={`font-mono font-bold tabular-nums ${tone.text}`}>{pct}%</span>
+      </div>
+      <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+        <div className={`h-full rounded-full ${tone.bar}`} style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+};
+
+const GroupHeaderIcon = ({ groupBy }) => {
+  if (groupBy === 'user') return <User size={15} aria-hidden="true" />;
+  if (groupBy === 'sector') return <Building2 size={15} aria-hidden="true" />;
+  if (groupBy === 'status') return <Wifi size={15} aria-hidden="true" />;
+  return <MapPin size={15} aria-hidden="true" />;
+};
+
+const UncoveredCard = ({ item }) => {
+  const loc = extractLocation(item);
+  const user = extractDisplayUser(item);
+  const sector = extractSector(item);
+  const typeInfo = extractMachineType(item);
+
+  return (
+    <article className="flex flex-col justify-between rounded-xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#111113] p-4 shadow-sm hover:border-slate-300 dark:hover:border-zinc-700 transition-colors">
+      <div className="space-y-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <Link
+              to={`/assets/${item.id}`}
+              className="font-mono font-black text-sm text-slate-900 dark:text-[#fafafa] hover:text-brand-aa truncate block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
+            >
+              {item.internalId || 'Sem patrimônio'}
+            </Link>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400 truncate flex items-center gap-1.5">
+              {typeInfo.key === 'servidor' ? (
+                <Server size={13} className="shrink-0 opacity-70" aria-hidden="true" />
+              ) : typeInfo.key === 'notebook' ? (
+                <Laptop size={13} className="shrink-0 opacity-70" aria-hidden="true" />
+              ) : (
+                <Monitor size={13} className="shrink-0 opacity-70" aria-hidden="true" />
+              )}
+              <span className="truncate">{item.model || typeInfo.label}</span>
+            </p>
+          </div>
+          <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 text-[11px] font-semibold shrink-0">
+            Sem agente
+          </span>
+        </div>
+
+        <div className="space-y-1 text-xs text-slate-600 dark:text-zinc-400">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <User size={13} className="shrink-0 opacity-70" aria-hidden="true" />
+            <span className={`truncate ${user.hasUser ? 'font-semibold text-slate-800 dark:text-zinc-200' : 'italic text-slate-400 dark:text-zinc-500'}`}>
+              {user.primary}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <MapPin size={13} className="shrink-0 opacity-70" aria-hidden="true" />
+              <span className="truncate">{loc.label}</span>
+            </span>
+            {sector.hasSector && (
+              <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-[11px] truncate max-w-[130px]">
+                {sector.label}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-zinc-800/80 flex items-center justify-between gap-2">
+        <span className="text-[11px] text-slate-400 dark:text-zinc-500 font-mono truncate">
+          {item.serialNumber ? `SN: ${item.serialNumber}` : typeInfo.label}
+        </span>
+        <Link
+          to={`/assets/${item.id}`}
+          className="min-h-[36px] inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#18181b] dark:hover:bg-zinc-800 text-xs font-bold text-slate-700 dark:text-zinc-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand shrink-0"
+        >
+          Ver ativo
+        </Link>
+      </div>
+    </article>
+  );
+};
 
 /**
  * Visao de gestor da frota + Console de Acesso Remoto (NexusDesk), Atualizacao OTA e Telemetria RMM.
@@ -66,11 +213,39 @@ const FleetTab = ({
   tenantId = '',
   currentUser = null,
   onOpenRemote,
+  statusFilter = null,
+  onStatusFilterChange,
 }) => {
   const confirm = useConfirm();
-  const [filter, setFilter] = useState('todas');
+
+  // Filtros e visualizacao
+  const [internalFilter, setInternalFilter] = useState('todas');
+  const filter = statusFilter ?? internalFilter;
   const [alertCode, setAlertCode] = useState('');
+  const [locationFilter, setLocationFilter] = useState('');
+  const [userFilter, setUserFilter] = useState('');
+  const [sectorFilter, setSectorFilter] = useState('');
+  const [typeFilter, setTypeFilter] = useState('');
+  const [versionFilter, setVersionFilter] = useState('');
   const [search, setSearch] = useState('');
+
+  const [viewMode, setViewMode] = useState(() =>
+    readStorage(STORAGE_VIEW_KEY, 'cards', ['cards', 'table'])
+  );
+  const [groupBy, setGroupBy] = useState(() =>
+    readStorage(STORAGE_GROUP_KEY, 'location', ['location', 'user', 'sector', 'status', 'none'])
+  );
+  const [sortBy, setSortBy] = useState(() =>
+    readStorage(
+      STORAGE_SORT_KEY,
+      'status',
+      SORT_OPTIONS.map((o) => o.id)
+    )
+  );
+  const [collapsedGroups, setCollapsedGroups] = useState(() => ({}));
+  const [showMobileFilters, setShowMobileFilters] = useState(false);
+
+  // Acoes RMM
   const [quickConnectInput, setQuickConnectInput] = useState('');
   const [updatingKey, setUpdatingKey] = useState('');
   const [wakingKey, setWakingKey] = useState('');
@@ -78,11 +253,43 @@ const FleetTab = ({
   const [unifyingDuplicates, setUnifyingDuplicates] = useState(false);
   const [reconcilingAssets, setReconcilingAssets] = useState(false);
   const [removingKey, setRemovingKey] = useState('');
+  const [copiedAccessId, setCopiedAccessId] = useState('');
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleSelectStatusFilter = useCallback(
+    (nextFilter) => {
+      setInternalFilter(nextFilter);
+      onStatusFilterChange?.(nextFilter);
+    },
+    [onStatusFilterChange]
+  );
+
+  const handleChangeViewMode = (mode) => {
+    setViewMode(mode);
+    writeStorage(STORAGE_VIEW_KEY, mode);
+  };
+
+  const handleChangeGroupBy = (nextGroup) => {
+    setGroupBy(nextGroup);
+    setCollapsedGroups({});
+    writeStorage(STORAGE_GROUP_KEY, nextGroup);
+  };
+
+  const handleChangeSortBy = (nextSort) => {
+    setSortBy(nextSort);
+    writeStorage(STORAGE_SORT_KEY, nextSort);
+  };
 
   const canManageAgents = can(currentUser, 'agent:manage');
   const active = useMemo(() => assets.filter((a) => !isRetired(a.status) || a.agent), [assets]);
 
-  // Atribuicao exclusiva 1-para-1: garante que o mesmo agente (ex.: 458 346 018) nunca apareca em 2 ativos
+  // Atribuicao exclusiva 1-para-1: garante que o mesmo agente nunca apareca em 2 ativos
   const assignedLiveByAssetId = useMemo(
     () => assignLiveDevicesToAssets(active, liveDevices),
     [active, liveDevices]
@@ -94,7 +301,7 @@ const FleetTab = ({
     [active, liveDevices]
   );
 
-  // Detecta matrículas duplicadas/antigas (ex.: máquina formatada que gerou novo deviceKey)
+  // Detecta matriculas duplicadas/antigas (ex.: maquina formatada que gerou novo deviceKey)
   const duplicateGroups = useMemo(
     () => detectDuplicateLiveDevices(active, liveDevices),
     [active, liveDevices]
@@ -135,8 +342,6 @@ const FleetTab = ({
         };
       });
 
-    // Dispositivos que acabaram de rodar o NexusAgent.exe e ainda nao estao na colecao de ativos
-    // (ocultando matrículas antigas substituídas pós-formatação para não duplicar linhas)
     liveDevices.forEach((dev) => {
       if (!dev?.deviceKey) return;
       if (matchedDeviceKeys.has(dev.deviceKey) || supersededDeviceKeys.has(dev.deviceKey)) return;
@@ -181,6 +386,34 @@ const FleetTab = ({
     [active, assignedLiveByAssetId]
   );
 
+  const statusCounts = useMemo(() => {
+    let onlineNow = 0;
+    let communicating24h = 0;
+    let withAlerts = 0;
+    let critical = 0;
+    let stale = 0;
+
+    managed.forEach((a) => {
+      const alerts = a.agent?.alerts || [];
+      if (a.onlineNow) onlineNow += 1;
+      if (isCommunicating24h(a)) communicating24h += 1;
+      if (alerts.length > 0 || a.liveDevice?.supportRequest?.status === 'open') withAlerts += 1;
+      if (alerts.some((al) => al.level === 'high')) critical += 1;
+      if (a.health?.state === 'stale') stale += 1;
+    });
+
+    return {
+      todas: managed.length,
+      'online-agora': onlineNow,
+      'comunicando-24h': communicating24h,
+      desatualizados: outdatedItems.length,
+      alertas: withAlerts,
+      criticos: critical,
+      'sem-comunicacao': stale,
+      'sem-agente': uncovered.length,
+    };
+  }, [managed, outdatedItems.length, uncovered.length]);
+
   const alertCounts = useMemo(() => {
     const counts = {};
     managed.forEach((a) =>
@@ -191,37 +424,183 @@ const FleetTab = ({
     return Object.entries(counts).sort((a, b) => b[1] - a[1]);
   }, [managed]);
 
-  const rows = useMemo(() => {
-    const q = norm(search.trim());
-    const base = filter === 'sem-agente' ? uncovered : managed;
-    return base.filter((a) => {
-      const alerts = a.agent?.alerts || [];
-      if (filter === 'online-agora' && !a.onlineNow) return false;
-      if (filter === 'desatualizados' && !a.outdated) return false;
-      if (filter === 'alertas' && !alerts.length) return false;
-      if (filter === 'criticos' && !alerts.some((al) => al.level === 'high')) return false;
-      if (filter === 'sem-comunicacao' && a.health?.state !== 'stale') return false;
-      if (alertCode && !alerts.some((al) => al.code === alertCode)) return false;
-      if (!q) return true;
-      return norm(
-        [
-          a.internalId,
-          a.accessId,
-          a.accessId?.replace(/\s+/g, ''),
-          a.model,
-          a.liveDevice?.hostname,
-          a.agent?.hostname,
-          a.liveDevice?.loggedUser,
-          a.agent?.loggedUser,
-          a.assignedTo,
-          a.location,
-          a.liveDevice?.ipAddress,
-          a.agent?.ip,
-          a.agentVersion,
-        ].join(' ')
-      ).includes(q);
+  const isUncoveredMode = filter === 'sem-agente';
+  const baseDataset = isUncoveredMode ? uncovered : managed;
+
+  // Facetas dinamicas baseadas no conjunto ativo (managed ou uncovered)
+  const facets = useMemo(() => buildFleetFacets(baseDataset), [baseDataset]);
+
+  // Se o usuario escolheu agrupar por setor mas nao ha setores reais no tenant, cai para filial
+  const effectiveGroupBy = groupBy === 'sector' && !facets.hasRealSectors ? 'location' : groupBy;
+
+  const filteredAndSorted = useMemo(() => {
+    const filtered = filterFleetItems(baseDataset, {
+      statusFilter: isUncoveredMode ? 'todas' : filter,
+      alertCode: isUncoveredMode ? '' : alertCode,
+      locationFilter,
+      userFilter,
+      sectorFilter,
+      typeFilter,
+      versionFilter: isUncoveredMode ? '' : versionFilter,
+      search,
     });
-  }, [filter, alertCode, search, managed, uncovered]);
+    return sortFleetItems(filtered, sortBy);
+  }, [
+    baseDataset,
+    isUncoveredMode,
+    filter,
+    alertCode,
+    locationFilter,
+    userFilter,
+    sectorFilter,
+    typeFilter,
+    versionFilter,
+    search,
+    sortBy,
+  ]);
+
+  const groups = useMemo(
+    () => groupFleetItems(filteredAndSorted, effectiveGroupBy, isUncoveredMode),
+    [filteredAndSorted, effectiveGroupBy, isUncoveredMode]
+  );
+
+  const onlineInFilteredCount = useMemo(
+    () => filteredAndSorted.filter((item) => item.onlineNow).length,
+    [filteredAndSorted]
+  );
+
+  // Conta filtros secundarios ativos (alem da aba de status)
+  const activeFilterChips = useMemo(() => {
+    const chips = [];
+    if (locationFilter) {
+      const match = facets.locations.find((l) => l.key === locationFilter);
+      chips.push({
+        id: 'location',
+        label: `Filial: ${match?.label || locationFilter}`,
+        onRemove: () => setLocationFilter(''),
+      });
+    }
+    if (userFilter) {
+      const match = facets.users.find((u) => u.key === userFilter);
+      chips.push({
+        id: 'user',
+        label: `Usuário: ${match?.label || userFilter}`,
+        onRemove: () => setUserFilter(''),
+      });
+    }
+    if (sectorFilter) {
+      const match = facets.sectors.find((s) => s.key === sectorFilter);
+      chips.push({
+        id: 'sector',
+        label: `Setor: ${match?.label || sectorFilter}`,
+        onRemove: () => setSectorFilter(''),
+      });
+    }
+    if (typeFilter) {
+      const match = facets.types.find((t) => t.key === typeFilter);
+      chips.push({
+        id: 'type',
+        label: `Tipo: ${match?.label || typeFilter}`,
+        onRemove: () => setTypeFilter(''),
+      });
+    }
+    if (!isUncoveredMode && versionFilter) {
+      const label =
+        versionFilter === '__updated__'
+          ? LATEST_VERSION_LABEL
+          : versionFilter === '__outdated__'
+          ? 'Desatualizados'
+          : `v${versionFilter}`;
+      chips.push({
+        id: 'version',
+        label: `Versão: ${label}`,
+        onRemove: () => setVersionFilter(''),
+      });
+    }
+    if (!isUncoveredMode && alertCode) {
+      chips.push({
+        id: 'alert',
+        label: `Alerta: ${ALERT_LABELS[alertCode] || alertCode}`,
+        onRemove: () => setAlertCode(''),
+      });
+    }
+    if (search.trim()) {
+      chips.push({
+        id: 'search',
+        label: `Busca: "${search.trim()}"`,
+        onRemove: () => setSearch(''),
+      });
+    }
+    return chips;
+  }, [
+    locationFilter,
+    userFilter,
+    sectorFilter,
+    typeFilter,
+    versionFilter,
+    alertCode,
+    search,
+    isUncoveredMode,
+    facets,
+  ]);
+
+  const hasAnyFilter = filter !== 'todas' || activeFilterChips.length > 0;
+  const secondaryFilterCount =
+    (locationFilter ? 1 : 0) +
+    (userFilter ? 1 : 0) +
+    (sectorFilter ? 1 : 0) +
+    (typeFilter ? 1 : 0) +
+    (!isUncoveredMode && versionFilter ? 1 : 0);
+
+  const handleClearAllFilters = () => {
+    handleSelectStatusFilter('todas');
+    setAlertCode('');
+    setLocationFilter('');
+    setUserFilter('');
+    setSectorFilter('');
+    setTypeFilter('');
+    setVersionFilter('');
+    setSearch('');
+  };
+
+  const toggleGroupCollapsed = (groupKey) => {
+    setCollapsedGroups((prev) => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }));
+  };
+
+  const allGroupsCollapsed =
+    effectiveGroupBy !== 'none' &&
+    groups.length > 1 &&
+    groups.every((g) => Boolean(collapsedGroups[g.key]));
+
+  const handleToggleAllGroups = () => {
+    if (allGroupsCollapsed) {
+      setCollapsedGroups({});
+    } else {
+      const next = {};
+      groups.forEach((g) => {
+        next[g.key] = true;
+      });
+      setCollapsedGroups(next);
+    }
+  };
+
+  const handleCopyAccessId = async (accessId) => {
+    if (!accessId) return;
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(accessId);
+      }
+      setCopiedAccessId(accessId);
+      toast.success(`ID NexusDesk ${accessId} copiado!`);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedAccessId(''), 2000);
+    } catch {
+      toast.error('Não foi possível copiar o ID NexusDesk.');
+    }
+  };
 
   const handleQuickConnect = (e) => {
     e.preventDefault();
@@ -230,10 +609,12 @@ const FleetTab = ({
     const digitsOnly = raw.replace(/\s+/g, '').toLowerCase();
     const target = managed.find(
       (item) =>
-        norm(item.accessId).replace(/\s+/g, '') === digitsOnly ||
-        norm(item.internalId) === digitsOnly ||
-        norm(item.agent?.hostname) === digitsOnly ||
-        norm(item.agent?.ip) === digitsOnly
+        normText(item.accessId).replace(/\s+/g, '') === digitsOnly ||
+        normText(item.internalId) === digitsOnly ||
+        normText(item.liveDevice?.hostname) === digitsOnly ||
+        normText(item.agent?.hostname) === digitsOnly ||
+        normText(item.liveDevice?.ipAddress) === digitsOnly ||
+        normText(item.agent?.ip) === digitsOnly
     );
     if (!target) {
       toast.error(`Nenhuma máquina encontrada com o ID NexusDesk ou patrimônio "${raw}".`);
@@ -259,7 +640,7 @@ const FleetTab = ({
       toast.error('Esta máquina ainda não possui matrícula ativa do NexusAgent.exe para atualização remota.');
       return;
     }
-    const host = item.agent?.hostname || item.internalId;
+    const host = getMachineDisplayName(item);
     const ok = await confirm({
       title: `Atualizar Agente em ${host} para v${AGENT_VERSION}?`,
       message: `O comando OTA será enviado para ${host}. A máquina baixará o pacote oficial v${AGENT_VERSION} e reiniciará o serviço NexusITAMAgent automaticamente mantendo sua matrícula.`,
@@ -329,7 +710,7 @@ const FleetTab = ({
     try {
       const devicesToUpdate = outdatedItems.map((a) => ({
         deviceKey: a.liveDevice?.deviceKey || a.agent?.deviceKey,
-        hostname: a.agent?.hostname || a.internalId,
+        hostname: getMachineDisplayName(a),
       }));
       const res = await dispatchBatchAgentUpdate({
         tenantId,
@@ -413,7 +794,7 @@ const FleetTab = ({
   const handleRemoveOfflineRegistration = async (item) => {
     const deviceKey = item.liveDevice?.deviceKey || item.agent?.deviceKey;
     if (!tenantId || !deviceKey) return;
-    const host = item.agent?.hostname || item.internalId;
+    const host = getMachineDisplayName(item);
     const accessId = item.accessId;
     const ok = await confirm({
       title: `Remover matrícula RMM inativa de ${host}?`,
@@ -441,13 +822,16 @@ const FleetTab = ({
   };
 
   const exportCsv = () => {
+    const exportList = filteredAndSorted.length > 0 ? filteredAndSorted : managed;
     const header = [
       'Patrimônio',
       'ID NexusDesk',
       'Versão Agente',
       'Hostname',
+      'Tipo',
       'Modelo',
-      'Local',
+      'Filial',
+      'Setor',
       'Responsável',
       'Usuário logado',
       'IP',
@@ -456,20 +840,28 @@ const FleetTab = ({
       'Situação',
       'Alertas',
     ];
-    const lines = managed.map((a) =>
+    const lines = exportList.map((a) =>
       [
         a.internalId,
-        a.accessId,
+        a.accessId || '',
         a.agentVersion ? `v${a.agentVersion}` : '',
-        a.agent?.hostname,
+        a.liveDevice?.hostname || a.agent?.hostname || '',
+        extractMachineType(a).label,
         a.model,
-        a.location,
+        extractLocation(a).groupLabel,
+        extractSector(a).hasSector ? extractSector(a).label : '',
         a.assignedTo,
-        a.agent?.loggedUser,
-        a.agent?.ip,
-        a.agent?.os,
-        a.health.seen ? a.health.seen.toLocaleString('pt-BR') : '',
-        a.onlineNow ? 'Online Ao Vivo' : a.health.state === 'stale' ? `Sem comunicação há ${a.health.days} dias` : 'Comunicando',
+        a.liveDevice?.loggedUser || a.agent?.loggedUser || '',
+        a.liveDevice?.ipAddress || a.agent?.ip || '',
+        a.agent?.os || a.liveDevice?.osCaption || '',
+        a.health?.seen ? a.health.seen.toLocaleString('pt-BR') : '',
+        isUncoveredMode
+          ? 'Sem agente'
+          : a.onlineNow
+          ? 'Online Ao Vivo'
+          : a.health?.state === 'stale'
+          ? `Sem comunicação há ${a.health.days} dias`
+          : 'Comunicando',
         (a.agent?.alerts || []).map((al) => al.message).join(' | '),
       ]
         .map(csvCell)
@@ -484,6 +876,388 @@ const FleetTab = ({
     link.download = `frota-nexusdesk-${new Date().toISOString().slice(0, 10)}.csv`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  };
+
+  const renderDesktopTable = (items) => (
+    <div className="hidden md:block overflow-x-auto">
+      <table className="w-full text-sm">
+        <thead className="sticky top-0 z-10 bg-slate-50/95 dark:bg-[#18181b]/95 backdrop-blur-sm text-[11px] font-black uppercase tracking-wider text-slate-500 dark:text-zinc-400 border-b border-slate-200/80 dark:border-zinc-800">
+          <tr>
+            <th className="text-left px-4 py-3">Máquina / NexusDesk</th>
+            <th className="text-left px-4 py-3">Responsável / Filial</th>
+            <th className="text-left px-4 py-3">Recursos / Sistema</th>
+            <th className="text-left px-4 py-3">Conexão & Versão</th>
+            <th className="text-left px-4 py-3">Alertas</th>
+            <th className="text-right px-4 py-3">Ações</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100 dark:divide-zinc-800/80">
+          {items.map((a) => {
+            const displayName = getMachineDisplayName(a);
+            const userInfo = extractDisplayUser(a);
+            const locInfo = extractLocation(a);
+            const sectorInfo = extractSector(a);
+            const alerts = a.agent?.alerts || [];
+            const top = alerts[0];
+            const metrics = a.liveDevice?.metrics;
+            const devKey = a.liveDevice?.deviceKey || a.agent?.deviceKey;
+            const ip = a.liveDevice?.ipAddress || a.agent?.ip || 'sem IP';
+            const showInternalIdSub =
+              a.internalId && a.internalId.trim().toUpperCase() !== displayName.trim().toUpperCase();
+            const isCopied = Boolean(a.accessId) && copiedAccessId === a.accessId;
+
+            const devicePayload = a.liveDevice || {
+              deviceKey: devKey || a.serialNumber || a.internalId,
+              accessId: a.accessId,
+              hostname: a.agent?.hostname || a.internalId,
+              internalId: a.internalId,
+              loggedUser: a.agent?.loggedUser || a.assignedTo,
+              ipAddress: a.agent?.ip,
+              osCaption: a.agent?.os,
+              agentVersion: a.agentVersion,
+            };
+
+            return (
+              <tr key={a.id} className="hover:bg-slate-50/70 dark:hover:bg-[#18181b]/60 transition-colors">
+                <td className="px-4 py-3">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                        a.onlineNow
+                          ? 'bg-emerald-500 ring-4 ring-emerald-500/15'
+                          : a.health?.state === 'stale'
+                          ? 'bg-rose-500/80'
+                          : 'bg-slate-300 dark:bg-zinc-600'
+                      }`}
+                      title={a.onlineNow ? 'Online Ao Vivo' : 'Sem sinal em tempo real'}
+                    />
+                    {a.isStandaloneLive ? (
+                      <span className="font-mono font-black whitespace-nowrap text-slate-900 dark:text-[#fafafa]">
+                        {displayName}
+                      </span>
+                    ) : (
+                      <Link
+                        to={`/assets/${a.id}`}
+                        className="min-h-[36px] inline-flex items-center font-mono font-black whitespace-nowrap text-slate-900 dark:text-[#fafafa] hover:text-brand-aa focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
+                      >
+                        {displayName}
+                      </Link>
+                    )}
+                    {a.accessId && (
+                      <button
+                        type="button"
+                        onClick={() => handleCopyAccessId(a.accessId)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/60 dark:hover:bg-blue-950 text-blue-700 dark:text-blue-300 font-mono text-xs font-bold tabular-nums whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                        title="Copiar ID NexusDesk"
+                        aria-label={`Copiar ID NexusDesk ${a.accessId} de ${displayName}`}
+                      >
+                        {a.accessId}
+                        {isCopied ? (
+                          <Check size={11} className="text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                        ) : (
+                          <Copy size={11} className="opacity-65" aria-hidden="true" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 pl-4 truncate max-w-[300px]">
+                    {showInternalIdSub ? `${a.internalId} · ` : ''}
+                    {a.model ? `${a.model} · ` : ''}
+                    <span className="font-mono">{ip}</span>
+                  </p>
+                </td>
+
+                <td className="px-4 py-3">
+                  <div className="flex items-center gap-1.5 max-w-[240px]">
+                    <span
+                      className={`truncate font-semibold text-xs ${
+                        userInfo.hasUser
+                          ? 'text-slate-900 dark:text-[#fafafa]'
+                          : 'text-slate-400 dark:text-zinc-500 italic font-normal'
+                      }`}
+                      title={userInfo.rawLogin ? `${userInfo.primary} (${userInfo.rawLogin})` : userInfo.primary}
+                    >
+                      {userInfo.primary}
+                    </span>
+                    {userInfo.secondary && (
+                      <span
+                        className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 font-mono text-[10px] text-slate-500 dark:text-zinc-400 shrink-0"
+                        title={`Login Windows: ${userInfo.rawLogin}`}
+                      >
+                        {userInfo.secondary}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-zinc-400 truncate max-w-[240px] mt-0.5">
+                    {locInfo.label}
+                    {sectorInfo.hasSector ? ` · ${sectorInfo.label}` : ''}
+                  </p>
+                </td>
+
+                <td className="px-4 py-3 text-xs">
+                  {metrics ? (
+                    <div className="flex items-center gap-3">
+                      <TableMetricPill label="CPU" value={metrics.cpuPercent} />
+                      <TableMetricPill label="RAM" value={metrics.ramPercent} />
+                      <TableMetricPill label="Disco" value={metrics.diskPercent} />
+                    </div>
+                  ) : (
+                    <span className="text-slate-500 dark:text-zinc-400 truncate block max-w-[200px]">
+                      {a.agent?.os || a.liveDevice?.osCaption || '—'}
+                    </span>
+                  )}
+                </td>
+
+                <td className="px-4 py-3 text-xs whitespace-nowrap">
+                  <div className="flex items-center gap-1.5">
+                    {a.onlineNow ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200/80 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300 font-bold text-xs">
+                        <Wifi size={12} aria-hidden="true" /> Ao Vivo
+                      </span>
+                    ) : a.health?.state === 'stale' ? (
+                      <span className="inline-flex items-center gap-1 font-bold text-rose-600 dark:text-rose-400 tabular-nums">
+                        <WifiOff size={12} aria-hidden="true" /> há {a.health.days}d
+                      </span>
+                    ) : (
+                      <span className="text-slate-600 dark:text-zinc-300 tabular-nums">
+                        {a.health?.days === 0 ? 'hoje' : `há ${a.health?.days ?? 0}d`}
+                      </span>
+                    )}
+                    {a.agentVersion && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full font-mono text-xs font-bold tabular-nums ${
+                          a.outdated
+                            ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                            : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300'
+                        }`}
+                        title={a.outdated ? `Desatualizado (última: v${AGENT_VERSION})` : 'Agente atualizado'}
+                      >
+                        v{a.agentVersion}
+                      </span>
+                    )}
+                  </div>
+                </td>
+
+                <td className="px-4 py-3 text-xs">
+                  {a.liveDevice?.supportRequest?.status === 'open' ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 font-bold text-xs whitespace-nowrap">
+                      <AlertTriangle size={12} aria-hidden="true" /> Pedindo Suporte!
+                    </span>
+                  ) : top ? (
+                    <span
+                      className={`inline-flex items-start gap-1 max-w-[200px] ${
+                        top.level === 'high'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : top.level === 'medium'
+                          ? 'text-amber-700 dark:text-amber-300'
+                          : 'text-slate-500 dark:text-zinc-400'
+                      }`}
+                    >
+                      {top.level === 'high' ? (
+                        <ShieldAlert size={13} className="shrink-0 mt-px" aria-hidden="true" />
+                      ) : (
+                        <AlertTriangle size={13} className="shrink-0 mt-px" aria-hidden="true" />
+                      )}
+                      <span className="line-clamp-2">
+                        {top.message}
+                        {alerts.length > 1 ? ` (+${alerts.length - 1})` : ''}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="text-emerald-600 dark:text-emerald-400 font-bold">OK</span>
+                  )}
+                </td>
+
+                <td className="px-4 py-3 text-right whitespace-nowrap">
+                  <div className="inline-flex items-center gap-1.5">
+                    {!a.onlineNow && (devKey || extractDeviceMacs(a.liveDevice, a).length > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => handleWakeMachine(a, devicePayload)}
+                        disabled={wakingKey === (devKey || a.id)}
+                        className="min-h-[44px] inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-300 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 disabled:opacity-50"
+                        title="Acordar máquina em standby via Wake-on-LAN"
+                      >
+                        <Zap size={13} className={wakingKey === (devKey || a.id) ? 'animate-pulse' : ''} aria-hidden="true" />
+                        {wakingKey === (devKey || a.id) ? 'Acordando…' : 'Acordar'}
+                      </button>
+                    )}
+                    {a.outdated && devKey && (
+                      <button
+                        type="button"
+                        onClick={() => handleSingleUpdate(a)}
+                        disabled={updatingKey === devKey}
+                        className="min-h-[44px] inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-brand/10 hover:bg-brand/20 text-brand-aa font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:opacity-50 tabular-nums"
+                        title={`Atualizar remotamente para v${AGENT_VERSION}`}
+                      >
+                        <ArrowUpCircle size={13} className={updatingKey === devKey ? 'animate-spin' : ''} aria-hidden="true" />
+                        v{AGENT_VERSION}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenRemote?.(devicePayload, a, 'screen')}
+                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-brand hover:bg-brand-dark text-brand-fg font-bold text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                      title="Abrir NexusDesk (Tela Remota Interativa)"
+                    >
+                      <Monitor size={13} aria-hidden="true" />
+                      NexusDesk
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenRemote?.(devicePayload, a, 'terminal')}
+                      className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#18181b] dark:hover:bg-zinc-800 border border-transparent dark:border-zinc-700 text-slate-700 dark:text-zinc-200 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                      title="Abrir Terminal PowerShell Remoto"
+                      aria-label={`Abrir Terminal PowerShell Remoto em ${displayName}`}
+                    >
+                      <Terminal size={14} aria-hidden="true" />
+                    </button>
+                    {canManageAgents && !a.onlineNow && a.liveDevice?.deviceKey && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveOfflineRegistration(a)}
+                        disabled={removingKey === devKey}
+                        className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center p-2 rounded-xl bg-slate-100 hover:bg-rose-50 dark:bg-[#18181b] dark:hover:bg-rose-950/40 border border-transparent dark:border-zinc-700 text-slate-500 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:opacity-50"
+                        title="Remover matrícula RMM inativa (ex.: pós-formatação)"
+                        aria-label={`Remover matrícula RMM inativa de ${displayName}`}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  const renderCardsGrid = (items) => (
+    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 p-4">
+      {items.map((a) => (
+        <FleetDeviceCard
+          key={a.id}
+          item={a}
+          canManageAgents={canManageAgents}
+          copiedAccessId={copiedAccessId}
+          wakingKey={wakingKey}
+          updatingKey={updatingKey}
+          removingKey={removingKey}
+          onCopyAccessId={handleCopyAccessId}
+          onOpenRemote={onOpenRemote}
+          onWakeMachine={handleWakeMachine}
+          onSingleUpdate={handleSingleUpdate}
+          onRemoveOfflineRegistration={handleRemoveOfflineRegistration}
+        />
+      ))}
+    </div>
+  );
+
+  const renderGroupContent = (items) => {
+    if (isUncoveredMode) {
+      if (viewMode === 'table') {
+        return (
+          <>
+            <div className="md:hidden grid grid-cols-1 gap-3 p-4">
+              {items.map((a) => (
+                <UncoveredCard key={a.id} item={a} />
+              ))}
+            </div>
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-slate-50 dark:bg-[#18181b] text-[11px] font-black uppercase tracking-wider text-slate-500 dark:text-zinc-400 border-b border-slate-200/80 dark:border-zinc-800">
+                  <tr>
+                    <th className="text-left px-4 py-3">Patrimônio</th>
+                    <th className="text-left px-4 py-3">Tipo & Modelo</th>
+                    <th className="text-left px-4 py-3">Responsável</th>
+                    <th className="text-left px-4 py-3">Filial / Setor</th>
+                    <th className="text-right px-4 py-3">Ação</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-zinc-800/80">
+                  {items.map((a) => {
+                    const loc = extractLocation(a);
+                    const user = extractDisplayUser(a);
+                    const sector = extractSector(a);
+                    const typeInfo = extractMachineType(a);
+                    return (
+                      <tr key={a.id} className="hover:bg-slate-50/70 dark:hover:bg-[#18181b]/60">
+                        <td className="px-4 py-3">
+                          <Link
+                            to={`/assets/${a.id}`}
+                            className="min-h-[36px] inline-flex items-center font-mono font-black text-slate-900 dark:text-[#fafafa] hover:text-brand-aa focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
+                          >
+                            {a.internalId || '—'}
+                          </Link>
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-700 dark:text-zinc-200">
+                          <span className="font-semibold">{a.model || '—'}</span>
+                          <span className="ml-2 text-slate-400 dark:text-zinc-500">{typeInfo.label}</span>
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-700 dark:text-zinc-200">
+                          {user.hasUser ? user.primary : <span className="italic text-slate-400">Sem responsável</span>}
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-500 dark:text-zinc-400">
+                          {loc.label}
+                          {sector.hasSector ? ` · ${sector.label}` : ''}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <Link
+                            to={`/assets/${a.id}`}
+                            className="min-h-[36px] inline-flex items-center px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#18181b] dark:hover:bg-zinc-800 text-xs font-bold text-slate-700 dark:text-zinc-200"
+                          >
+                            Ver ativo
+                          </Link>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        );
+      }
+
+      return (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 p-4">
+          {items.map((a) => (
+            <UncoveredCard key={a.id} item={a} />
+          ))}
+        </div>
+      );
+    }
+
+    if (viewMode === 'table') {
+      return (
+        <>
+          {/* No mobile, tabela sempre vira cards legiveis */}
+          <div className="md:hidden grid grid-cols-1 gap-3 p-4">
+            {items.map((a) => (
+              <FleetDeviceCard
+                key={a.id}
+                item={a}
+                canManageAgents={canManageAgents}
+                copiedAccessId={copiedAccessId}
+                wakingKey={wakingKey}
+                updatingKey={updatingKey}
+                removingKey={removingKey}
+                onCopyAccessId={handleCopyAccessId}
+                onOpenRemote={onOpenRemote}
+                onWakeMachine={handleWakeMachine}
+                onSingleUpdate={handleSingleUpdate}
+                onRemoveOfflineRegistration={handleRemoveOfflineRegistration}
+              />
+            ))}
+          </div>
+          {renderDesktopTable(items)}
+        </>
+      );
+    }
+
+    return renderCardsGrid(items);
   };
 
   return (
@@ -528,7 +1302,7 @@ const FleetTab = ({
         </div>
       </form>
 
-      {/* Banner de Unificacao de Ativos Duplicados (ex.: SHL-BEL-CPU-001 -> SHL-ANA-NTB-005) */}
+      {/* Banner de Unificacao de Ativos Duplicados */}
       {canManageAgents && duplicateAssetPairs.length > 0 && (
         <div className="p-3.5 rounded-xl bg-rose-50/90 dark:bg-rose-950/25 border border-rose-300/80 dark:border-rose-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start sm:items-center gap-3">
@@ -555,7 +1329,7 @@ const FleetTab = ({
             disabled={reconcilingAssets}
             className="inline-flex min-h-[44px] items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-black text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 shrink-0 tabular-nums"
           >
-            <GitMerge size={14} className={reconcilingAssets ? 'animate-spin' : ''} />
+            <GitMerge size={14} className={reconcilingAssets ? 'animate-spin' : ''} aria-hidden="true" />
             {reconcilingAssets ? 'Corrigindo…' : `Unificar e Corrigir (${duplicateAssetPairs.length})`}
           </button>
         </div>
@@ -592,7 +1366,7 @@ const FleetTab = ({
             disabled={unifyingDuplicates}
             className="inline-flex min-h-[44px] items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-black text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 shrink-0 tabular-nums"
           >
-            <GitMerge size={14} className={unifyingDuplicates ? 'animate-spin' : ''} />
+            <GitMerge size={14} className={unifyingDuplicates ? 'animate-spin' : ''} aria-hidden="true" />
             {unifyingDuplicates ? 'Unificando…' : `Unificar e Limpar (${totalSupersededCount})`}
           </button>
         </div>
@@ -603,7 +1377,7 @@ const FleetTab = ({
         <div className="p-3.5 rounded-xl bg-brand/5 dark:bg-[#111113] border border-brand/25 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start sm:items-center gap-3">
             <div className="w-9 h-9 rounded-lg bg-brand text-brand-fg flex items-center justify-center shrink-0">
-              <ArrowUpCircle size={17} />
+              <ArrowUpCircle size={17} aria-hidden="true" />
             </div>
             <div>
               <h3 className="font-bold text-xs sm:text-sm text-slate-900 dark:text-[#fafafa]">
@@ -617,7 +1391,7 @@ const FleetTab = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setFilter(filter === 'desatualizados' ? 'todas' : 'desatualizados')}
+              onClick={() => handleSelectStatusFilter(filter === 'desatualizados' ? 'todas' : 'desatualizados')}
               className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-[#18181b] border border-slate-200 dark:border-zinc-700 text-brand-aa font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
             >
               {filter === 'desatualizados' ? 'Ver todas' : 'Filtrar desatualizadas'}
@@ -628,14 +1402,74 @@ const FleetTab = ({
               disabled={batchUpdating}
               className="inline-flex min-h-[44px] items-center gap-1.5 px-4 py-2 rounded-xl bg-brand hover:bg-brand-dark disabled:opacity-50 text-brand-fg font-black text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums"
             >
-              <ArrowUpCircle size={14} className={batchUpdating ? 'animate-spin' : ''} />
+              <ArrowUpCircle size={14} className={batchUpdating ? 'animate-spin' : ''} aria-hidden="true" />
               {batchUpdating ? 'Enviando OTA…' : `Atualizar ${outdatedItems.length} máquina(s)`}
             </button>
           </div>
         </div>
       )}
 
-      {alertCounts.length > 0 && (
+      {/* Barra rapida de Filiais (1 clique para alternar unidade/loja) */}
+      {facets.locations.length >= 2 && (
+        <div
+          className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5"
+          role="region"
+          aria-label="Atalho rápido por filial"
+        >
+          <button
+            type="button"
+            onClick={() => setLocationFilter('')}
+            aria-pressed={!locationFilter}
+            className={`min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-bold whitespace-nowrap shrink-0 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums ${
+              !locationFilter
+                ? 'bg-slate-900 text-white border-slate-900 dark:bg-[#fafafa] dark:text-[#09090b] dark:border-[#fafafa] shadow-sm'
+                : 'bg-white dark:bg-[#111113] border-slate-200/90 dark:border-zinc-800 text-slate-700 dark:text-zinc-300 hover:border-slate-300 dark:hover:border-zinc-700'
+            }`}
+          >
+            <MapPin size={13} aria-hidden="true" />
+            <span>Todas as filiais</span>
+            <span className="opacity-75 font-mono">
+              {isUncoveredMode ? baseDataset.length : `${statusCounts['online-agora']}/${baseDataset.length}`}
+            </span>
+          </button>
+
+          {facets.locations.map((loc) => {
+            const isActive = locationFilter === loc.key;
+            return (
+              <button
+                key={loc.key}
+                type="button"
+                onClick={() => setLocationFilter(isActive ? '' : loc.key)}
+                aria-pressed={isActive}
+                className={`min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-bold whitespace-nowrap shrink-0 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums ${
+                  isActive
+                    ? 'bg-brand text-brand-fg border-brand shadow-sm'
+                    : 'bg-white dark:bg-[#111113] border-slate-200/90 dark:border-zinc-800 text-slate-700 dark:text-zinc-300 hover:border-brand/50'
+                }`}
+              >
+                {!isUncoveredMode && (
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      isActive
+                        ? 'bg-white'
+                        : loc.online > 0
+                        ? 'bg-emerald-500'
+                        : 'bg-slate-300 dark:bg-zinc-600'
+                    }`}
+                  />
+                )}
+                <span>{loc.label}</span>
+                <span className={`font-mono text-[11px] ${isActive ? 'opacity-90' : 'text-slate-500 dark:text-zinc-400'}`}>
+                  {isUncoveredMode ? loc.total : `${loc.online}/${loc.total}`}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Alertas da frota (pilulas clicaveis quando existem) */}
+      {!isUncoveredMode && alertCounts.length > 0 && (
         <div className="flex flex-wrap gap-2" aria-label="Alertas da frota">
           {alertCounts.map(([code, count]) => (
             <button
@@ -646,7 +1480,7 @@ const FleetTab = ({
               className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-xs font-bold transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
                 alertCode === code
                   ? 'bg-slate-900 text-white border-slate-900 dark:bg-[#fafafa] dark:text-[#09090b]'
-                  : 'bg-white dark:bg-[#111113] border-gray-200 dark:border-zinc-800 text-gray-700 dark:text-zinc-300 hover:border-brand/50'
+                  : 'bg-white dark:bg-[#111113] border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-300 hover:border-brand/50'
               }`}
             >
               {ALERT_LABELS[code] || code} <span className="ml-1 tabular-nums opacity-75">{count}</span>
@@ -655,424 +1489,479 @@ const FleetTab = ({
         </div>
       )}
 
-      <div className="bg-white dark:bg-[#111113] rounded-xl border border-slate-200/90 dark:border-zinc-800 p-2.5 flex flex-col md:flex-row gap-3 md:items-center shadow-sm">
-        <div className="flex gap-1 overflow-x-auto no-scrollbar">
-          {FILTERS.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setFilter(f.id)}
-              aria-pressed={filter === f.id}
-              className={`min-h-[44px] px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums ${
-                filter === f.id
-                  ? 'bg-slate-900 text-white dark:bg-[#fafafa] dark:text-[#09090b] shadow-sm'
-                  : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-[#18181b]'
-              }`}
-            >
-              {f.label}
-              {f.id === 'desatualizados' && outdatedItems.length > 0 ? ` (${outdatedItems.length})` : ''}
-            </button>
-          ))}
-        </div>
-        <div className="flex items-center gap-2 md:ml-auto">
-          <div className="relative flex-1 md:w-72">
-            <label htmlFor="fleet-search" className="sr-only">
-              Buscar na frota por ID NexusDesk, patrimônio, usuário ou IP
-            </label>
-            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" aria-hidden="true" />
-            <input
-              id="fleet-search"
-              name="fleetSearch"
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="ID NexusDesk, patrimônio, usuário, IP…"
-              aria-label="Buscar na frota"
-              className="w-full min-h-[44px] pl-9 pr-3 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 text-xs text-slate-800 dark:text-[#fafafa] placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-            />
+      {/* Painel de Controle: Status, Visualizacao, Agrupamento e Filtros */}
+      <div className="bg-white dark:bg-[#111113] rounded-xl border border-slate-200/90 dark:border-zinc-800 p-3 space-y-3 shadow-sm">
+        {/* Linha 1: Abas de Status + Seletor de Modo (Cards/Lista) + Agrupar + CSV */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <div className="flex gap-1 overflow-x-auto no-scrollbar" role="group" aria-label="Filtrar por situação">
+            {STATUS_FILTERS.map((f) => {
+              const count = statusCounts[f.id] ?? 0;
+              const isSelected = filter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => handleSelectStatusFilter(f.id)}
+                  aria-pressed={isSelected}
+                  className={`min-h-[44px] px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums inline-flex items-center gap-1.5 ${
+                    isSelected
+                      ? 'bg-slate-900 text-white dark:bg-[#fafafa] dark:text-[#09090b] shadow-sm'
+                      : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-[#18181b]'
+                  }`}
+                >
+                  <span>{f.label}</span>
+                  <span
+                    className={`text-[11px] font-mono ${
+                      isSelected ? 'opacity-80' : 'text-slate-400 dark:text-zinc-500'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
           </div>
-          <button
-            type="button"
-            onClick={exportCsv}
-            disabled={!managed.length}
-            className="min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-zinc-800 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-[#18181b] flex items-center gap-1.5 disabled:opacity-40 shrink-0 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {/* Agrupar por */}
+            <div className="inline-flex items-center gap-1.5">
+              <label htmlFor="fleet-group-by" className="sr-only">
+                Agrupar máquinas por
+              </label>
+              <div className="relative">
+                <Layers
+                  size={13}
+                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500"
+                  aria-hidden="true"
+                />
+                <select
+                  id="fleet-group-by"
+                  aria-label="Agrupar por"
+                  value={effectiveGroupBy}
+                  onChange={(e) => handleChangeGroupBy(e.target.value)}
+                  className="min-h-[44px] pl-8 pr-7 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 text-xs font-semibold text-slate-800 dark:text-[#fafafa] dark:[&_option]:bg-[#111113] dark:[&_option]:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                >
+                  {GROUP_OPTIONS.filter((opt) => opt.id !== 'sector' || facets.hasRealSectors).map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Alternar Cards / Lista */}
+            <div
+              className="inline-flex rounded-lg bg-slate-100 dark:bg-[#18181b] p-1 border border-slate-200/80 dark:border-zinc-800"
+              role="group"
+              aria-label="Modo de visualização"
+            >
+              <button
+                type="button"
+                onClick={() => handleChangeViewMode('cards')}
+                aria-pressed={viewMode === 'cards'}
+                className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+                  viewMode === 'cards'
+                    ? 'bg-white dark:bg-[#111113] text-slate-900 dark:text-[#fafafa] shadow-sm'
+                    : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                }`}
+              >
+                <LayoutGrid size={14} aria-hidden="true" />
+                <span>Cards</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeViewMode('table')}
+                aria-pressed={viewMode === 'table'}
+                className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+                  viewMode === 'table'
+                    ? 'bg-white dark:bg-[#111113] text-slate-900 dark:text-[#fafafa] shadow-sm'
+                    : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                }`}
+              >
+                <List size={14} aria-hidden="true" />
+                <span>Lista</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={exportCsv}
+              disabled={!baseDataset.length}
+              title={
+                hasAnyFilter
+                  ? `Exportar ${filteredAndSorted.length} máquina(s) filtrada(s) em CSV`
+                  : 'Exportar frota em CSV'
+              }
+              className="min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-800 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-[#18181b] flex items-center gap-1.5 disabled:opacity-40 shrink-0 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums"
+            >
+              <Download size={14} aria-hidden="true" />
+              <span>CSV{hasAnyFilter ? ` (${filteredAndSorted.length})` : ''}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Linha 2: Busca + Filtros (Filial, Usuario, Setor, Tipo, Versao) + Ordenar */}
+        <div className="pt-2.5 border-t border-slate-100 dark:border-zinc-800/80 space-y-2.5">
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <label htmlFor="fleet-search" className="sr-only">
+                Buscar na frota por patrimônio, hostname, ID NexusDesk, usuário, filial ou IP
+              </label>
+              <Search
+                size={14}
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500"
+                aria-hidden="true"
+              />
+              <input
+                id="fleet-search"
+                name="fleetSearch"
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar por patrimônio, hostname, ID NexusDesk, usuário, filial, IP ou modelo…"
+                aria-label="Buscar na frota"
+                className="w-full min-h-[44px] pl-9 pr-9 py-2 rounded-lg bg-slate-50 dark:bg-[#18181b] border border-slate-200 dark:border-zinc-800 text-xs text-slate-800 dark:text-[#fafafa] placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label="Limpar busca"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            {/* Botao de filtros colapsaveis apenas no mobile */}
+            <button
+              type="button"
+              onClick={() => setShowMobileFilters((v) => !v)}
+              aria-expanded={showMobileFilters}
+              className="md:hidden min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-[#18181b] text-xs font-bold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>Filtros{secondaryFilterCount > 0 ? ` (${secondaryFilterCount})` : ''}</span>
+            </button>
+          </div>
+
+          <div
+            className={`${
+              showMobileFilters ? 'grid' : 'hidden md:grid'
+            } grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 xl:grid-cols-6 gap-2`}
           >
-            <Download size={14} /> <span>CSV</span>
-          </button>
+            {/* Filial */}
+            <div>
+              <label htmlFor="fleet-filter-location" className="sr-only">
+                Filtrar por filial
+              </label>
+              <select
+                id="fleet-filter-location"
+                aria-label="Filtrar por filial"
+                value={locationFilter}
+                onChange={(e) => setLocationFilter(e.target.value)}
+                className={selectCls}
+              >
+                <option value="">Todas as filiais ({facets.locations.length})</option>
+                {facets.locations.map((loc) => (
+                  <option key={loc.key} value={loc.key}>
+                    {loc.label} ({isUncoveredMode ? loc.total : `${loc.online}/${loc.total} online`})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Usuario / Responsavel */}
+            <div>
+              <label htmlFor="fleet-filter-user" className="sr-only">
+                Filtrar por usuário ou responsável
+              </label>
+              <select
+                id="fleet-filter-user"
+                aria-label="Filtrar por usuário"
+                value={userFilter}
+                onChange={(e) => setUserFilter(e.target.value)}
+                className={selectCls}
+              >
+                <option value="">Todos os usuários ({facets.users.length})</option>
+                {facets.users.map((u) => (
+                  <option key={u.key} value={u.key}>
+                    {u.label} ({u.total})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Setor (apenas se houver setores cadastrados na frota) */}
+            {facets.hasRealSectors && (
+              <div>
+                <label htmlFor="fleet-filter-sector" className="sr-only">
+                  Filtrar por setor
+                </label>
+                <select
+                  id="fleet-filter-sector"
+                  aria-label="Filtrar por setor"
+                  value={sectorFilter}
+                  onChange={(e) => setSectorFilter(e.target.value)}
+                  className={selectCls}
+                >
+                  <option value="">Todos os setores</option>
+                  {facets.sectors.map((s) => (
+                    <option key={s.key} value={s.key}>
+                      {s.label} ({s.total})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Tipo */}
+            <div>
+              <label htmlFor="fleet-filter-type" className="sr-only">
+                Filtrar por tipo de equipamento
+              </label>
+              <select
+                id="fleet-filter-type"
+                aria-label="Filtrar por tipo"
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value)}
+                className={selectCls}
+              >
+                <option value="">Todos os tipos</option>
+                {facets.types.map((t) => (
+                  <option key={t.key} value={t.key}>
+                    {t.label} ({t.total})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Versao do agente */}
+            {!isUncoveredMode && (
+              <div>
+                <label htmlFor="fleet-filter-version" className="sr-only">
+                  Filtrar por versão do agente
+                </label>
+                <select
+                  id="fleet-filter-version"
+                  aria-label="Filtrar por versão do agente"
+                  value={versionFilter}
+                  onChange={(e) => setVersionFilter(e.target.value)}
+                  className={selectCls}
+                >
+                  <option value="">Todas as versões</option>
+                  <option value="__updated__">{LATEST_VERSION_LABEL}</option>
+                  <option value="__outdated__">Desatualizados ({outdatedItems.length})</option>
+                  {facets.versions.map((v) => (
+                    <option key={v.key} value={v.key}>
+                      {v.label} ({v.total})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Ordenacao */}
+            <div className="relative">
+              <label htmlFor="fleet-sort-by" className="sr-only">
+                Ordenar máquinas por
+              </label>
+              <ArrowUpDown
+                size={13}
+                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500"
+                aria-hidden="true"
+              />
+              <select
+                id="fleet-sort-by"
+                aria-label="Ordenar por"
+                value={sortBy}
+                onChange={(e) => handleChangeSortBy(e.target.value)}
+                className={`${selectCls} pl-8`}
+              >
+                {SORT_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    Ordenar: {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Resumo da exibicao + Chips de filtros ativos + Recolher/Expandir grupos */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-zinc-800/80 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-slate-600 dark:text-zinc-300 font-semibold tabular-nums">
+              Exibindo <strong className="text-slate-900 dark:text-[#fafafa]">{filteredAndSorted.length}</strong> de{' '}
+              {baseDataset.length} {baseDataset.length === 1 ? 'máquina' : 'máquinas'}
+              {!isUncoveredMode && filteredAndSorted.length > 0 && (
+                <span className="ml-1.5 text-emerald-600 dark:text-emerald-400 font-bold">
+                  · {onlineInFilteredCount} ao vivo
+                </span>
+              )}
+            </span>
+
+            {activeFilterChips.map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={chip.onRemove}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-brand/10 border border-brand/25 text-brand-aa font-bold text-[11px] hover:bg-brand/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                aria-label={`Remover filtro ${chip.label}`}
+              >
+                <span>{chip.label}</span>
+                <X size={12} aria-hidden="true" />
+              </button>
+            ))}
+
+            {hasAnyFilter && (
+              <button
+                type="button"
+                onClick={handleClearAllFilters}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-[#fafafa] hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+              >
+                <RotateCcw size={12} aria-hidden="true" />
+                Limpar filtros
+              </button>
+            )}
+          </div>
+
+          {effectiveGroupBy !== 'none' && groups.length > 1 && (
+            <button
+              type="button"
+              onClick={handleToggleAllGroups}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+            >
+              {allGroupsCollapsed ? 'Expandir todos os grupos' : 'Recolher todos os grupos'}
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="bg-white dark:bg-[#111113] rounded-xl border border-slate-200/90 dark:border-zinc-800 shadow-sm overflow-hidden">
-        {rows.length === 0 ? (
-          <p className="p-10 text-center text-sm text-gray-500 dark:text-zinc-400">
-            {filter === 'sem-agente'
-              ? 'Todos os computadores ativos têm o agente.'
-              : managed.length
-              ? 'Nenhuma máquina neste filtro.'
-              : 'Nenhuma máquina com o agente ainda. Instale pela aba "Instalar".'}
-          </p>
-        ) : filter === 'sem-agente' ? (
-          <ul className="divide-y divide-gray-100 dark:divide-zinc-800">
-            {rows.map((a) => (
-              <li key={a.id} className="px-4 py-3 flex items-center gap-3 text-sm">
-                <Link to={`/assets/${a.id}`} className="min-h-[44px] inline-flex items-center font-mono font-black text-gray-900 dark:text-[#fafafa] hover:text-brand-aa focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded">
-                  {a.internalId || '—'}
-                </Link>
-                <span className="truncate text-gray-600 dark:text-zinc-300">{a.model}</span>
-                <span className="ml-auto text-xs text-gray-500 dark:text-zinc-400 truncate">
-                  {[a.location, a.assignedTo].filter(Boolean).join(' · ')}
-                </span>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <>
-            {/* Visao Mobile em Cards (Otimizada para Celular) */}
-            <div className="md:hidden divide-y divide-gray-100 dark:divide-zinc-800">
-              {rows.map((a) => {
-                const metrics = a.liveDevice?.metrics;
-                const devKey = a.liveDevice?.deviceKey || a.agent?.deviceKey;
-                const devicePayload = a.liveDevice || {
-                  deviceKey: devKey || a.serialNumber || a.internalId,
-                  accessId: a.accessId,
-                  hostname: a.agent?.hostname || a.internalId,
-                  internalId: a.internalId,
-                  loggedUser: a.agent?.loggedUser || a.assignedTo,
-                  ipAddress: a.agent?.ip,
-                  osCaption: a.agent?.os,
-                  agentVersion: a.agentVersion,
-                };
-
-                return (
-                  <div key={a.id} className="p-4 space-y-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span
-                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                              a.onlineNow ? 'bg-emerald-500' : 'bg-gray-300 dark:bg-zinc-600'
-                            }`}
-                          />
-                          {a.isStandaloneLive ? (
-                            <span className="font-mono font-black text-sm text-gray-900 dark:text-[#fafafa] truncate">
-                              {a.liveDevice?.hostname || a.agent?.hostname || a.internalId}
-                            </span>
-                          ) : (
-                            <Link
-                              to={`/assets/${a.id}`}
-                              className="min-h-[44px] inline-flex items-center font-mono font-black text-sm text-gray-900 dark:text-[#fafafa] hover:text-brand-aa truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
-                            >
-                              {a.liveDevice?.hostname || a.agent?.hostname || a.internalId}
-                            </Link>
-                          )}
-                          <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-mono text-xs font-bold tabular-nums">
-                            {a.accessId}
-                          </span>
-                        </div>
-                        <p className="text-xs text-gray-500 dark:text-zinc-400 mt-1 truncate">
-                          {a.liveDevice?.loggedUser || a.agent?.loggedUser || a.assignedTo || 'Sem usuário'} ·{' '}
-                          {a.liveDevice?.ipAddress || a.agent?.ip || 'sem IP'}
-                        </p>
-                      </div>
-                      <div className="flex flex-col items-end gap-1 shrink-0">
-                        {a.onlineNow ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold text-xs">
-                            <Wifi size={11} /> Ao Vivo
-                          </span>
-                        ) : (
-                          <span className="text-xs text-gray-500 dark:text-zinc-400 tabular-nums">
-                            {a.health.days === 0 ? 'hoje' : `${a.health.days}d`}
-                          </span>
-                        )}
-                        {a.agentVersion && (
-                          <span
-                            className={`px-1.5 py-0.5 rounded font-mono text-xs font-bold tabular-nums ${
-                              a.outdated
-                                ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
-                                : 'bg-gray-100 dark:bg-zinc-800 text-gray-600 dark:text-zinc-300'
-                            }`}
-                          >
-                            v{a.agentVersion}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {metrics && (
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-[#18181b] border border-blue-200 dark:border-zinc-700 text-blue-700 dark:text-blue-300 font-mono text-xs font-bold tabular-nums">
-                          CPU {metrics.cpuPercent ?? 0}%
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-[#18181b] border border-emerald-200 dark:border-zinc-700 text-emerald-700 dark:text-emerald-300 font-mono text-xs font-bold tabular-nums">
-                          RAM {metrics.ramPercent ?? 0}%
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-[#18181b] border border-amber-200 dark:border-zinc-700 text-amber-700 dark:text-amber-300 font-mono text-xs font-bold tabular-nums">
-                          Disco {metrics.diskPercent ?? 0}%
-                        </span>
-                      </div>
-                    )}
-
-                    <div className="flex items-center gap-2 pt-1">
-                      {!a.onlineNow && (devKey || extractDeviceMacs(a.liveDevice, a).length > 0) && (
-                        <button
-                          type="button"
-                          onClick={() => handleWakeMachine(a, devicePayload)}
-                          disabled={wakingKey === (devKey || a.id)}
-                          className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-300 font-bold text-xs transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
-                          title="Enviar Wake-on-LAN pela rede local para acordar a máquina em standby"
-                        >
-                          <Zap size={14} className={wakingKey === (devKey || a.id) ? 'animate-pulse' : ''} />
-                          {wakingKey === (devKey || a.id) ? 'Acordando…' : 'Acordar'}
-                        </button>
+      {/* Conteudo Principal (Agrupado ou Plano) */}
+      {filteredAndSorted.length === 0 ? (
+        <div className="bg-white dark:bg-[#111113] rounded-xl border border-slate-200/90 dark:border-zinc-800 p-10 text-center space-y-3 shadow-sm">
+          <div className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-[#18181b] text-slate-400 dark:text-zinc-500 mx-auto flex items-center justify-center">
+            <Filter size={20} aria-hidden="true" />
+          </div>
+          <div className="space-y-1">
+            <p className="text-sm font-bold text-slate-900 dark:text-[#fafafa]">
+              {isUncoveredMode && !activeFilterChips.length
+                ? 'Todos os computadores ativos já possuem o agente instalado.'
+                : baseDataset.length > 0
+                ? 'Nenhuma máquina encontrada com os filtros aplicados.'
+                : 'Nenhuma máquina com o agente ainda.'}
+            </p>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">
+              {baseDataset.length > 0
+                ? 'Ajuste a filial, usuário, status ou termo de busca para visualizar outros equipamentos.'
+                : 'Instale o NexusAgent.exe pela aba "Instalar & Atualizar (.EXE)" para monitorar a frota.'}
+            </p>
+          </div>
+          {hasAnyFilter && (
+            <button
+              type="button"
+              onClick={handleClearAllFilters}
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand hover:bg-brand-dark text-brand-fg font-bold text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+            >
+              <RotateCcw size={14} aria-hidden="true" />
+              Limpar todos os filtros
+            </button>
+          )}
+        </div>
+      ) : effectiveGroupBy === 'none' ? (
+        <div className="bg-white dark:bg-[#111113] rounded-xl border border-slate-200/90 dark:border-zinc-800 shadow-sm overflow-hidden">
+          {renderGroupContent(filteredAndSorted)}
+        </div>
+      ) : (
+        <div className="space-y-3.5">
+          {groups.map((group) => {
+            const isCollapsed = Boolean(collapsedGroups[group.key]);
+            return (
+              <section
+                key={group.key}
+                className="bg-white dark:bg-[#111113] rounded-xl border border-slate-200/90 dark:border-zinc-800 shadow-sm overflow-hidden"
+                aria-label={`Grupo ${group.label}`}
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleGroupCollapsed(group.key)}
+                  aria-expanded={!isCollapsed}
+                  className="w-full min-h-[52px] px-4 py-3 bg-slate-50/80 dark:bg-[#18181b]/80 hover:bg-slate-100/80 dark:hover:bg-zinc-800/70 border-b border-slate-200/70 dark:border-zinc-800 flex items-center justify-between gap-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="text-slate-400 dark:text-zinc-500 shrink-0">
+                      {isCollapsed ? (
+                        <ChevronRight size={16} aria-hidden="true" />
+                      ) : (
+                        <ChevronDown size={16} aria-hidden="true" />
                       )}
-                      <button
-                        type="button"
-                        onClick={() => onOpenRemote?.(devicePayload, a, 'screen')}
-                        className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-brand hover:bg-brand-dark text-brand-fg font-bold text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-                      >
-                        <Monitor size={14} />
-                        NexusDesk
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenRemote?.(devicePayload, a, 'terminal')}
-                        className="min-h-[44px] inline-flex items-center justify-center gap-1 px-3.5 py-2 rounded-xl bg-gray-100 dark:bg-[#18181b] border border-transparent dark:border-zinc-700 text-gray-700 dark:text-zinc-200 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-                        title="Terminal PowerShell"
-                        aria-label={`Abrir Terminal PowerShell em ${a.agent?.hostname || a.internalId}`}
-                      >
-                        <Terminal size={14} />
-                        PS
-                      </button>
-                      {a.outdated && devKey && (
-                        <button
-                          type="button"
-                          onClick={() => handleSingleUpdate(a)}
-                          disabled={updatingKey === devKey}
-                          className="min-h-[44px] inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-brand hover:bg-brand-dark disabled:opacity-50 text-brand-fg font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-                          title={`Atualizar para v${AGENT_VERSION}`}
-                        >
-                          <ArrowUpCircle size={14} />
-                          v{AGENT_VERSION}
-                        </button>
-                      )}
+                    </span>
+                    <span className="p-1.5 rounded-lg bg-white dark:bg-[#111113] border border-slate-200/80 dark:border-zinc-700 text-brand-aa shrink-0">
+                      <GroupHeaderIcon groupBy={effectiveGroupBy} />
+                    </span>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-black text-slate-900 dark:text-[#fafafa] truncate">
+                        {group.label}
+                      </h3>
                     </div>
                   </div>
-                );
-              })}
-            </div>
 
-            {/* Visao Desktop em Tabela */}
-            <div className="hidden md:block overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead className="bg-gray-50 dark:bg-[#18181b] text-xs font-black uppercase tracking-wider text-gray-500 dark:text-zinc-400">
-                  <tr>
-                    <th className="text-left px-4 py-3">Máquina / ID NexusDesk</th>
-                    <th className="text-left px-4 py-3">Usuário / Local</th>
-                    <th className="text-left px-4 py-3">Recursos / Sistema</th>
-                    <th className="text-left px-4 py-3">Conexão & Versão</th>
-                    <th className="text-left px-4 py-3">Alertas</th>
-                    <th className="text-right px-4 py-3">NexusDesk & RMM</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-zinc-800">
-                  {rows.map((a) => {
-                    const alerts = a.agent?.alerts || [];
-                    const top = alerts[0];
-                    const metrics = a.liveDevice?.metrics;
-                    const devKey = a.liveDevice?.deviceKey || a.agent?.deviceKey;
-                    const devicePayload = a.liveDevice || {
-                      deviceKey: devKey || a.serialNumber || a.internalId,
-                      accessId: a.accessId,
-                      hostname: a.agent?.hostname || a.internalId,
-                      internalId: a.internalId,
-                      loggedUser: a.agent?.loggedUser || a.assignedTo,
-                      ipAddress: a.agent?.ip,
-                      osCaption: a.agent?.os,
-                      agentVersion: a.agentVersion,
-                    };
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end tabular-nums">
+                    {!isUncoveredMode && (
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold ${
+                          group.online > 0
+                            ? 'bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200/80 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            group.online > 0 ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-zinc-500'
+                          }`}
+                        />
+                        {group.online}/{group.total} ao vivo
+                      </span>
+                    )}
+                    {isUncoveredMode && (
+                      <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 text-xs font-bold">
+                        {group.total} {group.total === 1 ? 'máquina' : 'máquinas'}
+                      </span>
+                    )}
+                    {!isUncoveredMode && group.supportOpen > 0 && (
+                      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 text-xs font-bold">
+                        <AlertTriangle size={11} aria-hidden="true" />
+                        {group.supportOpen} suporte
+                      </span>
+                    )}
+                    {!isUncoveredMode && group.alerts > 0 && (
+                      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-rose-50 dark:bg-rose-950/50 border border-rose-200/80 dark:border-rose-900 text-rose-700 dark:text-rose-300 text-xs font-bold">
+                        <ShieldAlert size={11} aria-hidden="true" />
+                        {group.alerts} {group.alerts === 1 ? 'alerta' : 'alertas'}
+                      </span>
+                    )}
+                    {!isUncoveredMode && group.outdated > 0 && (
+                      <span className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-xs font-bold">
+                        <ArrowUpCircle size={11} aria-hidden="true" />
+                        {group.outdated} desat.
+                      </span>
+                    )}
+                  </div>
+                </button>
 
-                    return (
-                      <tr key={a.id} className="hover:bg-gray-50/70 dark:hover:bg-[#18181b]/60">
-                        <td className="px-4 py-3">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                                a.onlineNow ? 'bg-emerald-500' : 'bg-gray-300 dark:bg-zinc-600'
-                              }`}
-                              title={a.onlineNow ? 'Online Ao Vivo' : 'Sem sinal em tempo real'}
-                            />
-                            {a.isStandaloneLive ? (
-                              <span className="font-mono font-black whitespace-nowrap text-gray-900 dark:text-[#fafafa]">
-                                {a.liveDevice?.hostname || a.agent?.hostname || a.internalId}
-                              </span>
-                            ) : (
-                              <Link
-                                to={`/assets/${a.id}`}
-                                className="min-h-[44px] inline-flex items-center font-mono font-black whitespace-nowrap text-gray-900 dark:text-[#fafafa] hover:text-brand-aa focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
-                              >
-                                {a.liveDevice?.hostname || a.agent?.hostname || a.internalId}
-                              </Link>
-                            )}
-                            <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-mono text-xs font-bold tabular-nums whitespace-nowrap shrink-0">
-                              {a.accessId}
-                            </span>
-                          </div>
-                          <p className="text-xs text-gray-500 dark:text-zinc-400 font-mono mt-0.5 pl-4">
-                            {a.internalId} · {a.liveDevice?.ipAddress || a.agent?.ip || 'sem IP'}
-                          </p>
-                        </td>
-                        <td className="px-4 py-3">
-                          <p className="text-gray-800 dark:text-[#fafafa] truncate max-w-[200px] font-semibold">
-                            {a.liveDevice?.loggedUser || a.agent?.loggedUser || a.assignedTo || '—'}
-                          </p>
-                          <p className="text-xs text-gray-500 dark:text-zinc-400 truncate max-w-[200px]">
-                            {a.location || 'Local não definido'}
-                          </p>
-                        </td>
-                        <td className="px-4 py-3 text-xs">
-                          {metrics ? (
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-[#18181b] border border-blue-200 dark:border-zinc-700 text-blue-700 dark:text-blue-300 font-mono text-xs font-bold tabular-nums">
-                                CPU {metrics.cpuPercent ?? 0}%
-                              </span>
-                              <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-[#18181b] border border-emerald-200 dark:border-zinc-700 text-emerald-700 dark:text-emerald-300 font-mono text-xs font-bold tabular-nums">
-                                RAM {metrics.ramPercent ?? 0}%
-                              </span>
-                              <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-[#18181b] border border-amber-200 dark:border-zinc-700 text-amber-700 dark:text-amber-300 font-mono text-xs font-bold tabular-nums">
-                                Disco {metrics.diskPercent ?? 0}%
-                              </span>
-                            </div>
-                          ) : (
-                            <span className="text-gray-600 dark:text-zinc-300 truncate block max-w-[200px]">
-                              {a.agent?.os || '—'}
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-xs whitespace-nowrap">
-                          <div className="flex items-center gap-1.5">
-                            {a.onlineNow ? (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold text-xs">
-                                <Wifi size={12} /> Ao Vivo
-                              </span>
-                            ) : a.health.state === 'stale' ? (
-                              <span className="inline-flex items-center gap-1 font-bold text-rose-600 dark:text-rose-400 tabular-nums">
-                                <WifiOff size={12} /> há {a.health.days} dias
-                              </span>
-                            ) : (
-                              <span className="text-gray-600 dark:text-zinc-300 tabular-nums">
-                                {a.health.days === 0 ? 'hoje' : `há ${a.health.days} dia(s)`}
-                              </span>
-                            )}
-                            {a.agentVersion && (
-                              <span
-                                className={`px-2 py-0.5 rounded-full font-mono text-xs font-bold tabular-nums ${
-                                  a.outdated
-                                    ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
-                                    : 'bg-gray-100 dark:bg-zinc-800 text-gray-600 dark:text-zinc-300'
-                                }`}
-                                title={a.outdated ? `Desatualizado (última: v${AGENT_VERSION})` : 'Agente atualizado'}
-                              >
-                                v{a.agentVersion}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3 text-xs">
-                          {a.liveDevice?.supportRequest?.status === 'open' ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 font-bold text-xs">
-                              <AlertTriangle size={12} /> Pedindo Suporte!
-                            </span>
-                          ) : top ? (
-                            <span
-                              className={`inline-flex items-start gap-1 ${
-                                top.level === 'high'
-                                  ? 'text-rose-600 dark:text-rose-400'
-                                  : top.level === 'medium'
-                                  ? 'text-amber-700 dark:text-amber-300'
-                                  : 'text-gray-500 dark:text-zinc-400'
-                              }`}
-                            >
-                              {top.level === 'high' ? (
-                                <ShieldAlert size={13} className="shrink-0 mt-px" />
-                              ) : (
-                                <AlertTriangle size={13} className="shrink-0 mt-px" />
-                              )}
-                              <span className="line-clamp-2">
-                                {top.message}
-                                {alerts.length > 1 ? ` (+${alerts.length - 1})` : ''}
-                              </span>
-                            </span>
-                          ) : (
-                            <span className="text-emerald-600 dark:text-emerald-400 font-bold">OK</span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            {!a.onlineNow && (devKey || extractDeviceMacs(a.liveDevice, a).length > 0) && (
-                              <button
-                                type="button"
-                                onClick={() => handleWakeMachine(a, devicePayload)}
-                                disabled={wakingKey === (devKey || a.id)}
-                                className="min-h-[44px] inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-300 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 disabled:opacity-50"
-                                title="Acordar máquina em standby via Wake-on-LAN (Magic Packet na LAN)"
-                              >
-                                <Zap size={13} className={wakingKey === (devKey || a.id) ? 'animate-pulse' : ''} />
-                                {wakingKey === (devKey || a.id) ? 'Acordando…' : 'Acordar'}
-                              </button>
-                            )}
-                            {a.outdated && devKey && (
-                              <button
-                                type="button"
-                                onClick={() => handleSingleUpdate(a)}
-                                disabled={updatingKey === devKey}
-                                className="min-h-[44px] inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-brand/10 hover:bg-brand/20 text-brand-aa font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:opacity-50"
-                                title={`Atualizar remotamente para v${AGENT_VERSION}`}
-                              >
-                                <ArrowUpCircle size={13} className={updatingKey === devKey ? 'animate-spin' : ''} />
-                                v{AGENT_VERSION}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => onOpenRemote?.(devicePayload, a, 'screen')}
-                              className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-brand hover:bg-brand-dark text-brand-fg font-bold text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-                              title="Abrir NexusDesk (Tela Remota Interativa)"
-                            >
-                              <Monitor size={13} />
-                              NexusDesk
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onOpenRemote?.(devicePayload, a, 'terminal')}
-                              className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center p-2 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-[#18181b] dark:hover:bg-zinc-800 border border-transparent dark:border-zinc-700 text-gray-700 dark:text-zinc-200 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-                              title="Abrir Terminal PowerShell Remoto"
-                              aria-label={`Abrir Terminal PowerShell Remoto em ${a.agent?.hostname || a.internalId}`}
-                            >
-                              <Terminal size={14} />
-                            </button>
-                            {canManageAgents && !a.onlineNow && a.liveDevice?.deviceKey && (
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveOfflineRegistration(a)}
-                                disabled={removingKey === devKey}
-                                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center p-2 rounded-xl bg-gray-100 hover:bg-rose-50 dark:bg-[#18181b] dark:hover:bg-rose-950/40 border border-transparent dark:border-zinc-700 text-gray-500 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:opacity-50"
-                                title="Remover matrícula RMM inativa (ex.: pós-formatação)"
-                                aria-label={`Remover matrícula RMM inativa de ${a.agent?.hostname || a.internalId}`}
-                              >
-                                <Trash2 size={14} />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </div>
+                {!isCollapsed && (
+                  <div className="bg-slate-50/30 dark:bg-[#09090b]/40">
+                    {renderGroupContent(group.items)}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };
