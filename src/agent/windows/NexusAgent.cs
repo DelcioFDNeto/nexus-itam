@@ -80,14 +80,14 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Nexus ITAM")]
 [assembly: AssemblyProduct("Nexus ITAM - NexusDesk & Vault Sync")]
 [assembly: AssemblyCopyright("Nexus ITAM")]
-[assembly: AssemblyVersion("3.9.0.0")]
-[assembly: AssemblyFileVersion("3.9.0.0")]
+[assembly: AssemblyVersion("3.10.0.0")]
+[assembly: AssemblyFileVersion("3.10.0.0")]
 
 namespace NexusITAM
 {
     internal static class AgentInfo
     {
-        public const string Version = "3.9.0";
+        public const string Version = "3.10.0";
         public const string DefaultRelayBase = "https://itam-api-164-152-195-199.sslip.io";
         public const string ServiceName = "NexusITAMAgent";
         public const string ServiceDisplayName = "Nexus ITAM Agent";

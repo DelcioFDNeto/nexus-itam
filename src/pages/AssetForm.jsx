@@ -761,7 +761,7 @@ const AssetForm = () => {
                   </span>
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-slate-900 dark:text-[#fafafa] truncate">
-                      Telemetria NexusDesk v{AGENT_VERSION.slice(0, 3)}
+                      Telemetria NexusDesk v{AGENT_VERSION.split('.').slice(0, 2).join('.')}
                     </p>
                     <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
                       {formData.agent?.machineId
@@ -772,7 +772,7 @@ const AssetForm = () => {
                 </div>
 
                 <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-white dark:bg-[#111113] border border-brand/30 text-brand-aa shrink-0">
-                  RMM TLS v{AGENT_VERSION.slice(0, 3)}
+                  RMM TLS v{AGENT_VERSION.split('.').slice(0, 2).join('.')}
                 </span>
               </div>
             )}

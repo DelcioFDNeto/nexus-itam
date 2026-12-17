@@ -232,7 +232,7 @@ const Sidebar = ({
         title: 'Telemetria & RMM',
         icon: Activity,
         items: [
-          { path: '/agent', icon: Activity, label: 'NexusDesk & RMM', badge: `v${AGENT_VERSION.slice(0, 3)}`, cap: 'agent:manage', feature: 'agent' },
+          { path: '/agent', icon: Activity, label: 'NexusDesk & RMM', badge: `v${AGENT_VERSION.split('.').slice(0, 2).join('.')}`, cap: 'agent:manage', feature: 'agent' },
           { path: '/service-desk', icon: Network, label: 'Service Desk & APIs', badge: '5 APIs', cap: 'assets:read' },
           { path: '/cloud-vault', icon: HardDrive, label: 'Cloud Vault & VPS', badge: 'API 6', cap: 'cloud:read', feature: 'cloud_storage' },
           { path: '/audit', icon: ClipboardCheck, label: 'Auditoria QR Code', cap: 'audit:run', feature: 'audit' },
