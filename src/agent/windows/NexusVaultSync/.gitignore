@@ -1,0 +1,8 @@
+# Saídas de build do cliente de sincronização (.NET)
+bin/
+obj/
+TestResults/
+publish/
+
+# A raiz ignora *.sln; esta solução faz parte do projeto
+!NexusVaultSync.sln
