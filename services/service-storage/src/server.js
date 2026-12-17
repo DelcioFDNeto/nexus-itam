@@ -16,6 +16,7 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import Fastify from 'fastify';
 import helmet from '@fastify/helmet';
 import cors from '@fastify/cors';
@@ -43,6 +44,7 @@ import {
   VALID_TARGET_TYPES,
   canAccessLevelPerform,
   canPerformGlobalCapability,
+  createAccessResolver,
   resolveEffectiveNodeAccess,
 } from './services/aclService.js';
 import { recordStorageAudit } from './services/auditClient.js';
@@ -54,31 +56,36 @@ import {
   parseBinaryToWorkbookTabs,
   serializeWorkbookToBinary,
 } from './services/sheetCodec.js';
-import { buildZipArchive } from './services/zipBuilder.js';
+import { createZipStream } from './services/zipStreamWriter.js';
+import {
+  buildDownloadManifest,
+  createDownloadConcurrencyLimiter,
+  createDownloadTicketStore,
+  summarizeManifest,
+} from './services/downloadService.js';
 import {
   extractArchiveBuffer,
   isSupportedArchiveName,
   stripArchiveExtension,
 } from './services/archiveExtractor.js';
-
-const BLOCKED_EXTENSIONS = new Set([
-  '.exe',
-  '.bat',
-  '.cmd',
-  '.msi',
-  '.ps1',
-  '.vbs',
-  '.scr',
-  '.com',
-  '.pif',
-]);
-
-const BLOCKED_MIMES = new Set([
-  'application/x-msdownload',
-  'application/x-executable',
-  'application/x-dosexec',
-  'application/x-msdos-program',
-]);
+import { BLOCKED_EXTENSIONS, BLOCKED_MIMES, isWindowsExecutableBuffer } from './services/fileSafety.js';
+import {
+  UPLOAD_CHUNK_BYTES,
+  UPLOAD_MAX_ACTIVE_PER_USER,
+  UPLOAD_MAX_BYTES,
+  UPLOAD_MAX_CHUNK_BYTES,
+  createUploadSessionStore,
+  parseContentRange,
+} from './services/uploadSessions.js';
+import {
+  MAX_SHARE_LINK_MINUTES,
+  SHARE_PAGE_CSP,
+  clientKeyFromRequest,
+  createShareAttemptLimiter,
+  parseUrlEncodedBody,
+  renderSharePasswordPage,
+  wantsHtmlResponse,
+} from './services/shareSecurity.js';
 
 const VALID_PROVIDERS = new Set(['sftp', 'agent_node', 's3', 'webdav']);
 
@@ -132,11 +139,17 @@ function inferMimeType(fileName, providedMime) {
   return 'application/octet-stream';
 }
 
-function assertAllowedFileType(fileName, mimeType) {
+function assertAllowedFileType(fileName, mimeType, buffer = null) {
   const ext = path.posix.extname(String(fileName || '')).toLowerCase();
   const mime = String(mimeType || '').toLowerCase().split(';')[0].trim();
   if (BLOCKED_EXTENSIONS.has(ext) || BLOCKED_MIMES.has(mime)) {
     const err = new Error(`Extensão ou tipo de arquivo executável bloqueado por segurança (${ext || mime}).`);
+    err.code = 'EXECUTABLE_FILE_BLOCKED';
+    err.statusCode = 415;
+    throw err;
+  }
+  if (buffer && isWindowsExecutableBuffer(buffer)) {
+    const err = new Error('O conteúdo deste arquivo é um programa executável do Windows e foi bloqueado por segurança.');
     err.code = 'EXECUTABLE_FILE_BLOCKED';
     err.statusCode = 415;
     throw err;
@@ -177,8 +190,30 @@ function serializePublicConnection(conn) {
     lastError: conn.last_error || conn.lastError || null,
     initializedAt: conn.initialized_at || conn.initializedAt || null,
     credentialsMasked: maskedCreds,
+    tlsEnabled: /^https:\/\//i.test(String(conn.endpoint_url || conn.endpointUrl || '')),
+    tlsFingerprint: plainTlsFingerprint(cipher),
     updatedAt: conn.updated_at || conn.updatedAt || null,
   };
+}
+
+function plainTlsFingerprint(cipher) {
+  if (!cipher) return null;
+  try {
+    return decryptVaultCredentials(cipher)?.tlsFingerprint || null;
+  } catch {
+    return null;
+  }
+}
+
+// Impressão digital SHA-256 no formato do Node (AA:BB:...), aceitando também
+// a saída do openssl ("sha256 Fingerprint=AA:BB:...") ou hex corrido.
+function normalizeFingerprintInput(raw) {
+  const hex = String(raw || '')
+    .replace(/^.*=/, '')
+    .toUpperCase()
+    .replace(/[^0-9A-F]/g, '');
+  if (hex.length !== 64) return null;
+  return hex.match(/.{2}/g).join(':');
 }
 
 function serializeNode(node, effectiveAccess = null) {
@@ -226,7 +261,148 @@ function serializeNode(node, effectiveAccess = null) {
     effectiveAccess: access,
     effective_access: access,
     accessLevel: access,
+    etag: computeNodeEtag(node),
+    ctag: computeNodeCtag(node),
   };
+}
+
+// ETag: muda com qualquer alteração (nome, pasta, conteúdo, bloqueio).
+// cTag: muda só quando o conteúdo muda. O cliente de sync manda um ou outro
+// em If-Match para não sobrescrever uma alteração feita em outro lugar.
+function computeNodeEtag(node) {
+  const basis = [
+    node.id,
+    node.name,
+    node.parent_id ?? node.parentId ?? '',
+    node.current_version ?? node.currentVersion ?? 1,
+    node.sha256_hash || node.sha256Hash || '',
+    node.locked_by_email || node.lockedByEmail || '',
+    node.updated_at || node.updatedAt || '',
+  ].join('|');
+  return `"${crypto.createHash('sha256').update(basis).digest('hex').slice(0, 24)}"`;
+}
+
+function computeNodeCtag(node) {
+  const version = Number(node.current_version ?? node.currentVersion ?? 1);
+  const hash = String(node.sha256_hash || node.sha256Hash || '').slice(0, 16) || '0';
+  return `"c${version}.${hash}"`;
+}
+
+function parseEtagList(raw) {
+  return String(raw || '')
+    .split(',')
+    .map((t) => t.trim().replace(/^W\//, ''))
+    .filter(Boolean);
+}
+
+/**
+ * Pré-condições HTTP (RFC 9110). Retorna null se tudo bem ou o motivo do 412.
+ * - If-Match: o item precisa existir e ter a ETag/cTag informada ("*" = existe).
+ * - If-None-Match: * — o item não pode existir (criar sem sobrescrever).
+ * - expectedVersion: alternativa numérica à cTag.
+ */
+function checkNodePreconditions(node, { ifMatch, ifNoneMatch, expectedVersion } = {}) {
+  if (ifNoneMatch !== undefined && ifNoneMatch !== null && String(ifNoneMatch).trim() === '*' && node) {
+    return 'O item já existe (If-None-Match: *).';
+  }
+  if (ifMatch !== undefined && ifMatch !== null && String(ifMatch).trim() !== '') {
+    if (!node) return 'O item não existe mais no cofre.';
+    const tokens = parseEtagList(ifMatch);
+    if (!tokens.includes('*')) {
+      const current = [computeNodeEtag(node), computeNodeCtag(node)];
+      if (!tokens.some((t) => current.includes(t) || current.includes(`"${t.replace(/"/g, '')}"`))) {
+        return 'O item foi alterado em outro lugar desde a última sincronização.';
+      }
+    }
+  }
+  if (expectedVersion !== undefined && expectedVersion !== null && String(expectedVersion).trim() !== '') {
+    if (!node) return 'O item não existe mais no cofre.';
+    if (Number(expectedVersion) !== Number(node.current_version ?? node.currentVersion ?? 1)) {
+      return `Versão esperada ${expectedVersion}, mas a atual é ${node.current_version ?? node.currentVersion}.`;
+    }
+  }
+  return null;
+}
+
+function preconditionFailed(reply, node, message) {
+  return reply.code(412).send({
+    error: 'PRECONDITION_FAILED',
+    message,
+    currentEtag: node ? computeNodeEtag(node) : null,
+    currentCtag: node ? computeNodeCtag(node) : null,
+    currentVersion: node ? Number(node.current_version ?? node.currentVersion ?? 1) : null,
+  });
+}
+
+function isPotentiallyActiveContent(fileName, mimeType) {
+  const lowerMime = String(mimeType || '').toLowerCase();
+  const lowerName = String(fileName || '').toLowerCase();
+  return (
+    lowerMime.includes('text/html') ||
+    lowerMime.includes('image/svg') ||
+    lowerMime.includes('xml') ||
+    lowerMime.includes('javascript') ||
+    /\.(html?|svg|xhtml|xml|js|mjs)$/.test(lowerName)
+  );
+}
+
+// Content-Disposition compatível com todos os navegadores: nome ASCII de
+// reserva + nome real em UTF-8 (RFC 6266 / RFC 5987).
+function buildContentDisposition(fileName, dispositionType = 'attachment') {
+  const name = String(fileName || 'arquivo').replace(/[\r\n]/g, ' ');
+  const asciiFallback = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x20-\x7e]/g, '_')
+    .replace(/["\\]/g, '_');
+  return `${dispositionType}; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+async function openNodeReadStream(driver, node) {
+  const key = node.storage_key || node.storageKey || node.virtual_path || node.virtualPath;
+  if (typeof driver.createReadStream === 'function') {
+    return driver.createReadStream(key);
+  }
+  const readRes = await driver.readFile(key);
+  return [readRes.buffer];
+}
+
+async function* countAndVerifyBytes(source, expectedBytes, onProgress) {
+  let seen = 0;
+  for await (const chunk of source) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    seen += buf.length;
+    if (seen > expectedBytes) {
+      const err = new Error('O arquivo mudou de tamanho durante o download.');
+      err.code = 'DOWNLOAD_SIZE_MISMATCH';
+      throw err;
+    }
+    if (onProgress) onProgress(seen);
+    yield buf;
+  }
+  if (seen !== expectedBytes) {
+    const err = new Error(`O arquivo está incompleto na VPS (${seen} de ${expectedBytes} bytes).`);
+    err.code = 'DOWNLOAD_SIZE_MISMATCH';
+    throw err;
+  }
+}
+
+function toZipEntries(manifest, driver) {
+  return manifest.entries.map((e) => {
+    if (e.kind === 'dir') return { name: e.path, isDirectory: true, mtime: e.mtime };
+    if (e.kind === 'text') return { name: e.path, size: e.size, mtime: e.mtime, open: async () => [e.buffer] };
+    return { name: e.path, size: e.size, mtime: e.mtime, open: () => openNodeReadStream(driver, e.node) };
+  });
+}
+
+function downloadUserKey(user) {
+  return `${user?.tenantId || ''}:${String(user?.email || user?.sub || '').toLowerCase()}`;
+}
+
+function parseTzOffsetMinutes(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-840, Math.min(840, Math.trunc(n)));
 }
 
 function parseMultipartFormBuffer(rawBuffer, contentTypeHeader) {
@@ -322,8 +498,15 @@ export async function buildStorageService(opts = {}) {
   await app.register(helmet, { global: true, contentSecurityPolicy: false });
   await app.register(cors, { origin: true });
 
+  const downloadTickets = createDownloadTicketStore();
+  const downloadLimiter = createDownloadConcurrencyLimiter();
+  const shareAttemptLimiter = createShareAttemptLimiter();
+  const uploadSessions = createUploadSessionStore(opts.uploadStagingDir ? { rootDir: opts.uploadStagingDir } : {});
+
   app.addHook('onClose', async () => {
     driverCache.clear();
+    downloadTickets.stop();
+    shareAttemptLimiter.stop();
     closeAllSftpSessions();
   });
 
@@ -334,6 +517,14 @@ export async function buildStorageService(opts = {}) {
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) => {
     done(null, body);
   });
+  // Formulário HTML da página de senha dos links públicos
+  app.addContentTypeParser(
+    'application/x-www-form-urlencoded',
+    { parseAs: 'string', bodyLimit: 16 * 1024 },
+    (_req, body, done) => {
+      done(null, parseUrlEncodedBody(body));
+    },
+  );
 
   app.setErrorHandler((error, _request, reply) => {
     const status = error.statusCode || (error.validation ? 400 : 500);
@@ -347,8 +538,37 @@ export async function buildStorageService(opts = {}) {
   function authenticateStorageUser(request) {
     const user = verifyGatewayOrJwt(request);
     assertZeroKnowledgeAllowed(user, 'Cloud Vault & VPS Storage');
+    request.storageTenantId = user.tenantId;
     return user;
   }
+
+  // Aviso em tempo real para clientes de sync: "há mudanças até o cursor N".
+  // Agrupa rajadas (ex.: upload de pasta) em um aviso por empresa a cada 400 ms
+  // e não leva nomes de arquivos, só o número.
+  const pendingChangeNotices = new Map();
+  function scheduleChangeNotice(tenantId) {
+    if (!tenantId || pendingChangeNotices.has(tenantId)) return;
+    const timer = setTimeout(async () => {
+      pendingChangeNotices.delete(tenantId);
+      try {
+        const cursor = await storageRepo.getLatestChangeSeq(tenantId);
+        await emitStorageRealtimeEvent(tenantId, 'storage.changes', { cursor: String(cursor) });
+      } catch {
+        /* aviso é melhor esforço; o cliente também consulta periodicamente */
+      }
+    }, 400);
+    timer.unref?.();
+    pendingChangeNotices.set(tenantId, timer);
+  }
+  app.addHook('onResponse', async (request, reply) => {
+    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return;
+    if (reply.statusCode >= 400 || !request.storageTenantId) return;
+    scheduleChangeNotice(request.storageTenantId);
+  });
+  app.addHook('onClose', async () => {
+    for (const timer of pendingChangeNotices.values()) clearTimeout(timer);
+    pendingChangeNotices.clear();
+  });
 
   function requireGlobalCapability(user, capability) {
     if (!canPerformGlobalCapability(user, capability)) {
@@ -379,6 +599,45 @@ export async function buildStorageService(opts = {}) {
     return { allActive, nodesMap, aclsByNodeId };
   }
 
+  // Primeiro contato bem-sucedido com um Storage Node em HTTPS sem impressão
+  // digital registrada: registra a observada (TOFU). Dali em diante o driver
+  // recusa qualquer outro certificado.
+  async function pinObservedTlsFingerprint(conn, observed, actor) {
+    if (!observed || (conn?.provider_type || conn?.providerType) !== 'agent_node') return false;
+    if (!/^https:\/\//i.test(String(conn.endpoint_url || conn.endpointUrl || ''))) return false;
+    let creds = {};
+    try {
+      creds = decryptVaultCredentials(conn.encrypted_credentials) || {};
+    } catch {
+      creds = {};
+    }
+    if (creds.tlsFingerprint) return false;
+    const fp = normalizeFingerprintInput(observed);
+    if (!fp) return false;
+    await storageRepo.upsertConnection(conn.tenant_id || conn.tenantId, {
+      providerType: conn.provider_type,
+      label: conn.label,
+      host: conn.host,
+      port: conn.port,
+      username: conn.username,
+      rootPath: conn.root_path,
+      endpointUrl: conn.endpoint_url,
+      bucket: conn.bucket,
+      region: conn.region,
+      quotaBytes: Number(conn.quota_bytes ?? 0),
+      encryptedCredentials: encryptVaultCredentials({ ...creds, tlsFingerprint: fp }),
+      status: conn.status,
+      createdByEmail: conn.created_by_email || actor?.email || null,
+    });
+    await recordStorageAudit(conn.tenant_id || conn.tenantId, actor || { email: 'sistema@nexus.local', role: 'system' }, {
+      action: 'STORAGE_TLS_FINGERPRINT_PINNED',
+      resourceType: 'vps_connection',
+      resourceId: conn.id,
+      payload: { tlsFingerprint: fp },
+    }).catch(() => {});
+    return true;
+  }
+
   async function getConfiguredDriverOrThrow(tenantId) {
     const conn = await storageRepo.getConnection(tenantId);
     if (!conn) {
@@ -388,6 +647,218 @@ export async function buildStorageService(opts = {}) {
       throw err;
     }
     return { conn, driver: getCachedStorageDriver(conn) };
+  }
+
+  // Registra uma versão e apaga do disco as cópias que o banco descartou ao
+  // manter só as 10 mais recentes. Antes, as linhas saíam do banco mas os
+  // arquivos em /.nexus_versions ficavam para sempre na VPS.
+  async function recordVersion(driver, tenantId, nodeId, versionPayload) {
+    const before = await storageRepo.listVersions(tenantId, nodeId).catch(() => []);
+    const created = await storageRepo.createVersion(tenantId, nodeId, versionPayload);
+    if (before.length >= 10) {
+      const after = await storageRepo.listVersions(tenantId, nodeId).catch(() => []);
+      const keptKeys = new Set(after.map((v) => v.storage_key || v.storageKey).filter(Boolean));
+      for (const old of before) {
+        const key = old.storage_key || old.storageKey;
+        if (key && !keptKeys.has(key) && String(key).startsWith('/.nexus_versions/')) {
+          try {
+            await driver.remove(key, { recursive: false });
+          } catch {
+            /* limpeza física é melhor esforço */
+          }
+        }
+      }
+    }
+    return created;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lixeira: cada exclusão é uma "leva" com o mesmo trash_key. A raiz da leva
+  // foi movida para /.nexus_trash/<id>_<nome>; os itens de dentro continuam
+  // dentro dessa pasta física.
+  // ---------------------------------------------------------------------------
+  async function findTrashBatchRoot(tenantId, node) {
+    const key = node.trash_key || node.trashKey || null;
+    if (!key) return node;
+    let root = node;
+    const seen = new Set([node.id]);
+    while (root.parent_id && !seen.has(root.parent_id)) {
+      seen.add(root.parent_id);
+      const parent = await storageRepo.getNodeById(tenantId, root.parent_id, { includeTrashed: true });
+      if (!parent || !parent.is_trashed || (parent.trash_key || parent.trashKey) !== key) break;
+      root = parent;
+    }
+    return root;
+  }
+
+  async function resolveTrashPhysicalPath(tenantId, node) {
+    const key = node.trash_key || node.trashKey || null;
+    if (!key) return `/.nexus_trash/${node.id}_${node.name}`;
+    const root = await findTrashBatchRoot(tenantId, node);
+    if (root.id === node.id) return key;
+    // Item de dentro de uma pasta excluída: mesmo caminho relativo dentro dela
+    return `${key}${String(node.virtual_path).slice(String(root.virtual_path).length)}`;
+  }
+
+  async function restoreTrashedNode(tenantId, node, { targetParentId, targetVirtualPath } = {}) {
+    const physicalFrom = await resolveTrashPhysicalPath(tenantId, node);
+    const restored = await storageRepo.restoreNode(tenantId, node.id, { targetParentId, targetVirtualPath });
+    try {
+      const { driver } = await getConfiguredDriverOrThrow(tenantId);
+      await driver.rename(physicalFrom, restored.virtual_path);
+    } catch {
+      /* o driver pode já ter mantido o caminho original */
+    }
+    return restored;
+  }
+
+  // Exclusão definitiva: remove a cópia na lixeira, as versões em
+  // /.nexus_versions e as linhas do banco. O caminho original só é apagado se
+  // nada ativo ocupa aquele lugar hoje (antes, um arquivo novo com o mesmo nome
+  // era destruído junto).
+  async function purgeTrashedNodeCompletely(tenantId, node, driver) {
+    const isFolder = (node.node_type || node.nodeType) === 'folder';
+    const subtree = [node];
+    if (isFolder) {
+      // Descendentes reais (pai -> filho), como o purgeNode do banco. Por
+      // prefixo de caminho viriam itens de outra exclusão com o mesmo nome.
+      const trashed = await storageRepo.listTrash(tenantId).catch(() => []);
+      const childrenOf = new Map();
+      for (const t of trashed) {
+        if (!t.parent_id) continue;
+        if (!childrenOf.has(t.parent_id)) childrenOf.set(t.parent_id, []);
+        childrenOf.get(t.parent_id).push(t);
+      }
+      const queue = [node.id];
+      const seen = new Set([node.id]);
+      while (queue.length > 0) {
+        const current = queue.shift();
+        for (const child of childrenOf.get(current) || []) {
+          if (seen.has(child.id)) continue;
+          seen.add(child.id);
+          subtree.push(child);
+          queue.push(child.id);
+        }
+      }
+    }
+
+    const versionKeys = [];
+    for (const n of subtree) {
+      const versions = await storageRepo.listVersions(tenantId, n.id).catch(() => []);
+      for (const v of versions) {
+        const key = v.storage_key || v.storageKey;
+        if (key) versionKeys.push(key);
+      }
+    }
+
+    if (driver) {
+      const physical = await resolveTrashPhysicalPath(tenantId, node);
+      try {
+        await driver.remove(physical, { recursive: true });
+      } catch {
+        /* melhor esforço */
+      }
+      // Itens de dentro excluídos antes da pasta têm a própria pasta física
+      for (const d of subtree.slice(1)) {
+        const dKey = d.trash_key || d.trashKey;
+        if (!dKey || dKey === node.trash_key) continue;
+        const dRoot = await findTrashBatchRoot(tenantId, d);
+        if (dRoot.id === d.id) {
+          try {
+            await driver.remove(dKey, { recursive: true });
+          } catch {
+            /* melhor esforço */
+          }
+        }
+      }
+      const occupant = await storageRepo.getNodeByPath(tenantId, node.virtual_path).catch(() => null);
+      if (!occupant) {
+        try {
+          await driver.remove(node.storage_key || node.virtual_path, { recursive: true });
+        } catch {
+          /* melhor esforço */
+        }
+      }
+    }
+
+    const purgeResult = await storageRepo.purgeNode(tenantId, node.id);
+    if (purgeResult?.freedBytes > 0) {
+      await storageRepo.releaseQuota(tenantId, purgeResult.freedBytes);
+    }
+
+    if (driver) {
+      for (const key of versionKeys) {
+        if (!String(key).startsWith('/.nexus_versions/')) continue;
+        try {
+          await driver.remove(key, { recursive: false });
+        } catch {
+          /* melhor esforço */
+        }
+      }
+      for (const n of subtree) {
+        try {
+          await driver.remove(`/.nexus_versions/${n.id}`, { recursive: true });
+        } catch {
+          /* melhor esforço */
+        }
+      }
+    }
+    return purgeResult;
+  }
+
+  // Só as raízes de cada leva entram na varredura (os itens de dentro saem
+  // junto com a raiz).
+  async function listTrashBatchRoots(tenantId) {
+    const trashed = await storageRepo.listTrash(tenantId);
+    const byId = new Map(trashed.map((n) => [n.id, n]));
+    return trashed.filter((n) => {
+      const parent = n.parent_id ? byId.get(n.parent_id) : null;
+      return !parent || (parent.trash_key || null) !== (n.trash_key || null);
+    });
+  }
+
+  async function sweepExpiredTrash(tenantId, retentionDays = 30) {
+    const days = Number(retentionDays);
+    const cutoffMs = Number.isFinite(days) && days > 0 ? Date.now() - days * 86_400_000 : Infinity;
+    let driver = null;
+    try {
+      ({ driver } = await getConfiguredDriverOrThrow(tenantId));
+    } catch {
+      driver = null;
+    }
+    const roots = await listTrashBatchRoots(tenantId);
+    const purgedNodes = [];
+    let freedBytes = 0;
+    for (const root of roots) {
+      const trashedAtMs = new Date(root.trashed_at || root.trashedAt || 0).getTime();
+      if (Number.isFinite(cutoffMs) && !(trashedAtMs <= cutoffMs)) continue;
+      const stillThere = await storageRepo.getNodeById(tenantId, root.id, { includeTrashed: true });
+      if (!stillThere || !stillThere.is_trashed) continue;
+      const res = await purgeTrashedNodeCompletely(tenantId, stillThere, driver);
+      if (res) {
+        freedBytes += Number(res.freedBytes || 0);
+        purgedNodes.push(res.deletedNode);
+      }
+    }
+    return { purgedCount: purgedNodes.length, purgedNodes, freedBytes };
+  }
+
+  // Mantém a sessão do Nexus Sheets igual ao arquivo gravado por outro caminho
+  // (Excel no PC, restauração de versão). Incrementa a revisão, o que faz salas
+  // abertas com dados antigos receberem conflito em vez de sobrescrever.
+  async function syncSheetSessionFromBinary(tenantId, node, buffer, actorEmail) {
+    const lowerName = String(node?.name || '').toLowerCase();
+    if (!/\.(xlsx|csv|nexusheet)$/.test(lowerName)) return;
+    try {
+      const tabs = parseBinaryToWorkbookTabs(buffer, node.name);
+      await storageRepo.upsertSheetSession(tenantId, node.id, {
+        workbookJson: { sheets: tabs, tabs },
+        lastSavedByEmail: actorEmail,
+        force: true,
+      });
+    } catch {
+      /* planilha que não abre no codec continua válida como arquivo */
+    }
   }
 
   function assertNodeNotLockedByAnother(node, user) {
@@ -544,6 +1015,22 @@ export async function buildStorageService(opts = {}) {
       }
     }
 
+    const rawFingerprint = body.tlsFingerprint ?? body.credentials?.tlsFingerprint;
+    if (rawFingerprint !== undefined && rawFingerprint !== null) {
+      if (String(rawFingerprint).trim() === '') {
+        delete mergedCreds.tlsFingerprint; // volta a registrar no próximo teste
+      } else {
+        const fp = normalizeFingerprintInput(rawFingerprint);
+        if (!fp) {
+          const err = new Error('Impressão digital TLS inválida (esperado SHA-256 com 64 dígitos hexadecimais).');
+          err.code = 'INVALID_TLS_FINGERPRINT';
+          err.statusCode = 400;
+          throw err;
+        }
+        mergedCreds.tlsFingerprint = fp;
+      }
+    }
+
     const encryptedCredentials = encryptVaultCredentials(mergedCreds);
 
     const saved = await storageRepo.upsertConnection(user.tenantId, {
@@ -601,6 +1088,9 @@ export async function buildStorageService(opts = {}) {
 
     const driver = getCachedStorageDriver(conn);
     const result = await driver.testConnection();
+    if (result.ok && result.tlsFingerprint) {
+      await pinObservedTlsFingerprint(conn, result.tlsFingerprint, user);
+    }
 
     const updated = await storageRepo.updateConnectionStatus(user.tenantId, {
       status: result.ok ? 'connected' : 'error',
@@ -757,6 +1247,9 @@ export async function buildStorageService(opts = {}) {
     const driver = getCachedStorageDriver(conn);
     const forceRefresh = String(request.query?.fresh || '') === '1';
     const probe = await driver.testConnection({ forceRefresh });
+    if (probe.ok && probe.tlsFingerprint) {
+      await pinObservedTlsFingerprint(conn, probe.tlsFingerprint, user);
+    }
     const updated = await storageRepo.updateConnectionStatus(user.tenantId, {
       status: probe.ok ? 'connected' : 'error',
       lastCheckAt: new Date().toISOString(),
@@ -831,12 +1324,11 @@ export async function buildStorageService(opts = {}) {
       candidates = allActive;
     }
 
+    // Resolvedor em lote: cada nó herda o acesso já calculado da pasta-mãe
+    const resolveAccess = createAccessResolver(user.tenantId, user, { nodesMap, aclsByNodeId });
     const visibleItems = [];
     for (const node of candidates) {
-      const eff = await resolveEffectiveNodeAccess(user.tenantId, user, node, {
-        nodesMap,
-        aclsByNodeId,
-      });
+      const eff = await resolveAccess(node);
       if (canAccessLevelPerform(eff, 'view_list', { user, node })) {
         visibleItems.push(serializeNode(node, eff));
       }
@@ -848,6 +1340,164 @@ export async function buildStorageService(opts = {}) {
       items: visibleItems,
       nodes: visibleItems,
     };
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2.1 SINCRONIZAÇÃO: "o que mudou desde o cursor N" (base do cliente de sync)
+  // ---------------------------------------------------------------------------
+  // Sem cursor: retrato completo paginado (snapshotPage) + cursor a usar depois.
+  // Com cursor: itens alterados desde então, no estado atual e já filtrados pela
+  // permissão de quem pergunta. Item que a pessoa deixou de ver vem como
+  // { id, deleted: true }. A árvore é por id/parentId: mover uma pasta não
+  // reenvia os filhos.
+  const SYNC_SUBTREE_EXPANSION_LIMIT = 5000;
+  const SYNC_SNAPSHOT_PAGE_SIZE = 2000;
+
+  function principalTagFor(user) {
+    const basis = `${String(user.role || '').toLowerCase()}|${String(user.department || '').toLowerCase()}|${String(user.email || '').toLowerCase()}`;
+    return crypto.createHash('sha256').update(basis).digest('hex').slice(0, 16);
+  }
+
+  function serializeSyncItem(node, access) {
+    const s = serializeNode(node, access);
+    return {
+      id: s.id,
+      parentId: s.parentId,
+      name: s.name,
+      type: s.type,
+      mimeType: s.mimeType,
+      sizeBytes: s.sizeBytes,
+      sha256: s.sha256Hash,
+      version: s.currentVersion,
+      etag: s.etag,
+      ctag: s.ctag,
+      virtualPath: s.virtualPath,
+      lockedByEmail: s.lockedByEmail,
+      effectiveAccess: access,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      deleted: false,
+    };
+  }
+
+  app.get('/api/v1/storage/changes', async (request, reply) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:read');
+    const rawCursor = request.query?.cursor;
+    const principal = principalTagFor(user);
+
+    if (rawCursor === 'latest') {
+      const latest = await storageRepo.getLatestChangeSeq(user.tenantId);
+      return { cursor: String(latest), hasMore: false, items: [], principal };
+    }
+
+    const { allActive, nodesMap, aclsByNodeId } = await buildTenantAccessContext(user.tenantId);
+    const resolveAccess = createAccessResolver(user.tenantId, user, { nodesMap, aclsByNodeId });
+
+    // Retrato completo (primeira sincronização ou depois de um 410)
+    if (rawCursor === undefined || rawCursor === null || rawCursor === '') {
+      // O cursor é lido ANTES de listar: o que mudar durante a paginação
+      // aparece depois no delta, nada se perde.
+      const latest =
+        request.query?.snapshotCursor !== undefined
+          ? Number(request.query.snapshotCursor)
+          : await storageRepo.getLatestChangeSeq(user.tenantId);
+      const page = Math.max(0, Math.trunc(Number(request.query?.snapshotPage) || 0));
+      const ordered = [...allActive].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      const slice = ordered.slice(page * SYNC_SNAPSHOT_PAGE_SIZE, (page + 1) * SYNC_SNAPSHOT_PAGE_SIZE);
+      const items = [];
+      for (const node of slice) {
+        const access = await resolveAccess(node);
+        if (canAccessLevelPerform(access, 'view_list', { user, node })) items.push(serializeSyncItem(node, access));
+      }
+      const hasMore = (page + 1) * SYNC_SNAPSHOT_PAGE_SIZE < ordered.length;
+      return {
+        snapshot: true,
+        cursor: String(latest),
+        hasMore,
+        nextSnapshotPage: hasMore ? page + 1 : null,
+        items,
+        principal,
+      };
+    }
+
+    const cursor = Number(rawCursor);
+    if (!Number.isFinite(cursor) || cursor < 0) {
+      return reply.code(400).send({ error: 'INVALID_CURSOR', message: 'Cursor de sincronização inválido.' });
+    }
+    const prunedThrough = await storageRepo.getChangesPrunedThrough(user.tenantId);
+    if (cursor < prunedThrough) {
+      return reply.code(410).send({
+        error: 'CURSOR_EXPIRED',
+        message: 'O cursor é antigo demais; faça a sincronização completa de novo.',
+        resync: true,
+      });
+    }
+
+    const limit = Math.max(1, Math.min(2000, Math.trunc(Number(request.query?.limit) || 500)));
+    const entries = await storageRepo.listChangesSince(user.tenantId, cursor, { limit: limit + 1 });
+    const hasMore = entries.length > limit;
+    const page = entries.slice(0, limit);
+    const nextCursor = page.length > 0 ? page[page.length - 1].seq : cursor;
+
+    // Mesmo nó alterado várias vezes no lote: vale o estado atual (uma vez)
+    const touched = new Map();
+    for (const e of page) {
+      const prev = touched.get(e.node_id);
+      touched.set(e.node_id, { kind: e.kind, subtree: Boolean(prev?.subtree || e.subtree) });
+    }
+
+    const childrenOf = new Map();
+    const needsChildren = [...touched.values()].some((t) => t.subtree);
+    if (needsChildren) {
+      for (const n of allActive) {
+        if (!n.parent_id) continue;
+        if (!childrenOf.has(n.parent_id)) childrenOf.set(n.parent_id, []);
+        childrenOf.get(n.parent_id).push(n);
+      }
+    }
+
+    const items = [];
+    const emitted = new Set();
+    const pushNode = async (node) => {
+      if (emitted.has(node.id)) return;
+      emitted.add(node.id);
+      const access = await resolveAccess(node);
+      if (canAccessLevelPerform(access, 'view_list', { user, node })) items.push(serializeSyncItem(node, access));
+      else items.push({ id: node.id, deleted: true, reason: 'no_access' });
+    };
+
+    for (const [nodeId, info] of touched) {
+      const node = nodesMap.get(nodeId);
+      if (!node) {
+        if (!emitted.has(nodeId)) {
+          emitted.add(nodeId);
+          items.push({ id: nodeId, deleted: true, reason: info.kind === 'purged' ? 'purged' : 'trashed' });
+        }
+        continue;
+      }
+      await pushNode(node);
+      // Restauração ou mudança de permissão mexe com tudo abaixo da pasta
+      if (info.subtree && (node.node_type || node.nodeType) === 'folder') {
+        const queue = [node.id];
+        let expanded = 0;
+        while (queue.length > 0) {
+          const current = queue.shift();
+          for (const child of childrenOf.get(current) || []) {
+            expanded += 1;
+            if (expanded > SYNC_SUBTREE_EXPANSION_LIMIT) break;
+            await pushNode(child);
+            if ((child.node_type || child.nodeType) === 'folder') queue.push(child.id);
+          }
+          if (expanded > SYNC_SUBTREE_EXPANSION_LIMIT) {
+            items.push({ id: node.id, resyncSubtree: true });
+            break;
+          }
+        }
+      }
+    }
+
+    return { cursor: String(nextCursor), hasMore, items, principal };
   });
 
   app.post('/api/v1/storage/folders', async (request, reply) => {
@@ -1003,7 +1653,7 @@ export async function buildStorageService(opts = {}) {
 
     const cleanFileName = validateSafeSingleName(fileName, 'Nome do arquivo');
     const resolvedMime = inferMimeType(cleanFileName, mimeType);
-    assertAllowedFileType(cleanFileName, resolvedMime);
+    assertAllowedFileType(cleanFileName, resolvedMime, fileBuffer);
 
     let parentNode = null;
     if (parentId && parentId !== 'null' && parentId !== 'undefined') {
@@ -1031,13 +1681,24 @@ export async function buildStorageService(opts = {}) {
     resolveSafeVaultPath(conn.root_path || '/', targetVirtualPath);
 
     const sha256Hash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
-    const allTenantNodes = await storageRepo.listNodes(user.tenantId, { includeTrashed: false });
-    const duplicateMatch = allTenantNodes.find(
-      (n) => n.sha256_hash === sha256Hash && n.virtual_path !== targetVirtualPath,
-    );
+    // Consulta indexada por hash (antes carregava todos os nós da empresa)
+    const duplicateMatch = await storageRepo
+      .findActiveNodeBySha256(user.tenantId, sha256Hash, { excludeVirtualPath: targetVirtualPath })
+      .catch(() => null);
 
     const existingNode = await storageRepo.getNodeByPath(user.tenantId, targetVirtualPath);
     const policy = String(conflictPolicy || 'version').toLowerCase();
+
+    // Concorrência otimista do sync: só grava se o arquivo ainda está como o
+    // cliente o viu (If-Match / expectedVersion) ou se ainda não existe (If-None-Match: *)
+    const preconditionError = checkNodePreconditions(existingNode, {
+      ifMatch: request.headers['if-match'] ?? request.query?.ifMatch,
+      ifNoneMatch: request.headers['if-none-match'] ?? request.query?.ifNoneMatch,
+      expectedVersion: request.query?.expectedVersion,
+    });
+    if (preconditionError) {
+      return preconditionFailed(reply, existingNode, preconditionError);
+    }
 
     if (existingNode && policy === 'reject') {
       return reply.code(409).send({
@@ -1088,26 +1749,12 @@ export async function buildStorageService(opts = {}) {
         await storageRepo.releaseQuota(user.tenantId, Math.abs(deltaBytes));
       }
 
-      await storageRepo.createVersion(user.tenantId, existingNode.id, {
+      await recordVersion(driver, user.tenantId, existingNode.id, {
         storageKey: versionKey,
         sizeBytes: fileBuffer.length,
         sha256Hash,
         uploadedByEmail: user.email,
       });
-
-      // Enforce 10-version retention cap
-      const allVers = await storageRepo.listVersions(user.tenantId, existingNode.id);
-      if (allVers.length > 10) {
-        for (const oldVer of allVers.slice(10)) {
-          if (oldVer.storage_key) {
-            try {
-              await driver.remove(oldVer.storage_key, { recursive: false });
-            } catch {
-              /* ignore */
-            }
-          }
-        }
-      }
 
       const updatedNode = await storageRepo.updateNode(user.tenantId, existingNode.id, {
         sizeBytes: fileBuffer.length,
@@ -1191,7 +1838,7 @@ export async function buildStorageService(opts = {}) {
     } catch {
       /* optional snapshot copy */
     }
-    await storageRepo.createVersion(user.tenantId, createdNode.id, {
+    await recordVersion(driver, user.tenantId, createdNode.id, {
       storageKey: v1Key,
       sizeBytes: fileBuffer.length,
       sha256Hash,
@@ -1237,6 +1884,446 @@ export async function buildStorageService(opts = {}) {
       duplicateOf: duplicateMatch?.id || null,
       ...serialized,
     });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2.2 UPLOAD RETOMÁVEL EM BLOCOS (sem o limite de 100 MB)
+  // ---------------------------------------------------------------------------
+  const LEGACY_BUFFERED_MAX_BYTES = 100 * 1024 * 1024;
+  const SYNC_COMPLETE_MAX_BYTES = 32 * 1024 * 1024;
+
+  async function loadOwnedUploadSession(request, reply, user) {
+    const meta = await uploadSessions.get(request.params.id);
+    if (!meta || meta.tenantId !== user.tenantId || meta.userKey !== downloadUserKey(user)) {
+      reply.code(404).send({ error: 'UPLOAD_SESSION_NOT_FOUND', message: 'Sessão de upload não encontrada.' });
+      return null;
+    }
+    if (meta.status === 'uploading' && meta.expiresAtMs <= Date.now()) {
+      await uploadSessions.remove(meta.id);
+      reply.code(410).send({ error: 'UPLOAD_SESSION_EXPIRED', message: 'A sessão de upload expirou; comece de novo.' });
+      return null;
+    }
+    return meta;
+  }
+
+  function publicUploadSession(meta) {
+    return {
+      sessionId: meta.id,
+      uploadPath: `/api/v1/storage/upload-sessions/${meta.id}`,
+      fileName: meta.fileName,
+      parentId: meta.parentId,
+      sizeBytes: meta.sizeBytes,
+      receivedBytes: meta.receivedBytes,
+      chunkSize: UPLOAD_CHUNK_BYTES,
+      maxChunkSize: UPLOAD_MAX_CHUNK_BYTES,
+      status: meta.status,
+      lastError: meta.lastError || null,
+      result: meta.status === 'completed' ? meta.result?.body || null : null,
+      expiresAt: new Date(meta.expiresAtMs).toISOString(),
+    };
+  }
+
+  // Grava o conteúdo preparado na VPS: streaming quando o driver suporta;
+  // senão, em buffer até 100 MB (Storage Node antigo).
+  async function writeStagedContent(driver, virtualPath, sessionId, { size, sha256 }) {
+    if (typeof driver.writeStream === 'function') {
+      try {
+        await driver.writeStream(virtualPath, () => uploadSessions.openData(sessionId), { size, sha256 });
+        return;
+      } catch (err) {
+        if (err?.code !== 'STREAM_WRITE_UNSUPPORTED') throw err;
+      }
+    }
+    if (size > LEGACY_BUFFERED_MAX_BYTES) {
+      const err = new Error(
+        'O destino não aceita arquivos acima de 100 MB. Atualize o Nexus Storage Node reinstalando-o com o script atual.',
+      );
+      err.code = 'STORAGE_NODE_OUTDATED';
+      err.statusCode = 413;
+      throw err;
+    }
+    await driver.writeFile(virtualPath, await uploadSessions.readAll(sessionId));
+  }
+
+  // Cópia da versão: cópia no próprio servidor quando possível (sem reenviar)
+  async function writeStagedVersionCopy(driver, mainKey, versionKey, sessionId, opts) {
+    if (driver.providerType !== 'sftp' && typeof driver.copy === 'function') {
+      try {
+        await driver.copy(mainKey, versionKey);
+        return;
+      } catch {
+        /* cai para o reenvio a partir do preparo */
+      }
+    }
+    await writeStagedContent(driver, versionKey, sessionId, opts);
+  }
+
+  async function commitUploadSession(sessionId) {
+    const meta = await uploadSessions.get(sessionId);
+    const user = meta.userSnapshot;
+    const tenantId = meta.tenantId;
+    if (meta.receivedBytes !== meta.sizeBytes) {
+      return {
+        statusCode: 409,
+        body: { error: 'UPLOAD_INCOMPLETE', message: 'Ainda faltam blocos.', receivedBytes: meta.receivedBytes },
+        retryable: true,
+      };
+    }
+    const sha256Hash = await uploadSessions.hashData(sessionId);
+    if (meta.sha256 && meta.sha256 !== sha256Hash) {
+      return {
+        statusCode: 422,
+        body: { error: 'CHECKSUM_MISMATCH', message: 'O arquivo chegou diferente do original (hash não confere). Envie de novo.' },
+        discard: true,
+      };
+    }
+    assertAllowedFileType(meta.fileName, meta.mimeType, await uploadSessions.readHead(sessionId, 64 * 1024));
+
+    // A pessoa pode ter perdido acesso durante o envio: confere de novo
+    let parentNode = null;
+    if (meta.parentId) {
+      parentNode = await storageRepo.getNodeById(tenantId, meta.parentId);
+      if (!parentNode || parentNode.is_trashed) {
+        return { statusCode: 404, body: { error: 'PARENT_NOT_FOUND', message: 'A pasta de destino não existe mais.' } };
+      }
+    }
+    const parentAccess = await resolveEffectiveNodeAccess(tenantId, user, parentNode);
+    if (!canAccessLevelPerform(parentAccess, 'write', { user, node: parentNode })) {
+      return { statusCode: 403, body: { error: 'FORBIDDEN', message: 'Sem permissão de upload nesta pasta.' } };
+    }
+
+    const { conn, driver } = await getConfiguredDriverOrThrow(tenantId);
+    const parentPath = parentNode ? parentNode.virtual_path : '/';
+    let targetName = meta.fileName;
+    let targetVirtualPath = normalizeVirtualVaultPath(parentPath === '/' ? `/${targetName}` : `${parentPath}/${targetName}`);
+    resolveSafeVaultPath(conn.root_path || '/', targetVirtualPath);
+    const existingNode = await storageRepo.getNodeByPath(tenantId, targetVirtualPath);
+
+    const preconditionError = checkNodePreconditions(existingNode, {
+      ifMatch: meta.ifMatch,
+      ifNoneMatch: meta.ifNoneMatch,
+      expectedVersion: meta.expectedVersion,
+    });
+    if (preconditionError) {
+      return {
+        statusCode: 412,
+        body: {
+          error: 'PRECONDITION_FAILED',
+          message: preconditionError,
+          currentEtag: existingNode ? computeNodeEtag(existingNode) : null,
+          currentCtag: existingNode ? computeNodeCtag(existingNode) : null,
+          currentVersion: existingNode ? Number(existingNode.current_version ?? 1) : null,
+        },
+      };
+    }
+
+    const policy = meta.conflictPolicy || 'version';
+    if (existingNode && policy === 'reject') {
+      return { statusCode: 409, body: { error: 'PATH_ALREADY_EXISTS', message: `O arquivo '${targetName}' já existe nesta pasta.` } };
+    }
+    if (existingNode && policy === 'rename') {
+      const ext = path.posix.extname(meta.fileName);
+      const base = ext ? meta.fileName.slice(0, -ext.length) : meta.fileName;
+      for (let counter = 1; counter < 1000; counter += 1) {
+        const candidateName = `${base} (${counter})${ext}`;
+        const candidatePath = normalizeVirtualVaultPath(parentPath === '/' ? `/${candidateName}` : `${parentPath}/${candidateName}`);
+        if (!(await storageRepo.getNodeByPath(tenantId, candidatePath))) {
+          targetName = candidateName;
+          targetVirtualPath = candidatePath;
+          break;
+        }
+      }
+    }
+
+    const size = meta.sizeBytes;
+    const writeOpts = { size, sha256: sha256Hash };
+    const smallEnoughForSheets = size <= 20 * 1024 * 1024;
+
+    if (existingNode && policy === 'version') {
+      assertNodeNotLockedByAnother(existingNode, user);
+      const oldSize = Number(existingNode.size_bytes ?? 0);
+      const delta = size - oldSize;
+      if (delta > 0) await storageRepo.reserveQuota(tenantId, delta);
+      const nextVer = Number(existingNode.current_version ?? 1) + 1;
+      const mainKey = existingNode.storage_key || existingNode.virtual_path;
+      const versionKey = `/.nexus_versions/${existingNode.id}/v${nextVer}_${existingNode.name}`;
+      try {
+        await writeStagedContent(driver, mainKey, sessionId, writeOpts);
+        await writeStagedVersionCopy(driver, mainKey, versionKey, sessionId, writeOpts);
+      } catch (err) {
+        if (delta > 0) await storageRepo.releaseQuota(tenantId, delta);
+        throw err;
+      }
+      if (delta < 0) await storageRepo.releaseQuota(tenantId, Math.abs(delta));
+      await recordVersion(driver, tenantId, existingNode.id, {
+        storageKey: versionKey,
+        sizeBytes: size,
+        sha256Hash,
+        uploadedByEmail: user.email,
+        comment: 'Upload retomável',
+      });
+      const updatedNode = await storageRepo.updateNode(tenantId, existingNode.id, {
+        sizeBytes: size,
+        sha256Hash,
+        mimeType: meta.mimeType,
+        currentVersion: nextVer,
+        updatedByEmail: user.email,
+      });
+      if (smallEnoughForSheets) {
+        await syncSheetSessionFromBinary(tenantId, existingNode, await uploadSessions.readAll(sessionId), user.email);
+      }
+      await recordStorageAudit(tenantId, user, {
+        action: 'STORAGE_FILE_VERSIONED',
+        resourceType: 'storage_node',
+        resourceId: existingNode.id,
+        payload: { name: existingNode.name, version: nextVer, sizeBytes: size, sha256Hash, resumable: true },
+      }).catch(() => {});
+      const serialized = serializeNode(updatedNode, parentAccess);
+      return { statusCode: 200, body: { node: serialized, file: serialized, version: nextVer, ...serialized } };
+    }
+
+    await storageRepo.reserveQuota(tenantId, size);
+    try {
+      await writeStagedContent(driver, targetVirtualPath, sessionId, writeOpts);
+    } catch (err) {
+      await storageRepo.releaseQuota(tenantId, size);
+      throw err;
+    }
+    let createdNode;
+    try {
+      createdNode = await storageRepo.createNode(tenantId, {
+        parentId: parentNode ? parentNode.id : null,
+        name: targetName,
+        virtualPath: targetVirtualPath,
+        storageKey: targetVirtualPath,
+        nodeType: /\.(xlsx|csv|nexusheet)$/i.test(targetName) ? 'spreadsheet' : 'file',
+        mimeType: meta.mimeType,
+        sizeBytes: size,
+        sha256Hash,
+        currentVersion: 1,
+        departmentScope: parentNode?.department_scope || null,
+        createdByEmail: user.email,
+      });
+    } catch (dbErr) {
+      await storageRepo.releaseQuota(tenantId, size);
+      throw dbErr;
+    }
+    const v1Key = `/.nexus_versions/${createdNode.id}/v1_${createdNode.name}`;
+    try {
+      await writeStagedVersionCopy(driver, targetVirtualPath, v1Key, sessionId, writeOpts);
+    } catch {
+      /* cópia da versão é opcional */
+    }
+    await recordVersion(driver, tenantId, createdNode.id, {
+      storageKey: v1Key,
+      sizeBytes: size,
+      sha256Hash,
+      uploadedByEmail: user.email,
+      comment: 'Upload retomável',
+    });
+    if (smallEnoughForSheets) {
+      await syncSheetSessionFromBinary(tenantId, createdNode, await uploadSessions.readAll(sessionId), user.email);
+    }
+    await recordStorageAudit(tenantId, user, {
+      action: 'STORAGE_FILE_UPLOADED',
+      resourceType: 'storage_node',
+      resourceId: createdNode.id,
+      payload: { name: createdNode.name, virtualPath: createdNode.virtual_path, sizeBytes: size, sha256Hash, resumable: true },
+    }).catch(() => {});
+    const serialized = serializeNode(createdNode, 'full_control');
+    return { statusCode: 201, body: { node: serialized, file: serialized, version: 1, ...serialized } };
+  }
+
+  // Executa o commit sob o lock da sessão e registra o resultado (ou o erro)
+  async function runUploadCommit(sessionId) {
+    return uploadSessions.withSessionLock(sessionId, async () => {
+      const current = await uploadSessions.get(sessionId);
+      if (!current) return { statusCode: 404, body: { error: 'UPLOAD_SESSION_NOT_FOUND', message: 'Sessão não encontrada.' } };
+      if (current.status === 'completed') return current.result;
+      let outcome;
+      try {
+        outcome = await commitUploadSession(sessionId);
+      } catch (err) {
+        outcome = {
+          statusCode: err?.statusCode || 500,
+          body: { error: err?.code || 'UPLOAD_COMMIT_FAILED', message: err?.message || 'Falha ao gravar na VPS.' },
+          retryable: true,
+        };
+      }
+      if (outcome.statusCode < 300) {
+        await uploadSessions.markCompleted(sessionId, { statusCode: outcome.statusCode, body: outcome.body });
+        notifyCommittedUpload(current.tenantId);
+      } else if (outcome.discard) {
+        await uploadSessions.remove(sessionId);
+      } else {
+        await uploadSessions.save({
+          ...current,
+          status: 'uploading',
+          lastError: { statusCode: outcome.statusCode, ...outcome.body },
+          updatedAtMs: Date.now(),
+        });
+      }
+      return outcome;
+    });
+  }
+
+  // Commit em segundo plano também avisa os clientes de sync
+  function notifyCommittedUpload(tenantId) {
+    scheduleChangeNotice(tenantId);
+  }
+
+  app.post('/api/v1/storage/upload-sessions', async (request, reply) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:write');
+    const body = request.body && typeof request.body === 'object' ? request.body : {};
+
+    const cleanFileName = validateSafeSingleName(body.fileName, 'Nome do arquivo');
+    const size = Number(body.sizeBytes);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      return reply.code(400).send({ error: 'INVALID_SIZE', message: 'sizeBytes precisa ser um inteiro não negativo.' });
+    }
+    if (size > UPLOAD_MAX_BYTES) {
+      return reply.code(413).send({
+        error: 'FILE_TOO_LARGE',
+        message: `O limite por arquivo é ${Math.round(UPLOAD_MAX_BYTES / 1024 / 1024 / 1024)} GB.`,
+      });
+    }
+    const declaredSha = body.sha256 ? String(body.sha256).toLowerCase() : null;
+    if (declaredSha && !/^[0-9a-f]{64}$/.test(declaredSha)) {
+      return reply.code(400).send({ error: 'INVALID_SHA256', message: 'sha256 precisa ter 64 dígitos hexadecimais.' });
+    }
+    const resolvedMime = inferMimeType(cleanFileName, body.mimeType);
+    assertAllowedFileType(cleanFileName, resolvedMime);
+    const policy = ['version', 'rename', 'reject'].includes(String(body.conflictPolicy || '').toLowerCase())
+      ? String(body.conflictPolicy).toLowerCase()
+      : 'version';
+
+    let parentNode = null;
+    if (body.parentId) {
+      parentNode = await storageRepo.getNodeById(user.tenantId, body.parentId);
+      if (!parentNode || parentNode.is_trashed) {
+        return reply.code(404).send({ error: 'PARENT_NOT_FOUND', message: 'Pasta de destino não encontrada.' });
+      }
+      if ((parentNode.node_type || parentNode.nodeType) !== 'folder') {
+        return reply.code(400).send({ error: 'INVALID_PARENT', message: 'O destino precisa ser uma pasta.' });
+      }
+    }
+    const parentAccess = await resolveEffectiveNodeAccess(user.tenantId, user, parentNode);
+    if (!canAccessLevelPerform(parentAccess, 'write', { user, node: parentNode })) {
+      return reply.code(403).send({ error: 'FORBIDDEN', message: 'Sem permissão de upload nesta pasta.' });
+    }
+    const { conn } = await getConfiguredDriverOrThrow(user.tenantId);
+
+    // Falha cedo (antes de enviar GB) se o arquivo já mudou ou não cabe na cota
+    const parentPath = parentNode ? parentNode.virtual_path : '/';
+    const targetVirtualPath = normalizeVirtualVaultPath(parentPath === '/' ? `/${cleanFileName}` : `${parentPath}/${cleanFileName}`);
+    const existingNode = await storageRepo.getNodeByPath(user.tenantId, targetVirtualPath);
+    const ifMatch = request.headers['if-match'] ?? body.ifMatch ?? null;
+    const ifNoneMatch = request.headers['if-none-match'] ?? body.ifNoneMatch ?? null;
+    const expectedVersion = body.expectedVersion ?? null;
+    const preconditionError = checkNodePreconditions(existingNode, { ifMatch, ifNoneMatch, expectedVersion });
+    if (preconditionError) return preconditionFailed(reply, existingNode, preconditionError);
+    if (existingNode && policy === 'reject') {
+      return reply.code(409).send({ error: 'PATH_ALREADY_EXISTS', message: `O arquivo '${cleanFileName}' já existe nesta pasta.` });
+    }
+    const needed = existingNode && policy === 'version' ? size - Number(existingNode.size_bytes ?? 0) : size;
+    if (needed > 0 && Number(conn.used_bytes ?? 0) + needed > Number(conn.quota_bytes ?? 0)) {
+      return reply.code(413).send({ error: 'QUOTA_EXCEEDED', message: 'Cota de armazenamento da empresa excedida.' });
+    }
+
+    const userKey = downloadUserKey(user);
+    if ((await uploadSessions.countActive(userKey)) >= UPLOAD_MAX_ACTIVE_PER_USER) {
+      return reply.code(429).send({ error: 'TOO_MANY_UPLOADS', message: 'Muitos envios em andamento; conclua ou cancele alguns.' });
+    }
+
+    const meta = await uploadSessions.create({
+      tenantId: user.tenantId,
+      userKey,
+      userSnapshot: { ...user },
+      parentId: parentNode ? parentNode.id : null,
+      fileName: cleanFileName,
+      sizeBytes: size,
+      sha256: declaredSha,
+      mimeType: resolvedMime,
+      conflictPolicy: policy,
+      ifMatch,
+      ifNoneMatch,
+      expectedVersion,
+    });
+    return reply.code(201).send(publicUploadSession(meta));
+  });
+
+  app.put('/api/v1/storage/upload-sessions/:id', async (request, reply) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:write');
+    const meta = await loadOwnedUploadSession(request, reply, user);
+    if (!meta) return reply;
+    const range = parseContentRange(request.headers['content-range']);
+    if (!range) {
+      return reply.code(400).send({ error: 'INVALID_CONTENT_RANGE', message: 'Envie o cabeçalho Content-Range: bytes início-fim/total.' });
+    }
+    const chunk = Buffer.isBuffer(request.body) ? request.body : null;
+    if (!chunk) {
+      return reply.code(400).send({ error: 'INVALID_CHUNK', message: 'Envie o bloco como application/octet-stream.' });
+    }
+    if (chunk.length > UPLOAD_MAX_CHUNK_BYTES) {
+      return reply.code(413).send({ error: 'CHUNK_TOO_LARGE', message: `Blocos de no máximo ${UPLOAD_MAX_CHUNK_BYTES} bytes.` });
+    }
+    try {
+      const updated = await uploadSessions.writeChunk(meta.id, range, chunk);
+      return {
+        sessionId: updated.id,
+        receivedBytes: updated.receivedBytes,
+        sizeBytes: updated.sizeBytes,
+        complete: updated.receivedBytes === updated.sizeBytes,
+      };
+    } catch (err) {
+      if (err?.statusCode === 416) {
+        reply.header('range', `bytes=0-${Math.max(0, err.receivedBytes - 1)}`);
+        return reply.code(416).send({ error: err.code, message: err.message, receivedBytes: err.receivedBytes });
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/v1/storage/upload-sessions/:id', async (request, reply) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:write');
+    const meta = await loadOwnedUploadSession(request, reply, user);
+    if (!meta) return reply;
+    return publicUploadSession(meta);
+  });
+
+  app.delete('/api/v1/storage/upload-sessions/:id', async (request, reply) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:write');
+    const meta = await loadOwnedUploadSession(request, reply, user);
+    if (!meta) return reply;
+    await uploadSessions.remove(meta.id);
+    return { ok: true, sessionId: meta.id };
+  });
+
+  app.post('/api/v1/storage/upload-sessions/:id/complete', async (request, reply) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:write');
+    const meta = await loadOwnedUploadSession(request, reply, user);
+    if (!meta) return reply;
+    if (meta.status === 'completed') return reply.code(meta.result.statusCode).send(meta.result.body);
+    if (meta.status === 'committing') return reply.code(202).send(publicUploadSession(meta));
+
+    // Arquivos grandes gravam em segundo plano: a resposta não espera minutos
+    // de envio para a VPS (o cliente acompanha pelo GET da sessão).
+    if (meta.sizeBytes > SYNC_COMPLETE_MAX_BYTES) {
+      if (meta.receivedBytes !== meta.sizeBytes) {
+        return reply.code(409).send({ error: 'UPLOAD_INCOMPLETE', message: 'Ainda faltam blocos.', receivedBytes: meta.receivedBytes });
+      }
+      const committing = await uploadSessions.save({ ...meta, status: 'committing', lastError: null, updatedAtMs: Date.now() });
+      runUploadCommit(meta.id).catch(() => {});
+      return reply.code(202).send(publicUploadSession(committing));
+    }
+
+    const outcome = await runUploadCommit(meta.id);
+    return reply.code(outcome.statusCode).send(outcome.body);
   });
 
   app.get('/api/v1/storage/nodes/:id/download', async (request, reply) => {
@@ -1343,54 +2430,228 @@ export async function buildStorageService(opts = {}) {
     const user = authenticateStorageUser(request);
     requireGlobalCapability(user, 'cloud:read');
 
+    // Rota legada (resposta pelo gateway com buffer). As telas usam o fluxo
+    // nativo abaixo (POST /downloads + GET /dl/:token).
     const body = request.body && typeof request.body === 'object' ? request.body : {};
     const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds : [];
     if (nodeIds.length === 0) {
       return reply.code(400).send({ error: 'EMPTY_NODE_LIST', message: 'Informe nodeIds para compactação ZIP.' });
     }
 
-    const { allActive, nodesMap, aclsByNodeId } = await buildTenantAccessContext(user.tenantId);
-    const resolvedNodes = [];
-
-    for (const id of nodeIds) {
-      const node = nodesMap.get(String(id));
-      if (!node || node.is_trashed) {
-        return reply.code(404).send({ error: 'NOT_FOUND', message: `Nó ${id} não encontrado.` });
-      }
-      const access = await resolveEffectiveNodeAccess(user.tenantId, user, node, { nodesMap, aclsByNodeId });
-      if (!canAccessLevelPerform(access, 'download', { user, node })) {
-        return reply.code(403).send({ error: 'FORBIDDEN', message: `Sem permissão de download para ${node.name}.` });
-      }
-      resolvedNodes.push(node);
-    }
-
+    const ctx = await buildTenantAccessContext(user.tenantId);
+    const manifest = await buildDownloadManifest({
+      tenantId: user.tenantId,
+      user,
+      nodeIds,
+      ctx,
+      layout: 'prefix',
+      forceZip: true,
+      archiveName: 'nexus-vault-bundle',
+    });
     const { driver } = await getConfiguredDriverOrThrow(user.tenantId);
-    const zipEntries = [];
+    const { stream, totalBytes } = createZipStream(toZipEntries(manifest, driver), {
+      tzOffsetMinutes: parseTzOffsetMinutes(body.tzOffsetMinutes),
+    });
 
-    for (const node of resolvedNodes) {
-      if ((node.node_type || node.nodeType) === 'folder') {
-        const prefix = `${node.virtual_path}/`;
-        const descendants = allActive.filter(
-          (c) => (c.node_type || c.nodeType) !== 'folder' && String(c.virtual_path || '').startsWith(prefix),
-        );
-        for (const child of descendants) {
-          const childAccess = await resolveEffectiveNodeAccess(user.tenantId, user, child, { nodesMap, aclsByNodeId });
-          if (!canAccessLevelPerform(childAccess, 'download', { user, node: child })) continue;
-          const relName = `${node.name}/${child.virtual_path.slice(prefix.length)}`;
-          const readRes = await driver.readFile(child.storage_key || child.virtual_path);
-          zipEntries.push({ name: relName, buffer: readRes.buffer });
-        }
-      } else {
-        const readRes = await driver.readFile(node.storage_key || node.virtual_path);
-        zipEntries.push({ name: node.name, buffer: readRes.buffer });
-      }
-    }
-
-    const zipBuf = buildZipArchive(zipEntries);
     reply.code(200);
     reply.header('content-type', 'application/zip');
-    reply.header('content-disposition', 'attachment; filename="nexus-vault-bundle.zip"');
-    return reply.send(zipBuf);
+    reply.header('content-length', String(totalBytes));
+    reply.header('content-disposition', buildContentDisposition(manifest.archiveName));
+    reply.header('cache-control', 'no-store');
+    return reply.send(stream);
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4.4 DOWNLOAD NATIVO (ARQUIVO OU PASTA EM ZIP STREAMING, COM PROGRESSO)
+  // ---------------------------------------------------------------------------
+  app.post('/api/v1/storage/downloads', async (request, reply) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:read');
+
+    const body = request.body && typeof request.body === 'object' ? request.body : {};
+    const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds : body.nodeId ? [body.nodeId] : [];
+    const forceZip = body.forceZip === true;
+    const tzOffsetMinutes = parseTzOffsetMinutes(body.tzOffsetMinutes);
+
+    const ctx = await buildTenantAccessContext(user.tenantId);
+    const manifest = await buildDownloadManifest({
+      tenantId: user.tenantId,
+      user,
+      nodeIds,
+      ctx,
+      archiveName: body.archiveName,
+      forceZip,
+    });
+    await getConfiguredDriverOrThrow(user.tenantId);
+
+    const userKey = downloadUserKey(user);
+    const busyMessage = downloadLimiter.check(user.tenantId, userKey);
+    if (busyMessage) {
+      return reply.code(429).send({ error: 'DOWNLOAD_BUSY', message: busyMessage });
+    }
+
+    const summary = summarizeManifest(manifest);
+    const ticket = downloadTickets.create({
+      tenantId: user.tenantId,
+      userKey,
+      userSnapshot: { ...user },
+      request: {
+        nodeIds: manifest.rootNodeIds,
+        archiveName: manifest.mode === 'zip' ? manifest.archiveName : undefined,
+        tzOffsetMinutes,
+        forceZip,
+      },
+      summary,
+    });
+
+    return reply.code(201).send({
+      ticketId: ticket.id,
+      downloadPath: `/api/v1/storage/dl/${ticket.token}`,
+      expiresAt: ticket.expiresAt,
+      ...summary,
+    });
+  });
+
+  app.get('/api/v1/storage/downloads/:id', async (request, reply) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:read');
+    const rec = downloadTickets.get(request.params.id);
+    if (!rec || rec.tenantId !== user.tenantId || rec.userKey !== downloadUserKey(user)) {
+      return reply.code(404).send({ error: 'DOWNLOAD_NOT_FOUND', message: 'Download não encontrado.' });
+    }
+    return {
+      ...rec.summary,
+      contentBytes: rec.summary?.totalBytes ?? null,
+      id: rec.id,
+      status: rec.status,
+      bytesSent: rec.bytesSent,
+      totalBytes: rec.totalBytes,
+      error: rec.error,
+      createdAt: new Date(rec.createdAtMs).toISOString(),
+      startedAt: rec.startedAtMs ? new Date(rec.startedAtMs).toISOString() : null,
+      finishedAt: rec.finishedAtMs ? new Date(rec.finishedAtMs).toISOString() : null,
+    };
+  });
+
+  // Público: o próprio ticket (uso único, 2 min) é a credencial, porque uma
+  // navegação do navegador não envia o Bearer. Erros respondem 204: o
+  // navegador continua na página e a interface mostra o motivo pelo status.
+  app.get('/api/v1/storage/dl/:token', async (request, reply) => {
+    const silentFail = (reason) => {
+      reply.code(204);
+      reply.header('cache-control', 'no-store');
+      reply.header('x-nexus-download-error', String(reason || 'FAILED'));
+      return reply.send();
+    };
+
+    const consumed = downloadTickets.consume(request.params.token);
+    if (consumed.error) return silentFail(consumed.error);
+    const rec = consumed.record;
+    const user = rec.userSnapshot;
+
+    let manifest;
+    let driver;
+    try {
+      const ctx = await buildTenantAccessContext(rec.tenantId);
+      manifest = await buildDownloadManifest({
+        tenantId: rec.tenantId,
+        user,
+        nodeIds: rec.request.nodeIds,
+        ctx,
+        archiveName: rec.request.archiveName,
+        forceZip: rec.request.forceZip,
+      });
+      ({ driver } = await getConfiguredDriverOrThrow(rec.tenantId));
+    } catch (err) {
+      downloadTickets.finish(rec, 'failed', err?.message || 'Não foi possível preparar o download.');
+      return silentFail(err?.code || 'FAILED');
+    }
+
+    const slot = downloadLimiter.acquire(rec.tenantId, rec.userKey);
+    if (!slot.ok) {
+      downloadTickets.finish(rec, 'failed', slot.message);
+      return silentFail('DOWNLOAD_BUSY');
+    }
+
+    const onProgress = (n) => {
+      rec.bytesSent = n;
+    };
+    let body;
+    let contentLength;
+    let contentType;
+    let fileName;
+    try {
+      if (manifest.mode === 'file') {
+        const node = manifest.fileNode;
+        const source = await openNodeReadStream(driver, node);
+        contentLength = manifest.totalBytes;
+        body = Readable.from(countAndVerifyBytes(source, contentLength, onProgress), { objectMode: false });
+        const mime = node.mime_type || inferMimeType(node.name);
+        contentType = isPotentiallyActiveContent(node.name, mime) ? 'application/octet-stream' : mime;
+        fileName = node.name;
+      } else {
+        const zip = createZipStream(toZipEntries(manifest, driver), {
+          tzOffsetMinutes: rec.request.tzOffsetMinutes,
+          onProgress,
+        });
+        body = zip.stream;
+        contentLength = zip.totalBytes;
+        contentType = 'application/zip';
+        fileName = manifest.archiveName;
+      }
+    } catch (err) {
+      slot.release();
+      downloadTickets.finish(rec, 'failed', err?.message || 'Falha ao ler arquivos da VPS.');
+      return silentFail(err?.code || 'READ_FAILED');
+    }
+
+    rec.status = 'streaming';
+    rec.totalBytes = contentLength;
+    rec.summary = { ...rec.summary, ...summarizeManifest(manifest) };
+
+    let finished = false;
+    let streamError = null;
+    body.once('error', (err) => {
+      streamError = err?.message || 'Falha de leitura na VPS.';
+    });
+    reply.raw.once('finish', () => {
+      finished = true;
+      slot.release();
+      downloadTickets.finish(rec, 'completed');
+    });
+    reply.raw.once('close', () => {
+      slot.release();
+      if (!finished) {
+        downloadTickets.finish(
+          rec,
+          'failed',
+          streamError || 'O download foi interrompido antes de terminar (conexão encerrada).',
+        );
+      }
+    });
+
+    recordStorageAudit(rec.tenantId, user, {
+      action: manifest.mode === 'zip' ? 'STORAGE_FOLDER_ZIP_DOWNLOADED' : 'STORAGE_FILE_DOWNLOADED',
+      resourceType: 'storage_node',
+      resourceId: manifest.rootNodeIds[0],
+      payload: {
+        downloadId: rec.id,
+        fileName,
+        nodeIds: manifest.rootNodeIds.slice(0, 50),
+        fileCount: manifest.fileCount,
+        folderCount: manifest.folderCount,
+        totalBytes: manifest.totalBytes,
+        omittedCount: manifest.omitted.length,
+      },
+    }).catch(() => {});
+
+    reply.code(200);
+    reply.header('content-type', contentType);
+    reply.header('content-length', String(contentLength));
+    reply.header('content-disposition', buildContentDisposition(fileName));
+    reply.header('cache-control', 'no-store');
+    reply.header('x-content-type-options', 'nosniff');
+    return reply.send(body);
   });
 
   // ---------------------------------------------------------------------------
@@ -1553,6 +2814,11 @@ export async function buildStorageService(opts = {}) {
       const pPath = parentForFile ? parentForFile.virtual_path : '/';
       const cleanFileName = validateSafeSingleName(entry.fileName, 'Nome do arquivo extraído');
       const resolvedMime = inferMimeType(cleanFileName, 'application/octet-stream');
+      // Executável renomeado dentro do pacote: pula e informa, sem abortar o resto
+      if (isWindowsExecutableBuffer(entry.buffer)) {
+        extracted.blockedExecutables.push(entry.relativePath);
+        continue;
+      }
       assertAllowedFileType(cleanFileName, resolvedMime);
 
       let targetName = cleanFileName;
@@ -1599,7 +2865,7 @@ export async function buildStorageService(opts = {}) {
           throw err;
         }
         if (deltaBytes < 0) await storageRepo.releaseQuota(user.tenantId, Math.abs(deltaBytes));
-        await storageRepo.createVersion(user.tenantId, existing.id, {
+        await recordVersion(driver, user.tenantId, existing.id, {
           storageKey: verKey,
           sizeBytes: entry.buffer.length,
           sha256Hash,
@@ -1651,7 +2917,7 @@ export async function buildStorageService(opts = {}) {
       } catch {
         /* snapshot opcional */
       }
-      await storageRepo.createVersion(user.tenantId, createdFile.id, {
+      await recordVersion(driver, user.tenantId, createdFile.id, {
         storageKey: v1Key,
         sizeBytes: entry.buffer.length,
         sha256Hash,
@@ -1729,6 +2995,9 @@ export async function buildStorageService(opts = {}) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: 'Nó não encontrado.' });
     }
 
+    const patchPrecondition = checkNodePreconditions(node, { ifMatch: request.headers['if-match'] });
+    if (patchPrecondition) return preconditionFailed(reply, node, patchPrecondition);
+
     assertNodeNotLockedByAnother(node, user);
 
     const access = await resolveEffectiveNodeAccess(user.tenantId, user, node);
@@ -1760,6 +3029,26 @@ export async function buildStorageService(opts = {}) {
             message: 'Não é possível mover uma pasta para dentro de sua própria subpasta.',
           });
         }
+      }
+    }
+
+    // Mover = tirar da pasta de origem + criar na de destino. Exige permissão
+    // de exclusão na origem (mesma regra do "Excluir") e de escrita no destino;
+    // sem isso um editor poderia tirar arquivos de uma pasta restrita.
+    const isMove = String(targetParent?.id ?? '') !== String(node.parent_id ?? node.parentId ?? '');
+    if (isMove) {
+      if (!canAccessLevelPerform(access, 'delete', { user, node })) {
+        return reply.code(403).send({
+          error: 'FORBIDDEN',
+          message: 'Sem permissão para tirar este item da pasta atual (editores só movem itens que eles mesmos criaram).',
+        });
+      }
+      const destAccess = await resolveEffectiveNodeAccess(user.tenantId, user, targetParent);
+      if (!canAccessLevelPerform(destAccess, 'create', { user, node: targetParent })) {
+        return reply.code(403).send({
+          error: 'FORBIDDEN',
+          message: 'Sem permissão de escrita na pasta de destino.',
+        });
       }
     }
 
@@ -1808,6 +3097,153 @@ export async function buildStorageService(opts = {}) {
     };
   });
 
+  // Copiar pasta: recria a árvore no banco e copia arquivo por arquivo na VPS.
+  // Antes só a pasta vazia entrava no banco enquanto o disco recebia tudo
+  // (pasta-fantasma fora da cota). Itens sem permissão de leitura ficam de fora.
+  const FOLDER_COPY_MAX_ITEMS = Number(process.env.NEXUS_FOLDER_COPY_MAX_ITEMS || 1000);
+  const FOLDER_COPY_MAX_BYTES = Number(process.env.NEXUS_FOLDER_COPY_MAX_BYTES || 1024 * 1024 * 1024);
+
+  async function copyFolderRecursively({ user, reply, srcNode, targetParent, copyName, newVirtualPath, dstAccess }) {
+    const tenantId = user.tenantId;
+    const srcPath = String(srcNode.virtual_path);
+    if (targetParent && (String(targetParent.id) === String(srcNode.id) || String(targetParent.virtual_path).startsWith(`${srcPath}/`))) {
+      return reply.code(400).send({
+        error: 'CYCLE_DETECTED',
+        message: 'Não é possível copiar uma pasta para dentro dela mesma.',
+      });
+    }
+
+    const { allActive, nodesMap, aclsByNodeId } = await buildTenantAccessContext(tenantId);
+    const resolveAccess = createAccessResolver(tenantId, user, { nodesMap, aclsByNodeId });
+    const childrenOf = new Map();
+    for (const n of allActive) {
+      if (!n.parent_id) continue;
+      if (!childrenOf.has(n.parent_id)) childrenOf.set(n.parent_id, []);
+      childrenOf.get(n.parent_id).push(n);
+    }
+
+    // Plano: lista em ordem de criação (pai antes dos filhos)
+    const plan = [];
+    let totalBytes = 0;
+    let skipped = 0;
+    const queue = [{ node: srcNode, relPath: '' }];
+    while (queue.length > 0) {
+      const { node: current, relPath } = queue.shift();
+      for (const child of childrenOf.get(current.id) || []) {
+        const access = await resolveAccess(child);
+        const childRel = relPath ? `${relPath}/${child.name}` : child.name;
+        if ((child.node_type || child.nodeType) === 'folder') {
+          if (!canAccessLevelPerform(access, 'view_list', { user, node: child })) {
+            skipped += 1;
+            continue;
+          }
+          plan.push({ kind: 'folder', src: child, relPath: childRel, parentRel: relPath });
+          queue.push({ node: child, relPath: childRel });
+        } else if (canAccessLevelPerform(access, 'download', { user, node: child })) {
+          plan.push({ kind: 'file', src: child, relPath: childRel, parentRel: relPath });
+          totalBytes += Number(child.size_bytes ?? 0);
+        } else {
+          skipped += 1;
+        }
+        if (plan.length > FOLDER_COPY_MAX_ITEMS || totalBytes > FOLDER_COPY_MAX_BYTES) {
+          return reply.code(413).send({
+            error: 'FOLDER_COPY_TOO_LARGE',
+            message: `Pastas com mais de ${FOLDER_COPY_MAX_ITEMS} itens ou ${Math.round(FOLDER_COPY_MAX_BYTES / 1024 / 1024)} MB não podem ser copiadas de uma vez. Copie as subpastas separadamente ou mova a pasta.`,
+          });
+        }
+      }
+    }
+
+    await storageRepo.reserveQuota(tenantId, totalBytes);
+    const { conn, driver } = await getConfiguredDriverOrThrow(tenantId);
+    let copiedBytes = 0;
+    let copiedFiles = 0;
+    let copiedFolders = 0;
+    let rootCopy;
+    try {
+      resolveSafeVaultPath(conn.root_path || '/', newVirtualPath);
+      await driver.mkdir(newVirtualPath);
+      rootCopy = await storageRepo.createNode(tenantId, {
+        parentId: targetParent ? targetParent.id : null,
+        name: copyName,
+        virtualPath: newVirtualPath,
+        storageKey: newVirtualPath,
+        nodeType: 'folder',
+        mimeType: 'inode/directory',
+        sizeBytes: 0,
+        departmentScope: targetParent?.department_scope || srcNode.department_scope || null,
+        createdByEmail: user.email,
+      });
+      const createdByRel = new Map([['', rootCopy]]);
+
+      for (const item of plan) {
+        const parentCopy = createdByRel.get(item.parentRel);
+        if (!parentCopy) continue; // pai pulado
+        const vPath = normalizeVirtualVaultPath(`${parentCopy.virtual_path}/${item.src.name}`);
+        resolveSafeVaultPath(conn.root_path || '/', vPath);
+        if (item.kind === 'folder') {
+          await driver.mkdir(vPath);
+          const folderCopy = await storageRepo.createNode(tenantId, {
+            parentId: parentCopy.id,
+            name: item.src.name,
+            virtualPath: vPath,
+            storageKey: vPath,
+            nodeType: 'folder',
+            mimeType: 'inode/directory',
+            sizeBytes: 0,
+            departmentScope: parentCopy.department_scope || null,
+            createdByEmail: user.email,
+          });
+          createdByRel.set(item.relPath, folderCopy);
+          copiedFolders += 1;
+        } else {
+          const size = Number(item.src.size_bytes ?? 0);
+          await driver.copy(item.src.storage_key || item.src.virtual_path, vPath);
+          await storageRepo.createNode(tenantId, {
+            parentId: parentCopy.id,
+            name: item.src.name,
+            virtualPath: vPath,
+            storageKey: vPath,
+            nodeType: item.src.node_type || 'file',
+            mimeType: item.src.mime_type,
+            sizeBytes: size,
+            sha256Hash: item.src.sha256_hash,
+            currentVersion: 1,
+            departmentScope: parentCopy.department_scope || null,
+            createdByEmail: user.email,
+          });
+          copiedBytes += size;
+          copiedFiles += 1;
+        }
+      }
+    } catch (err) {
+      // Devolve à cota o que não chegou a ser copiado; o que já foi copiado fica
+      if (totalBytes - copiedBytes > 0) {
+        await storageRepo.releaseQuota(tenantId, totalBytes - copiedBytes).catch(() => {});
+      }
+      if (!rootCopy) throw err;
+      err.message = `Cópia interrompida após ${copiedFiles} arquivo(s): ${err.message}`;
+      throw err;
+    }
+
+    await recordStorageAudit(tenantId, user, {
+      action: 'STORAGE_NODE_COPIED',
+      resourceType: 'storage_node',
+      resourceId: rootCopy.id,
+      payload: { sourceId: srcNode.id, newVirtualPath, copiedFiles, copiedFolders, copiedBytes, skipped },
+    });
+
+    const serialized = serializeNode(rootCopy, dstAccess);
+    return reply.code(201).send({
+      node: serialized,
+      copiedFiles,
+      copiedFolders,
+      copiedBytes,
+      skipped,
+      ...serialized,
+    });
+  }
+
   app.post('/api/v1/storage/nodes/:id/copy', async (request, reply) => {
     const user = authenticateStorageUser(request);
     requireGlobalCapability(user, 'cloud:write');
@@ -1847,6 +3283,10 @@ export async function buildStorageService(opts = {}) {
     const existing = await storageRepo.getNodeByPath(user.tenantId, newVirtualPath);
     if (existing) {
       return reply.code(409).send({ error: 'PATH_ALREADY_EXISTS', message: 'Destino já possui arquivo com este nome.' });
+    }
+
+    if ((srcNode.node_type || srcNode.nodeType) === 'folder') {
+      return copyFolderRecursively({ user, reply, srcNode, targetParent, copyName, newVirtualPath, dstAccess });
     }
 
     const sizeBytes = Number(srcNode.size_bytes ?? 0);
@@ -1898,6 +3338,9 @@ export async function buildStorageService(opts = {}) {
     if (!node || node.is_trashed) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: 'Item não encontrado.' });
     }
+
+    const deletePrecondition = checkNodePreconditions(node, { ifMatch: request.headers['if-match'] });
+    if (deletePrecondition) return preconditionFailed(reply, node, deletePrecondition);
 
     assertNodeNotLockedByAnother(node, user);
 
@@ -1999,7 +3442,7 @@ export async function buildStorageService(opts = {}) {
 
     if (delta < 0) await storageRepo.releaseQuota(user.tenantId, Math.abs(delta));
 
-    await storageRepo.createVersion(user.tenantId, node.id, {
+    await recordVersion(driver, user.tenantId, node.id, {
       storageKey: newVerKey,
       sizeBytes: snapBuf.length,
       sha256Hash: targetVer.sha256_hash,
@@ -2011,6 +3454,7 @@ export async function buildStorageService(opts = {}) {
       sha256Hash: targetVer.sha256_hash,
       currentVersion: newVerNum,
     });
+    await syncSheetSessionFromBinary(user.tenantId, node, snapBuf, user.email);
 
     await recordStorageAudit(user.tenantId, user, {
       action: 'STORAGE_VERSION_RESTORED',
@@ -2126,18 +3570,10 @@ export async function buildStorageService(opts = {}) {
       );
     }
 
-    const restored = await storageRepo.restoreNode(user.tenantId, node.id, {
+    const restored = await restoreTrashedNode(user.tenantId, node, {
       targetParentId: body.targetParentId,
       targetVirtualPath,
     });
-
-    try {
-      const { driver } = await getConfiguredDriverOrThrow(user.tenantId);
-      const trashStorageKey = node.trash_key || `/.nexus_trash/${node.id}_${node.name}`;
-      await driver.rename(trashStorageKey, restored.virtual_path);
-    } catch {
-      /* ignore if driver already kept original key */
-    }
 
     await recordStorageAudit(user.tenantId, user, {
       action: 'STORAGE_TRASH_RESTORED',
@@ -2163,18 +3599,13 @@ export async function buildStorageService(opts = {}) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: 'Item não encontrado na lixeira.' });
     }
 
+    let driver = null;
     try {
-      const { driver } = await getConfiguredDriverOrThrow(user.tenantId);
-      await driver.remove(node.trash_key || `/.nexus_trash/${node.id}_${node.name}`, { recursive: true });
-      await driver.remove(node.storage_key || node.virtual_path, { recursive: true });
+      ({ driver } = await getConfiguredDriverOrThrow(user.tenantId));
     } catch {
-      /* ignore physical cleanup error */
+      driver = null;
     }
-
-    const purgeResult = await storageRepo.purgeNode(user.tenantId, node.id);
-    if (purgeResult?.freedBytes > 0) {
-      await storageRepo.releaseQuota(user.tenantId, purgeResult.freedBytes);
-    }
+    const purgeResult = (await purgeTrashedNodeCompletely(user.tenantId, node, driver)) || { freedBytes: 0 };
 
     await recordStorageAudit(user.tenantId, user, {
       action: 'STORAGE_TRASH_PURGED',
@@ -2195,28 +3626,7 @@ export async function buildStorageService(opts = {}) {
     const body = request.body && typeof request.body === 'object' ? request.body : {};
     const retentionDays = body.retentionDays !== undefined ? Number(body.retentionDays) : 30;
 
-    let sweep;
-    if (retentionDays <= 0) {
-      const trashedList = await storageRepo.listTrash(user.tenantId);
-      let totalFreed = 0;
-      const purgedNodes = [];
-      for (const item of trashedList) {
-        const res = await storageRepo.purgeNode(user.tenantId, item.id);
-        if (res) {
-          totalFreed += Number(res.freedBytes || 0);
-          purgedNodes.push(res.deletedNode);
-        }
-      }
-      if (totalFreed > 0) {
-        await storageRepo.releaseQuota(user.tenantId, totalFreed);
-      }
-      sweep = { purgedCount: purgedNodes.length, purgedNodes, freedBytes: totalFreed };
-    } else {
-      sweep = await storageRepo.purgeExpiredTrash(user.tenantId, retentionDays);
-      if (sweep?.freedBytes > 0) {
-        await storageRepo.releaseQuota(user.tenantId, sweep.freedBytes);
-      }
-    }
+    const sweep = await sweepExpiredTrash(user.tenantId, retentionDays);
 
     await recordStorageAudit(user.tenantId, user, {
       action: 'STORAGE_TRASH_SWEEP',
@@ -2230,6 +3640,164 @@ export async function buildStorageService(opts = {}) {
       ...sweep,
     };
   });
+
+  // ---------------------------------------------------------------------------
+  // 4.1 LIXEIRA PESSOAL: cada pessoa vê e restaura o que ela mesma excluiu.
+  // Excluir para sempre continua só para gestores (não dá para apagar rastros).
+  // ---------------------------------------------------------------------------
+  app.get('/api/v1/storage/my-trash', async (request) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:read');
+    const email = String(user.email || '').toLowerCase();
+    const roots = await listTrashBatchRoots(user.tenantId);
+    const mine = roots.filter((n) => String(n.trashed_by_email || '').toLowerCase() === email);
+    const items = mine.map((n) => ({
+      ...serializeNode(n, 'editor'),
+      purgeAt: n.trashed_at ? new Date(new Date(n.trashed_at).getTime() + 30 * 86_400_000).toISOString() : null,
+    }));
+    return { tenantId: user.tenantId, total: items.length, items, trash: items };
+  });
+
+  app.post('/api/v1/storage/my-trash/:id/restore', async (request, reply) => {
+    const user = authenticateStorageUser(request);
+    requireGlobalCapability(user, 'cloud:write');
+
+    const node = await storageRepo.getNodeById(user.tenantId, request.params.id, { includeTrashed: true });
+    const email = String(user.email || '').toLowerCase();
+    if (!node || !node.is_trashed || String(node.trashed_by_email || '').toLowerCase() !== email) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: 'Item não encontrado na sua lixeira.' });
+    }
+
+    // Volta para a pasta de origem, se ela ainda existe e a pessoa pode escrever nela
+    const originalParentId = node.original_parent_id ?? node.originalParentId ?? node.parent_id ?? null;
+    let parentNode = null;
+    if (originalParentId) {
+      parentNode = await storageRepo.getNodeById(user.tenantId, originalParentId);
+      if (!parentNode || parentNode.is_trashed) {
+        return reply.code(409).send({
+          error: 'ORIGINAL_FOLDER_GONE',
+          message: 'A pasta de origem também foi excluída. Restaure a pasta primeiro ou peça a um gestor.',
+        });
+      }
+    }
+    const parentAccess = await resolveEffectiveNodeAccess(user.tenantId, user, parentNode);
+    if (!canAccessLevelPerform(parentAccess, 'create', { user, node: parentNode })) {
+      return reply.code(403).send({
+        error: 'FORBIDDEN',
+        message: 'Você não tem mais permissão de escrita na pasta de origem. Peça a um gestor para restaurar.',
+      });
+    }
+
+    const restored = await restoreTrashedNode(user.tenantId, node, {});
+    await recordStorageAudit(user.tenantId, user, {
+      action: 'STORAGE_TRASH_RESTORED',
+      resourceType: 'storage_node',
+      resourceId: node.id,
+      payload: { virtualPath: restored.virtual_path, selfService: true },
+    });
+    const serialized = serializeNode(restored, parentAccess);
+    return { ok: true, node: serialized, ...serialized };
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4.2 MANUTENÇÃO AUTOMÁTICA: lixeira de 30 dias e bloqueios de sessões de
+  // edição no PC que expiraram sem serem encerradas.
+  // ---------------------------------------------------------------------------
+  async function releaseExpiredDesktopLocks() {
+    const expired = await storageRepo.listExpiredOpenDesktopSessions({ limit: 500 });
+    let released = 0;
+    for (const s of expired) {
+      try {
+        const node = await storageRepo.getNodeById(s.tenant_id, s.node_id, { includeTrashed: true });
+        const lockedBy = String(node?.locked_by_email || '').toLowerCase();
+        const stillEditing = await storageRepo.hasActiveDesktopSession(s.tenant_id, s.node_id, s.user_email);
+        if (node && !node.is_trashed && !stillEditing && lockedBy && lockedBy === String(s.user_email).toLowerCase()) {
+          await storageRepo.unlockNode(s.tenant_id, node.id, s.user_email, { force: true });
+          released += 1;
+        }
+        await storageRepo.updateDesktopEditSession(s.id, { status: 'closed', closedAt: new Date().toISOString() });
+        await recordStorageAudit(
+          s.tenant_id,
+          { email: s.user_email, role: s.user_role, name: s.user_name },
+          {
+            action: 'STORAGE_DESKTOP_SESSION_EXPIRED',
+            resourceType: 'storage_node',
+            resourceId: s.node_id,
+            payload: { sessionId: s.id, unlocked: Boolean(node && !stillEditing) },
+          },
+        ).catch(() => {});
+      } catch {
+        /* segue para a próxima sessão */
+      }
+    }
+    return { expiredSessions: expired.length, released };
+  }
+
+  async function runStorageMaintenance({ retentionDays = 30 } = {}) {
+    const locks = await releaseExpiredDesktopLocks().catch(() => ({ expiredSessions: 0, released: 0 }));
+    await uploadSessions.sweepExpired().catch(() => {});
+    const tenants = await storageRepo.listConnectedTenantIds().catch(() => []);
+    const trash = [];
+    for (const tenantId of tenants) {
+      try {
+        await storageRepo.pruneChanges(tenantId, { olderThanDays: 90 }).catch(() => {});
+        const sweep = await sweepExpiredTrash(tenantId, retentionDays);
+        if (sweep.purgedCount > 0) {
+          await recordStorageAudit(
+            tenantId,
+            { email: 'manutencao@nexus.local', role: 'system' },
+            {
+              action: 'STORAGE_TRASH_AUTO_SWEEP',
+              resourceType: 'storage_node',
+              resourceId: 'trash',
+              payload: { retentionDays, purgedCount: sweep.purgedCount, freedBytes: sweep.freedBytes },
+            },
+          ).catch(() => {});
+        }
+        trash.push({ tenantId, purgedCount: sweep.purgedCount, freedBytes: sweep.freedBytes });
+      } catch {
+        /* empresa com VPS fora do ar: tenta de novo na próxima rodada */
+      }
+    }
+    return { locks, trash };
+  }
+
+  app.post('/internal/storage/maintenance', async (request, reply) => {
+    const rawBody = JSON.stringify(request.body || {});
+    if (!verifyInternalEvent(request.headers, rawBody)) {
+      return reply.code(401).send({ error: 'INTERNAL_AUTH_FAILED', message: 'Assinatura M2M inválida.' });
+    }
+    const retentionDays = Number(request.body?.retentionDays ?? 30);
+    return { ok: true, ...(await runStorageMaintenance({ retentionDays })) };
+  });
+
+  const maintenanceEnabled = opts.maintenance !== false && process.env.NEXUS_STORAGE_MAINTENANCE !== 'off';
+  if (maintenanceEnabled) {
+    const intervalMs = Math.max(
+      60_000,
+      Number(process.env.NEXUS_STORAGE_MAINTENANCE_MS) || 60 * 60 * 1000,
+    );
+    let running = false;
+    const tick = async () => {
+      if (running) return;
+      running = true;
+      try {
+        await runStorageMaintenance();
+      } catch {
+        /* próxima rodada */
+      } finally {
+        running = false;
+      }
+    };
+    const firstRun = setTimeout(tick, 90_000);
+    firstRun.unref?.();
+    const timer = setInterval(tick, intervalMs);
+    timer.unref?.();
+    app.addHook('onClose', async () => {
+      clearTimeout(firstRun);
+      clearInterval(timer);
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // 5. MATRIZ ACL GRANULAR (5 NÍVEIS) + HERANÇA VISÍVEL
@@ -2291,7 +3859,7 @@ export async function buildStorageService(opts = {}) {
       return {
         scopeType: 'personal_folder',
         title: `Pasta Pessoal de ${ownerEmail}`,
-        summary: `Somente ${ownerEmail} e administradores têm acesso a esta pasta por padrão.`,
+        summary: `Somente ${ownerEmail}, administradores e gestores têm acesso a esta pasta por padrão.`,
         collaboratorDefault: 'none',
         ownerEmail,
       };
@@ -2495,10 +4063,32 @@ export async function buildStorageService(opts = {}) {
         message: 'nodeId e expiresInMinutes (> 0) são obrigatórios.',
       });
     }
+    if (expiresInMinutes > MAX_SHARE_LINK_MINUTES) {
+      return reply.code(400).send({
+        error: 'INVALID_LINK_PARAMS',
+        message: 'Links públicos podem durar no máximo 30 dias.',
+      });
+    }
 
     const node = await storageRepo.getNodeById(user.tenantId, nodeId);
     if (!node || node.is_trashed) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: 'Arquivo não encontrado.' });
+    }
+    if ((node.node_type || node.nodeType) === 'folder') {
+      return reply.code(400).send({
+        error: 'LINK_FOLDER_UNSUPPORTED',
+        message: 'Links públicos são para arquivos. Para enviar uma pasta, baixe-a em ZIP.',
+      });
+    }
+
+    // Um link público entrega o arquivo a quem não tem conta: só quem pode
+    // baixar o arquivo pode publicá-lo (visualização online não basta).
+    const linkAccess = await resolveEffectiveNodeAccess(user.tenantId, user, node);
+    if (!canAccessLevelPerform(linkAccess, 'download', { user, node })) {
+      return reply.code(403).send({
+        error: 'FORBIDDEN',
+        message: 'Você não tem permissão de download neste arquivo, então não pode criar um link público para ele.',
+      });
     }
 
     const rawToken = `nxl_${crypto.randomBytes(24).toString('hex')}`;
@@ -2561,7 +4151,14 @@ export async function buildStorageService(opts = {}) {
     ]);
     const nodesMap = new Map(allNodes.map((n) => [n.id, n]));
     const nowMs = Date.now();
-    const sanitized = links.map((l) => {
+    // Gestores veem todos os links da empresa; os demais, só os que criaram
+    // (a lista expõe nome e caminho de arquivos que eles podem não enxergar).
+    const seesAllLinks = canPerformGlobalCapability(user, 'cloud:acl');
+    const actorEmail = String(user.email || '').toLowerCase();
+    const visibleLinks = seesAllLinks
+      ? links
+      : links.filter((l) => String(l.created_by_email || '').toLowerCase() === actorEmail);
+    const sanitized = visibleLinks.map((l) => {
       const targetNode = nodesMap.get(l.node_id);
       const expMs = new Date(l.expires_at).getTime();
       const isRevoked = Boolean(l.revoked_at);
@@ -2600,6 +4197,19 @@ export async function buildStorageService(opts = {}) {
     }
 
     const purge = String(request.query?.purge || '').toLowerCase() === 'true';
+    if (!canPerformGlobalCapability(user, 'cloud:acl')) {
+      const tenantLinks = await storageRepo.listTempLinks(user.tenantId, {});
+      const target = tenantLinks.find((l) => String(l.id) === String(request.params.id));
+      if (!target) {
+        return reply.code(404).send({ error: 'LINK_NOT_FOUND', message: 'Link temporário não encontrado.' });
+      }
+      if (String(target.created_by_email || '').toLowerCase() !== String(user.email || '').toLowerCase()) {
+        return reply.code(403).send({
+          error: 'FORBIDDEN',
+          message: 'Só quem criou o link (ou um gestor) pode revogá-lo.',
+        });
+      }
+    }
     const result = purge
       ? await storageRepo.deleteTempLink(user.tenantId, request.params.id)
       : await storageRepo.revokeTempLink(user.tenantId, request.params.id);
@@ -2638,18 +4248,49 @@ export async function buildStorageService(opts = {}) {
       return reply.code(410).send({ error: 'LINK_EXPIRED', message: 'Este link temporário expirou.' });
     }
 
+    const body = request.body && typeof request.body === 'object' ? request.body : {};
+    const wantsHtml = wantsHtmlResponse(request);
     if (link.password_hash) {
-      const providedPass =
-        request.body?.password || request.query?.password || request.headers['x-share-password'] || '';
-      if (!providedPass || !verifyPassword(String(providedPass), link.password_hash)) {
+      const clientKey = clientKeyFromRequest(request);
+      if (shareAttemptLimiter.isBlocked(link.id, clientKey)) {
+        if (wantsHtml) {
+          reply.code(429).header('content-security-policy', SHARE_PAGE_CSP).type('text/html; charset=utf-8');
+          return reply.send(
+            renderSharePasswordPage({
+              errorMessage: 'Muitas tentativas erradas. Aguarde 15 minutos e tente de novo.',
+              allowDownload: Boolean(link.allow_download),
+            }),
+          );
+        }
+        return reply.code(429).send({
+          error: 'TOO_MANY_ATTEMPTS',
+          message: 'Muitas tentativas de senha erradas. Aguarde 15 minutos e tente de novo.',
+        });
+      }
+      // A senha vem só no corpo (formulário/JSON) ou em cabeçalho, nunca na URL
+      const providedPass = body.password || request.headers['x-share-password'] || '';
+      const passwordOk = Boolean(providedPass) && verifyPassword(String(providedPass), link.password_hash);
+      if (!passwordOk) {
+        if (providedPass) shareAttemptLimiter.recordFailure(link.id, clientKey);
+        if (wantsHtml) {
+          reply.code(401).header('content-security-policy', SHARE_PAGE_CSP).type('text/html; charset=utf-8');
+          return reply.send(
+            renderSharePasswordPage({
+              errorMessage: providedPass ? 'Senha incorreta.' : '',
+              allowDownload: Boolean(link.allow_download),
+            }),
+          );
+        }
         return reply.code(401).send({
           error: 'PASSWORD_REQUIRED',
           message: 'Senha obrigatória ou inválida para acessar este link compartilhado.',
         });
       }
+      shareAttemptLimiter.recordSuccess(link.id, clientKey);
     }
 
-    const wantsDownload = String(request.query?.download || '') === '1' || request.query?.download === 'true';
+    const downloadFlag = String(request.query?.download ?? body.download ?? '').toLowerCase();
+    const wantsDownload = downloadFlag === '1' || downloadFlag === 'true';
     if (wantsDownload && !link.allow_download) {
       return reply.code(403).send({
         error: 'DOWNLOAD_DISABLED',
@@ -2679,10 +4320,24 @@ export async function buildStorageService(opts = {}) {
     );
 
     const dispType = wantsDownload && link.allow_download ? 'attachment' : 'inline';
+    const storedMime = node.mime_type || inferMimeType(node.name);
+    let contentType = storedMime;
+    // HTML/SVG/XML/JS nunca são renderizados como página no domínio da API:
+    // na visualização viram texto puro num sandbox; no download, binário.
+    if (isPotentiallyActiveContent(node.name, storedMime)) {
+      if (dispType === 'inline') {
+        contentType = 'text/plain; charset=utf-8';
+        reply.header('content-security-policy', "sandbox; default-src 'none'");
+      } else {
+        contentType = 'application/octet-stream';
+      }
+    }
     reply.code(200);
-    reply.header('content-type', node.mime_type || 'application/octet-stream');
-    reply.header('content-disposition', `${dispType}; filename="${encodeURIComponent(node.name)}"`);
+    reply.header('content-type', contentType);
+    reply.header('content-disposition', buildContentDisposition(node.name, dispType));
     reply.header('x-content-type-options', 'nosniff');
+    reply.header('cache-control', 'private, no-store');
+    reply.header('referrer-policy', 'no-referrer');
     return reply.send(readRes.buffer);
   }
 
@@ -2882,6 +4537,7 @@ export async function buildStorageService(opts = {}) {
 
   app.post('/api/v1/storage/desktop-sessions/:token/upload', async (request, reply) => {
     const { session, node } = await resolveDesktopSessionOrThrow(request.params.token);
+    request.storageTenantId = session.tenant_id;
     assertNodeNotLockedByAnother(node, { email: session.user_email });
 
     let fileBuffer = null;
@@ -2903,7 +4559,7 @@ export async function buildStorageService(opts = {}) {
     if (fileBuffer.length > 100 * 1024 * 1024) {
       return reply.code(413).send({ error: 'FILE_TOO_LARGE', message: 'O arquivo excede o limite de 100 MB.' });
     }
-    assertAllowedFileType(node.name, node.mime_type || inferMimeType(node.name));
+    assertAllowedFileType(node.name, node.mime_type || inferMimeType(node.name), fileBuffer);
 
     const sha256Hash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
     const nowIso = new Date().toISOString();
@@ -2954,7 +4610,7 @@ export async function buildStorageService(opts = {}) {
       /* ignore snapshot failure */
     }
 
-    await storageRepo.createVersion(session.tenant_id, node.id, {
+    await recordVersion(driver, session.tenant_id, node.id, {
       storageKey: versionKey,
       sizeBytes: fileBuffer.length,
       sha256Hash,
@@ -2968,6 +4624,10 @@ export async function buildStorageService(opts = {}) {
       currentVersion: nextVersion,
       updatedByEmail: session.user_email,
     });
+
+    // Planilha editada no Excel: atualiza também a cópia usada pelo editor web,
+    // senão o Nexus Sheets mostraria a versão antiga e a sobrescreveria.
+    await syncSheetSessionFromBinary(session.tenant_id, node, fileBuffer, session.user_email);
 
     // Mantém lock e renova expiração da sessão por mais 4h
     await storageRepo.lockNode(session.tenant_id, node.id, session.user_email);
@@ -3023,7 +4683,8 @@ export async function buildStorageService(opts = {}) {
     const { session, node } = await resolveDesktopSessionOrThrow(request.params.token);
     const nextExpiry = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
     await storageRepo.updateDesktopEditSession(session.id, { expiresAt: nextExpiry });
-    if (!node.locked_by_email || String(node.locked_by_email).toLowerCase() === String(session.user_email).toLowerCase()) {
+    // Só reaplica o bloqueio se ele caiu (evita gravar no registro de mudanças a cada heartbeat)
+    if (!node.locked_by_email) {
       await storageRepo.lockNode(session.tenant_id, node.id, session.user_email);
     }
     return { ok: true, status: session.status, expiresAt: nextExpiry };
@@ -3157,7 +4818,7 @@ export async function buildStorageService(opts = {}) {
     } catch {
       /* ignore */
     }
-    await storageRepo.createVersion(user.tenantId, createdNode.id, {
+    await recordVersion(driver, user.tenantId, createdNode.id, {
       storageKey: v1Key,
       sizeBytes: binaryBuf.length,
       sha256Hash,
@@ -3284,7 +4945,7 @@ export async function buildStorageService(opts = {}) {
 
     if (delta < 0) await storageRepo.releaseQuota(tenantId, Math.abs(delta));
 
-    await storageRepo.createVersion(tenantId, node.id, {
+    await recordVersion(driver, tenantId, node.id, {
       storageKey: verKey,
       sizeBytes: binaryBuf.length,
       sha256Hash,
@@ -3480,6 +5141,7 @@ export async function buildStorageService(opts = {}) {
     }
 
     const { tenantId, actor, folderSegments = [], files = [] } = request.body || {};
+    request.storageTenantId = tenantId;
     if (!tenantId || !actor) {
       return reply.code(400).send({ error: 'INVALID_ARCHIVE_PAYLOAD', message: 'tenantId e actor obrigatórios.' });
     }
@@ -3541,7 +5203,7 @@ export async function buildStorageService(opts = {}) {
         await driver.writeFile(fileVirtualPath, buf);
         await driver.writeFile(verKey, buf);
         if (delta < 0) await storageRepo.releaseQuota(tenantId, Math.abs(delta));
-        await storageRepo.createVersion(tenantId, existing.id, {
+        await recordVersion(driver, tenantId, existing.id, {
           storageKey: verKey,
           sizeBytes: buf.length,
           sha256Hash,
@@ -3581,7 +5243,7 @@ export async function buildStorageService(opts = {}) {
         } catch {
           /* ignore */
         }
-        await storageRepo.createVersion(tenantId, created.id, {
+        await recordVersion(driver, tenantId, created.id, {
           storageKey: v1Key,
           sizeBytes: buf.length,
           sha256Hash,
@@ -3610,9 +5272,36 @@ export async function buildStorageService(opts = {}) {
     }
 
     const { tenantId, fileId, user, tabs, cellHistoryEntries = [] } = request.body || {};
+    request.storageTenantId = tenantId;
     const node = await storageRepo.getNodeById(tenantId, fileId);
     if (!node || node.is_trashed) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: 'Planilha não encontrada.' });
+    }
+
+    // Arquivo em edição no PC (check-out): a edição web não pode sobrescrever
+    const lockedBy = node.locked_by_email || node.lockedByEmail || null;
+    if (lockedBy && String(lockedBy).toLowerCase() !== String(user?.email || '').toLowerCase()) {
+      return reply.code(423).send({
+        error: 'NODE_LOCKED',
+        message: `Planilha bloqueada para edição por ${lockedBy}.`,
+        lockedByEmail: lockedBy,
+      });
+    }
+
+    // A sala do editor web parte de uma revisão; se a planilha mudou por
+    // outro caminho (Excel no PC, upload, restauração, "Salvar"), a sala está
+    // desatualizada e deve recarregar em vez de apagar a mudança.
+    const baseRev = Number(request.body?.rev);
+    if (Number.isFinite(baseRev) && baseRev > 0) {
+      const currentSession = await storageRepo.getSheetSession(tenantId, node.id);
+      const currentRev = Number(currentSession?.rev ?? currentSession?.revision ?? 0);
+      if (currentSession && currentRev > baseRev) {
+        return reply.code(409).send({
+          error: 'SHEET_REV_CONFLICT',
+          message: 'A planilha foi alterada por outro caminho; recarregue antes de salvar.',
+          currentRev,
+        });
+      }
     }
 
     // Record explicit per-actor history entries if supplied by WS hub
@@ -3656,7 +5345,7 @@ export async function buildStorageService(opts = {}) {
 
     if (delta < 0) await storageRepo.releaseQuota(tenantId, Math.abs(delta));
 
-    await storageRepo.createVersion(tenantId, node.id, {
+    await recordVersion(driver, tenantId, node.id, {
       storageKey: verKey,
       sizeBytes: binaryBuf.length,
       sha256Hash,

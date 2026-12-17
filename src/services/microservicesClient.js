@@ -449,6 +449,19 @@ export const microservicesApi = {
     gatewayRequest(`/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/download`),
   previewStorageFile: (nodeId) =>
     gatewayRequest(`/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/preview`),
+  prepareStorageDownload: ({ nodeIds = [], archiveName, forceZip = false } = {}) =>
+    gatewayRequest('/api/v1/storage/downloads', {
+      method: 'POST',
+      body: {
+        nodeIds,
+        ...(archiveName ? { archiveName } : {}),
+        forceZip: Boolean(forceZip),
+        tzOffsetMinutes: new Date().getTimezoneOffset(),
+      },
+    }),
+  getStorageDownloadStatus: (ticketId) =>
+    gatewayRequest(`/api/v1/storage/downloads/${encodeURIComponent(ticketId)}`),
+  buildStorageDownloadUrl: (downloadPath) => `${getGatewayBaseUrl()}${downloadPath}`,
   downloadStorageZip: (nodeIds = []) =>
     gatewayRequest('/api/v1/storage/nodes/download-zip', {
       method: 'POST',
@@ -502,6 +515,13 @@ export const microservicesApi = {
       body: {},
     }),
   listStorageTrash: () => gatewayRequest('/api/v1/storage/trash'),
+  // Lixeira pessoal: o que a própria pessoa excluiu (qualquer perfil)
+  listMyStorageTrash: () => gatewayRequest('/api/v1/storage/my-trash'),
+  restoreMyStorageTrash: (nodeId) =>
+    gatewayRequest(`/api/v1/storage/my-trash/${encodeURIComponent(nodeId)}/restore`, {
+      method: 'POST',
+      body: {},
+    }),
   restoreStorageTrash: (nodeId, payload = {}) =>
     gatewayRequest(`/api/v1/storage/trash/${encodeURIComponent(nodeId)}/restore`, {
       method: 'POST',

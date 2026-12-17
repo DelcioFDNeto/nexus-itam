@@ -58,7 +58,8 @@ function canCollaboratorReceiveEvent(peerEmail, envelope) {
     }
     return true;
   }
-  if (eventName === 'storage.node.synced') {
+  if (eventName === 'storage.node.synced' || eventName === 'storage.changes') {
+    // storage.changes leva só o cursor (sem nomes): o cliente consulta o delta
     return true;
   }
 
@@ -195,17 +196,32 @@ export async function buildNexusDeskService(opts = {}) {
         });
         return;
       }
+      // A planilha mudou por outro caminho (Excel no PC, upload, restauração)
+      // ou está em check-out: recarrega a sala em vez de sobrescrever.
+      if (res.status === 409 || res.status === 423) {
+        const info = await res.json().catch(() => ({}));
+        await reloadSheetRoomFromStore(room, res.status === 423 ? 'locked' : 'conflict', info);
+        return;
+      }
     } catch {
       /* fallback below */
     }
 
-    // Direct storageRepo fallback if HTTP call failed
+    // Fallback direto no banco se o storage não respondeu: nunca sobrescreve
+    // uma revisão mais nova nem um arquivo em check-out por outra pessoa.
     try {
+      const node = await storageRepo.getNodeById(room.tenantId, room.fileId);
+      const lockedBy = node?.locked_by_email || null;
+      if (!node || (lockedBy && String(lockedBy).toLowerCase() !== String(actor.email || '').toLowerCase())) {
+        await reloadSheetRoomFromStore(room, 'locked', { lockedByEmail: lockedBy });
+        return;
+      }
       const savedSession = await storageRepo.upsertSheetSession(room.tenantId, room.fileId, {
         workbookJson: { sheets: room.tabs, tabs: room.tabs },
         lastSavedByEmail: actor.email,
-        force: true,
+        expectedRev: room.rev,
       });
+      room.rev = Number(savedSession?.rev ?? room.rev);
       if (pendingHistory.length > 0) {
         await storageRepo.appendSheetCellHistory(
           room.tenantId,
@@ -228,8 +244,38 @@ export async function buildNexusDeskService(opts = {}) {
         rev: room.rev,
         savedAt: savedSession.updated_at || new Date().toISOString(),
       });
+    } catch (err) {
+      if (err?.code === 'SHEET_REV_CONFLICT' || Number(err?.statusCode) === 409) {
+        await reloadSheetRoomFromStore(room, 'conflict', {});
+      }
+    }
+  }
+
+  // Recarrega a sala com o conteúdo gravado e avisa os participantes. As
+  // edições ainda não salvas da sala (feitas sobre dados antigos) são
+  // descartadas: o arquivo gravado por outro caminho prevalece.
+  async function reloadSheetRoomFromStore(room, reason, info = {}) {
+    try {
+      const dbSession = await storageRepo.getSheetSession(room.tenantId, room.fileId);
+      if (dbSession) {
+        room.tabs = normalizeWorkbookTabs(dbSession.workbook_json?.sheets || dbSession.workbook_json?.tabs || []);
+        room.rev = Number(dbSession.rev ?? dbSession.revision ?? room.rev);
+      }
+      room.dirty = false;
+      room.pendingHistory = [];
+      broadcastToSheetRoom(room, 'sheet.snapshot', {
+        fileId: room.fileId,
+        rev: room.rev,
+        tabs: room.tabs,
+        reason,
+        lockedByEmail: info.lockedByEmail || null,
+        message:
+          reason === 'locked'
+            ? `A planilha está sendo editada no computador por ${info.lockedByEmail || 'outro usuário'}. Suas últimas alterações não foram salvas.`
+            : 'A planilha foi alterada em outro lugar (Excel no PC ou upload). O conteúdo foi recarregado.',
+      });
     } catch {
-      /* ignore */
+      /* sala segue como está; próxima edição tenta de novo */
     }
   }
 
@@ -390,6 +436,10 @@ export async function buildNexusDeskService(opts = {}) {
         if (isScreenEvent && (!peer.watchDeviceKey || peer.watchDeviceKey !== eventDeviceKey)) {
           continue;
         }
+      }
+
+      if (peer.scope === 'cloud-sync' && eventName !== 'storage.changes') {
+        continue;
       }
 
       if (
@@ -813,6 +863,8 @@ export async function buildNexusDeskService(opts = {}) {
           watchDeviceKey: RELAY_DEVICE_KEY_RE.test(queryDeviceKey) ? queryDeviceKey : null,
           connectedAt: new Date().toISOString(),
           sheetAccessMap: new Map(),
+          // Token de computador (cliente de sync): só recebe avisos do cofre
+          scope: claims.scope || null,
         };
       }
     } catch (err) {
@@ -843,6 +895,8 @@ export async function buildNexusDeskService(opts = {}) {
     );
 
     socket.on('message', async (rawBuffer) => {
+      // Cliente de sync só escuta; não envia comandos (chat, planilha, controle remoto)
+      if (session.scope === 'cloud-sync') return;
       try {
         const msg = JSON.parse(String(rawBuffer));
         const action = msg?.action || msg?.type;

@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
+import tls from 'node:tls';
 import { normalizeVirtualVaultPath } from '../../../shared/security.js';
 
 const KEEP_ALIVE_HTTP_AGENT = new http.Agent({
@@ -26,6 +27,51 @@ const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({
   timeout: 65_000,
 });
 
+export function normalizeTlsFingerprint(fp) {
+  return String(fp || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+}
+
+// HTTPS com certificado autoassinado do Storage Node: a confiança vem da
+// impressão digital SHA-256 registrada na conexão (pinning), conferida antes
+// de o socket ser liberado para enviar qualquer requisição.
+export function createPinnedHttpsAgent({ getPinnedFingerprint, onObservedFingerprint } = {}) {
+  const agent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 60_000,
+    maxSockets: 64,
+    maxFreeSockets: 16,
+    scheduling: 'lifo',
+    timeout: 65_000,
+  });
+  agent.createConnection = (options, callback) => {
+    let settled = false;
+    const finish = (err, socket) => {
+      if (settled) return;
+      settled = true;
+      callback(err, socket);
+    };
+    const socket = tls.connect({ ...options, rejectUnauthorized: false });
+    socket.once('secureConnect', () => {
+      const observed = socket.getPeerCertificate()?.fingerprint256 || '';
+      onObservedFingerprint?.(observed);
+      const pinned = getPinnedFingerprint?.();
+      if (pinned && normalizeTlsFingerprint(observed) !== normalizeTlsFingerprint(pinned)) {
+        const err = new Error(
+          'A impressão digital TLS do Nexus Storage Node não confere com a registrada (certificado trocado ou possível interceptação).',
+        );
+        err.code = 'TLS_PIN_MISMATCH';
+        socket.destroy(err);
+        finish(err);
+        return;
+      }
+      finish(null, socket);
+    });
+    socket.once('error', (err) => finish(err));
+    return undefined;
+  };
+  return agent;
+}
+
 function createHeaderAccessor(rawHeaders = {}) {
   return {
     get(name) {
@@ -37,11 +83,11 @@ function createHeaderAccessor(rawHeaders = {}) {
   };
 }
 
-function sendKeepAliveHttpRequest(urlStr, { method = 'GET', headers = {}, bodyBuffer = null, timeoutMs = 8000 } = {}) {
+function sendKeepAliveHttpRequest(urlStr, { method = 'GET', headers = {}, bodyBuffer = null, timeoutMs = 8000, agent: agentOverride = null } = {}) {
   const parsed = new URL(urlStr);
   const isHttps = parsed.protocol === 'https:';
   const transport = isHttps ? https : http;
-  const agent = isHttps ? KEEP_ALIVE_HTTPS_AGENT : KEEP_ALIVE_HTTP_AGENT;
+  const agent = agentOverride || (isHttps ? KEEP_ALIVE_HTTPS_AGENT : KEEP_ALIVE_HTTP_AGENT);
   const upperMethod = String(method || 'GET').toUpperCase();
   const hasPayload = !['GET', 'HEAD'].includes(upperMethod) && bodyBuffer && bodyBuffer.length > 0;
 
@@ -114,6 +160,84 @@ function sendKeepAliveHttpRequest(urlStr, { method = 'GET', headers = {}, bodyBu
   });
 }
 
+// GET em streaming: resolve assim que chegam os cabeçalhos e entrega o corpo
+// como stream. O timeout é de inatividade (sem bytes por idleTimeoutMs), não
+// de duração total, para arquivos grandes em links lentos.
+function openKeepAliveStream(urlStr, { headers = {}, headerTimeoutMs = 15_000, idleTimeoutMs = 60_000, agent: agentOverride = null } = {}) {
+  const parsed = new URL(urlStr);
+  const isHttps = parsed.protocol === 'https:';
+  const transport = isHttps ? https : http;
+  const agent = agentOverride || (isHttps ? KEEP_ALIVE_HTTPS_AGENT : KEEP_ALIVE_HTTP_AGENT);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'GET',
+        headers: { Connection: 'keep-alive', ...headers },
+        agent,
+      },
+      (res) => {
+        if (settled) {
+          res.resume();
+          return;
+        }
+        settled = true;
+        const status = res.statusCode || 500;
+        if (status !== 200) {
+          const chunks = [];
+          let total = 0;
+          res.on('data', (c) => {
+            if (total < 64 * 1024) chunks.push(c);
+            total += c.length;
+          });
+          res.on('end', () => {
+            let data = null;
+            try {
+              data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            } catch {
+              data = null;
+            }
+            const err = new Error(data?.message || `Falha na leitura remota (${status})`);
+            err.code = data?.error || 'READ_FAILED';
+            err.statusCode = status === 404 ? 404 : status >= 500 ? 502 : status;
+            reject(err);
+          });
+          res.on('error', reject);
+          return;
+        }
+        req.setTimeout(idleTimeoutMs, () => {
+          const idleErr = new Error(`Storage Node sem resposta por ${idleTimeoutMs} ms durante a leitura.`);
+          idleErr.code = 'ETIMEDOUT';
+          req.destroy(idleErr);
+          res.destroy(idleErr);
+        });
+        resolve({ res, reusedSocket: Boolean(req.reusedSocket) });
+      },
+    );
+    req.setNoDelay(true);
+    req.setTimeout(headerTimeoutMs, () => {
+      if (settled) return;
+      settled = true;
+      const timeoutErr = new Error(`Timeout após ${headerTimeoutMs}ms`);
+      timeoutErr.code = 'ETIMEDOUT';
+      req.destroy(timeoutErr);
+      reject(timeoutErr);
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      err.reusedSocket = Boolean(req.reusedSocket);
+      reject(err);
+    });
+    req.end();
+  });
+}
+
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf || Buffer.alloc(0)).digest('hex');
 }
@@ -145,6 +269,18 @@ export function createAgentNodeDriver(connection, credentials = {}) {
       ? `http://${rawEndpoint}`
       : rawEndpoint;
   const hmacToken = String(credentials.hmacToken || credentials.token || '');
+  const pinnedFingerprint = String(credentials.tlsFingerprint || '').trim();
+  let observedTlsFingerprint = null;
+  let streamingWriteSupport = null;
+  const isTlsEndpoint = /^https:\/\//i.test(baseUrl);
+  const tlsAgent = isTlsEndpoint
+    ? createPinnedHttpsAgent({
+        getPinnedFingerprint: () => pinnedFingerprint,
+        onObservedFingerprint: (fp) => {
+          observedTlsFingerprint = fp || observedTlsFingerprint;
+        },
+      })
+    : null;
 
   function resolveRemotePath(virtualPath) {
     const vPath = normalizeVirtualVaultPath(virtualPath || '/');
@@ -191,6 +327,7 @@ export function createAgentNodeDriver(connection, credentials = {}) {
           headers: reqHeaders,
           bodyBuffer: rawBody,
           timeoutMs,
+          agent: tlsAgent,
         });
       } catch (firstErr) {
         if (firstErr?.reusedSocket && ['ECONNRESET', 'EPIPE', 'ECONNABORTED'].includes(firstErr?.code)) {
@@ -205,6 +342,7 @@ export function createAgentNodeDriver(connection, credentials = {}) {
             headers: { ...reqHeaders, ...freshAuth },
             bodyBuffer: rawBody,
             timeoutMs,
+            agent: tlsAgent,
           });
         } else {
           throw firstErr;
@@ -344,12 +482,15 @@ export function createAgentNodeDriver(connection, credentials = {}) {
           freeBytes: diskTelemetry.freeBytes,
           totalBytes: diskTelemetry.totalBytes,
           usedBytes: diskTelemetry.usedBytes,
+          tlsFingerprint: observedTlsFingerprint,
           transportDetails: {
             keepAlive: true,
             reusedSocket,
             coldLatencyMs: coldLatencyMs ?? rttMs ?? 0,
             diskScanMs: diskTelemetry.diskScanMs,
             storageNodeOutdated: Boolean(diskTelemetry.storageNodeOutdated),
+            encrypted: isTlsEndpoint,
+            tlsPinned: Boolean(pinnedFingerprint),
           },
         };
       } catch (err) {
@@ -358,6 +499,7 @@ export function createAgentNodeDriver(connection, credentials = {}) {
           status: 'error',
           latencyMs: Date.now() - coldStart,
           error: err.message || 'Falha ao conectar ao Nexus Storage Node.',
+          tlsFingerprint: observedTlsFingerprint,
         };
       }
     },
@@ -457,6 +599,119 @@ export function createAgentNodeDriver(connection, credentials = {}) {
         contentRange: res.headers.get('content-range') || null,
         acceptRanges: res.headers.get('accept-ranges') || 'bytes',
       };
+    },
+
+    // Storage Node antigo não tem /files/stream: a plataforma cai para a
+    // gravação em buffer (até 100 MB) e pede atualização acima disso.
+    async supportsStreamingWrite() {
+      if (streamingWriteSupport !== null) return streamingWriteSupport;
+      try {
+        const res = await signedRequest('GET', '/health', { timeoutMs: 6000 });
+        streamingWriteSupport = Boolean(res.ok && Array.isArray(res.data?.capabilities) && res.data.capabilities.includes('stream-write'));
+      } catch {
+        streamingWriteSupport = false;
+      }
+      return streamingWriteSupport;
+    },
+
+    async writeStream(virtualPath, openSource, { size, sha256 } = {}) {
+      if (!(await this.supportsStreamingWrite())) {
+        const err = new Error('Este Nexus Storage Node não aceita envio em streaming.');
+        err.code = 'STREAM_WRITE_UNSUPPORTED';
+        err.statusCode = 501;
+        throw err;
+      }
+      const rPath = resolveRemotePath(virtualPath);
+      const q = `/files/stream?path=${encodeURIComponent(rPath)}`;
+      const ts = String(Date.now());
+      const canonical = `${ts}.PUT.${q}.${String(sha256).toLowerCase()}`;
+      const sig = crypto.createHmac('sha256', hmacToken).update(canonical, 'utf8').digest('hex');
+      const parsed = new URL(`${baseUrl}${q}`);
+      const isHttps = parsed.protocol === 'https:';
+      const transport = isHttps ? https : http;
+      const agent = tlsAgent || (isHttps ? KEEP_ALIVE_HTTPS_AGENT : KEEP_ALIVE_HTTP_AGENT);
+
+      const result = await new Promise((resolve, reject) => {
+        let settled = false;
+        const done = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          fn(value);
+        };
+        const req = transport.request(
+          {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname,
+            port: parsed.port || (isHttps ? 443 : 80),
+            path: `${parsed.pathname}${parsed.search}`,
+            method: 'PUT',
+            agent,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'content-length': String(size),
+              'x-nexus-content-sha256': String(sha256).toLowerCase(),
+              'x-nexus-ts': ts,
+              'x-nexus-sig': sig,
+            },
+          },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+              let data = null;
+              try {
+                data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              } catch {
+                data = null;
+              }
+              done(resolve, { status: res.statusCode || 500, data });
+            });
+            res.on('error', (e) => done(reject, e));
+          },
+        );
+        req.setTimeout(120_000, () => req.destroy(new Error('Storage Node sem resposta por 2 min durante o envio.')));
+        req.on('error', (e) => done(reject, e));
+        const source = openSource();
+        source.on('error', (e) => {
+          req.destroy(e);
+          done(reject, e);
+        });
+        source.pipe(req);
+      });
+
+      if (result.status >= 200 && result.status < 300) return result.data || { ok: true };
+      const err = new Error(result.data?.message || `Falha no envio em streaming (${result.status})`);
+      err.code = result.data?.error || (result.status === 413 ? 'QUOTA_EXCEEDED' : 'WRITE_FAILED');
+      err.statusCode = result.status === 413 ? 413 : result.status >= 500 ? 502 : result.status;
+      throw err;
+    },
+
+    async createReadStream(virtualPath) {
+      if (!baseUrl) {
+        const err = new Error('Endpoint do Nexus Storage Node ausente.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const rPath = resolveRemotePath(virtualPath);
+      const q = `/files?path=${encodeURIComponent(rPath)}`;
+      const targetUrl = `${baseUrl}${q}`;
+      const sign = () => signAgentNodeHeaders({ hmacToken, method: 'GET', pathWithQuery: q, rawBody: Buffer.alloc(0) });
+      try {
+        try {
+          return (await openKeepAliveStream(targetUrl, { headers: sign(), agent: tlsAgent })).res;
+        } catch (firstErr) {
+          if (firstErr?.reusedSocket && ['ECONNRESET', 'EPIPE', 'ECONNABORTED'].includes(firstErr?.code)) {
+            return (await openKeepAliveStream(targetUrl, { headers: sign(), agent: tlsAgent })).res;
+          }
+          throw firstErr;
+        }
+      } catch (err) {
+        if (err?.statusCode) throw err;
+        const wrapped = new Error(`Nexus Storage Node inacessível (${err?.message || 'offline'}).`);
+        wrapped.code = 'UPSTREAM_UNAVAILABLE';
+        wrapped.statusCode = 502;
+        throw wrapped;
+      }
     },
 
     async rename(fromVirtualPath, toVirtualPath) {

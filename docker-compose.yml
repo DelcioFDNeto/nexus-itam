@@ -118,6 +118,9 @@ services:
       <<: *microservice-env
       PORT: 8005
       SERVICE_ENTRY: service-storage/src/server.js
+      NEXUS_UPLOAD_STAGING_DIR: ${NEXUS_UPLOAD_STAGING_DIR:-/var/lib/nexus-uploads}
+    volumes:
+      - nexus_upload_staging:/var/lib/nexus-uploads
     depends_on:
       postgres:
         condition: service_healthy
@@ -212,3 +215,4 @@ networks:
 
 volumes:
   nexus_pgdata:
+  nexus_upload_staging:

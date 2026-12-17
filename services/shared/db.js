@@ -312,6 +312,10 @@ const mem = {
   sheetSessions: [],
   sheetCellHistory: [],
   desktopEditSessions: [],
+  storageChanges: [],
+  storageChangeSeq: 0,
+  storageChangeWatermarks: {},
+  syncDevices: [],
   seqCounter: 0,
 };
 
@@ -943,6 +947,10 @@ export function resetMemoryStoreWithSeed() {
   mem.sheetSessions = [];
   mem.sheetCellHistory = [];
   mem.desktopEditSessions = [];
+  mem.storageChanges = [];
+  mem.storageChangeSeq = 0;
+  mem.storageChangeWatermarks = {};
+  mem.syncDevices = [];
   mem.seqCounter = seed.auditChain.length;
 }
 
@@ -3315,6 +3323,15 @@ export const storageRepo = {
     return normalizeVpsConnectionRow(rows[0]);
   },
 
+  // Empresas com cofre configurado (manutenção periódica: lixeira, bloqueios)
+  async listConnectedTenantIds() {
+    if (!USE_PG) {
+      return [...new Set(mem.vpsConnections.map((c) => c.tenant_id).filter(Boolean))];
+    }
+    const { rows } = await pool.query('SELECT DISTINCT tenant_id FROM storage_svc.vps_connections');
+    return rows.map((r) => r.tenant_id).filter(Boolean);
+  },
+
   async upsertConnection(tenantId, payload) {
     const clean = requireCleanTenantId(tenantId);
     const nowIso = new Date().toISOString();
@@ -3961,6 +3978,32 @@ export const storageRepo = {
       ? 'SELECT * FROM storage_svc.storage_nodes WHERE id = $1 AND tenant_id = $2 LIMIT 1'
       : 'SELECT * FROM storage_svc.storage_nodes WHERE id = $1 AND tenant_id = $2 AND is_trashed = FALSE LIMIT 1';
     const { rows } = await pool.query(sql, [nodeId, clean]);
+    return normalizeStorageNodeRow(rows[0]);
+  },
+
+  // Detecção de duplicata no upload sem carregar todos os nós da empresa
+  async findActiveNodeBySha256(tenantId, sha256Hash, { excludeVirtualPath = null } = {}) {
+    const clean = requireCleanTenantId(tenantId);
+    const hash = String(sha256Hash || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hash)) return null;
+    const exclude = excludeVirtualPath ? normalizeVirtualPathValue(excludeVirtualPath) : null;
+    if (!USE_PG) {
+      const found = mem.storageNodes.find(
+        (n) =>
+          matchTenant(n.tenant_id, clean) &&
+          !n.is_trashed &&
+          n.sha256_hash === hash &&
+          (!exclude || n.virtual_path !== exclude),
+      );
+      return found ? normalizeStorageNodeRow({ ...found }) : null;
+    }
+    const { rows } = await pool.query(
+      `SELECT * FROM storage_svc.storage_nodes
+       WHERE tenant_id = $1 AND sha256_hash = $2 AND is_trashed = FALSE
+         AND ($3::text IS NULL OR virtual_path <> $3)
+       LIMIT 1`,
+      [clean, hash, exclude],
+    );
     return normalizeStorageNodeRow(rows[0]);
   },
 
@@ -5881,6 +5924,53 @@ export const storageRepo = {
     return normalizeDesktopEditSessionRow(rows[0]);
   },
 
+  // Sessões de edição no PC que expiraram sem serem encerradas (agente
+  // desligado, PC em suspensão): a manutenção libera o bloqueio que seguravam.
+  async listExpiredOpenDesktopSessions({ limit = 200 } = {}) {
+    const safeLimit = Math.max(1, Math.min(1000, Math.round(Number(limit) || 200)));
+    if (!USE_PG) {
+      const nowMs = Date.now();
+      return mem.desktopEditSessions
+        .filter((s) => !s.closed_at && s.status !== 'closed' && new Date(s.expires_at).getTime() <= nowMs)
+        .slice(0, safeLimit)
+        .map((s) => normalizeDesktopEditSessionRow({ ...s }));
+    }
+    const { rows } = await pool.query(
+      `SELECT * FROM storage_svc.desktop_edit_sessions
+       WHERE closed_at IS NULL AND status <> 'closed' AND expires_at <= NOW()
+       ORDER BY expires_at ASC
+       LIMIT $1`,
+      [safeLimit],
+    );
+    return rows.map(normalizeDesktopEditSessionRow);
+  },
+
+  async hasActiveDesktopSession(tenantId, nodeId, userEmail) {
+    const clean = requireCleanTenantId(tenantId);
+    if (!isUuid(nodeId)) return false;
+    const email = String(userEmail || '').toLowerCase();
+    if (!USE_PG) {
+      const nowMs = Date.now();
+      return mem.desktopEditSessions.some(
+        (s) =>
+          matchTenant(s.tenant_id, clean) &&
+          s.node_id === nodeId &&
+          String(s.user_email || '').toLowerCase() === email &&
+          !s.closed_at &&
+          s.status !== 'closed' &&
+          new Date(s.expires_at).getTime() > nowMs,
+      );
+    }
+    const { rows } = await pool.query(
+      `SELECT 1 FROM storage_svc.desktop_edit_sessions
+       WHERE tenant_id = $1 AND node_id = $2 AND LOWER(user_email) = $3
+         AND closed_at IS NULL AND status <> 'closed' AND expires_at > NOW()
+       LIMIT 1`,
+      [clean, nodeId, email],
+    );
+    return rows.length > 0;
+  },
+
   async getDesktopEditSessionByTokenHash(tokenHash) {
     if (!tokenHash) return null;
     if (!USE_PG) {
@@ -5966,5 +6056,326 @@ export const storageRepo = {
       params,
     );
     return normalizeDesktopEditSessionRow(rows[0]);
+  },
+};
+
+// ---------------------------------------------------------------------------
+// 6.9 Registro de mudanças do cofre (base da sincronização com o PC)
+// ---------------------------------------------------------------------------
+const normalizeChangeRow = (r) =>
+  r
+    ? {
+        seq: Number(r.seq),
+        tenant_id: r.tenant_id,
+        node_id: r.node_id,
+        kind: r.kind,
+        subtree: Boolean(r.subtree),
+        created_at: toIso(r.created_at),
+      }
+    : null;
+
+Object.assign(storageRepo, {
+  async recordChange(tenantId, nodeId, kind, { subtree = false } = {}) {
+    const clean = requireCleanTenantId(tenantId);
+    if (!isUuid(nodeId)) return null;
+    const safeKind = String(kind || 'updated').slice(0, 24);
+    if (!USE_PG) {
+      mem.storageChangeSeq += 1;
+      const row = {
+        seq: mem.storageChangeSeq,
+        tenant_id: clean,
+        node_id: nodeId,
+        kind: safeKind,
+        subtree: Boolean(subtree),
+        created_at: new Date().toISOString(),
+      };
+      mem.storageChanges.push(row);
+      return { ...row };
+    }
+    // Lock por empresa até o commit: dentro de uma empresa a ordem do seq é a
+    // ordem em que as mudanças ficam visíveis (nenhum cursor pula uma linha).
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(202612, hashtext($1))', [clean]);
+      const { rows } = await client.query(
+        `INSERT INTO storage_svc.storage_changes (tenant_id, node_id, kind, subtree)
+         VALUES ($1, $2, $3, $4) RETURNING *`,
+        [clean, nodeId, safeKind, Boolean(subtree)],
+      );
+      await client.query('COMMIT');
+      return normalizeChangeRow(rows[0]);
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  },
+
+  async listChangesSince(tenantId, cursor = 0, { limit = 1000 } = {}) {
+    const clean = requireCleanTenantId(tenantId);
+    const after = Math.max(0, Math.trunc(Number(cursor) || 0));
+    const safeLimit = Math.max(1, Math.min(5000, Math.trunc(Number(limit) || 1000)));
+    if (!USE_PG) {
+      return mem.storageChanges
+        .filter((c) => matchTenant(c.tenant_id, clean) && c.seq > after)
+        .sort((a, b) => a.seq - b.seq)
+        .slice(0, safeLimit)
+        .map((c) => ({ ...c }));
+    }
+    const { rows } = await pool.query(
+      `SELECT * FROM storage_svc.storage_changes
+       WHERE tenant_id = $1 AND seq > $2
+       ORDER BY seq ASC
+       LIMIT $3`,
+      [clean, after, safeLimit],
+    );
+    return rows.map(normalizeChangeRow);
+  },
+
+  async getChangesPrunedThrough(tenantId) {
+    const clean = requireCleanTenantId(tenantId);
+    if (!USE_PG) return Number(mem.storageChangeWatermarks[clean] || 0);
+    const { rows } = await pool.query(
+      'SELECT pruned_through FROM storage_svc.storage_change_watermarks WHERE tenant_id = $1',
+      [clean],
+    );
+    return Number(rows[0]?.pruned_through || 0);
+  },
+
+  async getLatestChangeSeq(tenantId) {
+    const clean = requireCleanTenantId(tenantId);
+    const prunedThrough = await this.getChangesPrunedThrough(clean);
+    if (!USE_PG) {
+      let max = 0;
+      for (const c of mem.storageChanges) {
+        if (matchTenant(c.tenant_id, clean) && c.seq > max) max = c.seq;
+      }
+      return Math.max(max, prunedThrough);
+    }
+    const { rows } = await pool.query(
+      'SELECT COALESCE(MAX(seq), 0) AS latest FROM storage_svc.storage_changes WHERE tenant_id = $1',
+      [clean],
+    );
+    return Math.max(Number(rows[0]?.latest || 0), prunedThrough);
+  },
+
+  // Poda o registro antigo; cursores anteriores ao corte recebem 410 e o
+  // cliente refaz a sincronização completa.
+  async pruneChanges(tenantId, { olderThanDays = 90 } = {}) {
+    const clean = requireCleanTenantId(tenantId);
+    const cutoffMs = Date.now() - Math.max(1, Number(olderThanDays) || 90) * 86_400_000;
+    if (!USE_PG) {
+      const removed = mem.storageChanges.filter(
+        (c) => matchTenant(c.tenant_id, clean) && new Date(c.created_at).getTime() < cutoffMs,
+      );
+      if (removed.length === 0) return { pruned: 0 };
+      const maxSeq = Math.max(...removed.map((c) => c.seq));
+      const removedSet = new Set(removed);
+      mem.storageChanges = mem.storageChanges.filter((c) => !removedSet.has(c));
+      mem.storageChangeWatermarks[clean] = Math.max(Number(mem.storageChangeWatermarks[clean] || 0), maxSeq);
+      return { pruned: removed.length, prunedThrough: mem.storageChangeWatermarks[clean] };
+    }
+    const { rows } = await pool.query(
+      `WITH gone AS (
+         DELETE FROM storage_svc.storage_changes
+         WHERE tenant_id = $1 AND created_at < to_timestamp($2 / 1000.0)
+         RETURNING seq
+       )
+       SELECT COUNT(*)::int AS pruned, COALESCE(MAX(seq), 0) AS max_seq FROM gone`,
+      [clean, cutoffMs],
+    );
+    const pruned = Number(rows[0]?.pruned || 0);
+    if (pruned > 0) {
+      await pool.query(
+        `INSERT INTO storage_svc.storage_change_watermarks (tenant_id, pruned_through, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (tenant_id) DO UPDATE
+           SET pruned_through = GREATEST(storage_svc.storage_change_watermarks.pruned_through, EXCLUDED.pruned_through),
+               updated_at = NOW()`,
+        [clean, Number(rows[0].max_seq)],
+      );
+    }
+    return { pruned };
+  },
+});
+
+// Toda escrita em nós passa a gerar uma linha no registro de mudanças. O
+// embrulho fica aqui (e não em cada rota) para nenhum caminho de gravação
+// ficar de fora: rotas, provisionamento, arquivamento, fallback do NexusDesk.
+const STORAGE_CHANGE_TRACKING = [
+  ['createNode', 'created', false, (args, res) => res?.id],
+  ['updateNode', 'updated', false, (args, res) => (res ? args[1] : null)],
+  // Mover pode tornar a subárvore visível (ou invisível) para alguém: expande
+  ['moveNodeSubtree', 'moved', true, (args, res) => (res ? args[1] : null)],
+  ['lockNode', 'updated', false, (args, res) => (res ? args[1] : null)],
+  ['unlockNode', 'updated', false, (args, res) => (res ? args[1] : null)],
+  ['trashNode', 'trashed', false, (args, res) => (res ? args[1] : null)],
+  ['restoreNode', 'restored', true, (args, res) => (res ? args[1] : null)],
+  ['purgeNode', 'purged', false, (args, res) => (res ? args[1] : null)],
+  ['upsertNodeAcl', 'acl', true, (args, res) => (res ? args[1] : null)],
+  ['deleteNodeAcl', 'acl', true, (args, res) => (res ? args[1] : null)],
+];
+
+for (const [method, kind, subtree, pickNodeId] of STORAGE_CHANGE_TRACKING) {
+  const original = storageRepo[method];
+  if (typeof original !== 'function') continue;
+  storageRepo[method] = async function trackedStorageMutation(...args) {
+    const result = await original.apply(this, args);
+    const nodeId = pickNodeId(args, result);
+    if (nodeId) {
+      try {
+        await storageRepo.recordChange(args[0], nodeId, kind, { subtree });
+      } catch {
+        /* o registro de mudanças não pode derrubar a operação principal */
+      }
+    }
+    return result;
+  };
+}
+
+{
+  const originalPurgeExpired = storageRepo.purgeExpiredTrash;
+  storageRepo.purgeExpiredTrash = async function trackedPurgeExpired(...args) {
+    const result = await originalPurgeExpired.apply(this, args);
+    for (const n of result?.purgedNodes || []) {
+      if (n?.id) await storageRepo.recordChange(args[0], n.id, 'purged').catch(() => {});
+    }
+    return result;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1.5 Dispositivos de sincronização (um registro por computador)
+// ---------------------------------------------------------------------------
+const normalizeSyncDeviceRow = (r) =>
+  r
+    ? {
+        id: r.id,
+        tenant_id: r.tenant_id,
+        user_id: r.user_id,
+        user_email: r.user_email,
+        name: r.name,
+        platform: r.platform,
+        refresh_token_hash: r.refresh_token_hash,
+        role_ceiling: r.role_ceiling || 'collaborator',
+        last_seen_at: toIso(r.last_seen_at),
+        last_ip: r.last_ip || null,
+        revoked_at: toIso(r.revoked_at),
+        revoked_by_email: r.revoked_by_email || null,
+        created_at: toIso(r.created_at),
+      }
+    : null;
+
+export const syncDevicesRepo = {
+  async create({ tenantId, userId, userEmail, name, platform = 'windows', refreshTokenHash, roleCeiling = 'collaborator' }) {
+    const clean = requireCleanTenantId(tenantId);
+    const row = {
+      id: crypto.randomUUID(),
+      tenant_id: clean,
+      user_id: String(userId),
+      user_email: String(userEmail || '').toLowerCase(),
+      name: String(name || 'Computador').slice(0, 120),
+      platform: String(platform || 'windows').slice(0, 40),
+      refresh_token_hash: String(refreshTokenHash),
+      role_ceiling: String(roleCeiling || 'collaborator').slice(0, 32),
+      last_seen_at: null,
+      last_ip: null,
+      revoked_at: null,
+      revoked_by_email: null,
+      created_at: new Date().toISOString(),
+    };
+    if (!USE_PG) {
+      mem.syncDevices.push(row);
+      return normalizeSyncDeviceRow({ ...row });
+    }
+    const { rows } = await pool.query(
+      `INSERT INTO auth_svc.sync_devices (id, tenant_id, user_id, user_email, name, platform, refresh_token_hash, role_ceiling)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [row.id, row.tenant_id, row.user_id, row.user_email, row.name, row.platform, row.refresh_token_hash, row.role_ceiling],
+    );
+    return normalizeSyncDeviceRow(rows[0]);
+  },
+
+  async getByRefreshHash(refreshTokenHash) {
+    if (!refreshTokenHash) return null;
+    if (!USE_PG) {
+      const found = mem.syncDevices.find((d) => d.refresh_token_hash === String(refreshTokenHash));
+      return found ? normalizeSyncDeviceRow({ ...found }) : null;
+    }
+    const { rows } = await pool.query('SELECT * FROM auth_svc.sync_devices WHERE refresh_token_hash = $1 LIMIT 1', [
+      String(refreshTokenHash),
+    ]);
+    return normalizeSyncDeviceRow(rows[0]);
+  },
+
+  async getById(tenantId, deviceId) {
+    const clean = requireCleanTenantId(tenantId);
+    if (!isUuid(deviceId)) return null;
+    if (!USE_PG) {
+      const found = mem.syncDevices.find((d) => d.id === deviceId && matchTenant(d.tenant_id, clean));
+      return found ? normalizeSyncDeviceRow({ ...found }) : null;
+    }
+    const { rows } = await pool.query('SELECT * FROM auth_svc.sync_devices WHERE id = $1 AND tenant_id = $2 LIMIT 1', [
+      deviceId,
+      clean,
+    ]);
+    return normalizeSyncDeviceRow(rows[0]);
+  },
+
+  async list(tenantId, { userEmail = null } = {}) {
+    const clean = requireCleanTenantId(tenantId);
+    const email = userEmail ? String(userEmail).toLowerCase() : null;
+    if (!USE_PG) {
+      return mem.syncDevices
+        .filter((d) => matchTenant(d.tenant_id, clean) && (!email || d.user_email === email))
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+        .map((d) => normalizeSyncDeviceRow({ ...d }));
+    }
+    const { rows } = await pool.query(
+      `SELECT * FROM auth_svc.sync_devices
+       WHERE tenant_id = $1 AND ($2::text IS NULL OR user_email = $2)
+       ORDER BY created_at DESC`,
+      [clean, email],
+    );
+    return rows.map(normalizeSyncDeviceRow);
+  },
+
+  async touch(deviceId, { ip = null } = {}) {
+    if (!isUuid(deviceId)) return null;
+    if (!USE_PG) {
+      const idx = mem.syncDevices.findIndex((d) => d.id === deviceId);
+      if (idx === -1) return null;
+      mem.syncDevices[idx] = { ...mem.syncDevices[idx], last_seen_at: new Date().toISOString(), last_ip: ip };
+      return normalizeSyncDeviceRow({ ...mem.syncDevices[idx] });
+    }
+    const { rows } = await pool.query(
+      'UPDATE auth_svc.sync_devices SET last_seen_at = NOW(), last_ip = $2 WHERE id = $1 RETURNING *',
+      [deviceId, ip],
+    );
+    return normalizeSyncDeviceRow(rows[0]);
+  },
+
+  async revoke(tenantId, deviceId, { revokedByEmail = null } = {}) {
+    const clean = requireCleanTenantId(tenantId);
+    if (!isUuid(deviceId)) return null;
+    if (!USE_PG) {
+      const idx = mem.syncDevices.findIndex((d) => d.id === deviceId && matchTenant(d.tenant_id, clean));
+      if (idx === -1) return null;
+      mem.syncDevices[idx] = {
+        ...mem.syncDevices[idx],
+        revoked_at: mem.syncDevices[idx].revoked_at || new Date().toISOString(),
+        revoked_by_email: mem.syncDevices[idx].revoked_by_email || revokedByEmail,
+      };
+      return normalizeSyncDeviceRow({ ...mem.syncDevices[idx] });
+    }
+    const { rows } = await pool.query(
+      `UPDATE auth_svc.sync_devices
+       SET revoked_at = COALESCE(revoked_at, NOW()), revoked_by_email = COALESCE(revoked_by_email, $3)
+       WHERE id = $1 AND tenant_id = $2 RETURNING *`,
+      [deviceId, clean, revokedByEmail],
+    );
+    return normalizeSyncDeviceRow(rows[0]);
   },
 };

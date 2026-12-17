@@ -2,6 +2,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import PortalIcon from './PortalIcon.vue';
 import { GATEWAY_BASE_URL, getStoredSession, portalApi } from '../services/nexusApi';
+import {
+  describeDownloadContents,
+  formatTransferBytes,
+  isMissingRouteError,
+  runNativeDownload,
+} from '../utils/nativeDownload.js';
 import { evaluateCellValue, evaluateSheetFormulas } from '../utils/sheetFormulaEngine.js';
 import {
   collectEntriesFromDataTransfer,
@@ -143,12 +149,30 @@ const ACCESS_LABELS_PT = {
   viewer_online: 'Somente Leitura Online',
 };
 
-function notifySuccess(msg) {
+// Item que pode ser restaurado pelo "Desfazer" da última exclusão
+const undoDeleteNode = ref(null);
+
+function notifySuccess(msg, { undoNode = null, durationMs = 3500 } = {}) {
   statusToast.value = msg;
+  undoDeleteNode.value = undoNode;
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     statusToast.value = '';
-  }, 3500);
+    undoDeleteNode.value = null;
+  }, durationMs);
+}
+
+async function undoLastDelete() {
+  const node = undoDeleteNode.value;
+  if (!node) return;
+  undoDeleteNode.value = null;
+  try {
+    await portalApi.restoreMyStorageTrash(node.id);
+    notifySuccess(`"${node.name}" restaurado.`);
+    await loadDriveNodes();
+  } catch (err) {
+    errorBanner.value = err?.message || 'Não foi possível desfazer a exclusão.';
+  }
 }
 
 const resolvedEmail = computed(() =>
@@ -1276,34 +1300,112 @@ async function handlePreviewFile(node) {
   }
 }
 
+// Download nativo: arquivo direto ou pasta em ZIP. O navegador baixa pelo
+// próprio gerenciador (progresso e tempo restante) e a barra abaixo da
+// barra de ferramentas acompanha o andamento.
+const downloadProgress = ref(null); // { fileName, pct, detail }
+const downloadAborters = new Set();
+
+onBeforeUnmount(() => {
+  for (const controller of downloadAborters) controller.abort();
+  downloadAborters.clear();
+});
+
 async function handleDownloadFile(node) {
+  if (!node?.id) return;
   if (!canDownloadNode(node)) {
-    errorBanner.value = 'Perfil viewer_online permite apenas visualização online.';
+    errorBanner.value = 'Seu acesso a este item é só de visualização online (download bloqueado).';
     return;
   }
   errorBanner.value = '';
+  const folder = isFolder(node);
+  const controller = new AbortController();
+  downloadAborters.add(controller);
+  let summary = null;
   try {
-    const res = await portalApi.downloadStorageFile(node.id);
-    if (res?.blob) {
-      triggerBrowserDownload(res.blob, node.name);
-      notifySuccess(`Download de "${node.name}" iniciado.`);
+    const { status } = await runNativeDownload({
+      prepare: async () => {
+        const ticket = await portalApi.prepareStorageDownload({ nodeIds: [node.id] });
+        summary = ticket;
+        downloadProgress.value = {
+          fileName: ticket.fileName,
+          pct: 0,
+          detail: `Preparando · ${describeDownloadContents(ticket)}`,
+        };
+        return ticket;
+      },
+      getStatus: (id) => portalApi.getStorageDownloadStatus(id),
+      buildUrl: (downloadPath) => portalApi.buildStorageDownloadUrl(downloadPath),
+      signal: controller.signal,
+      onUpdate: ({ phase, status: st }) => {
+        if (phase !== 'streaming' || !st?.totalBytes) return;
+        downloadProgress.value = {
+          fileName: summary.fileName,
+          pct: Math.min(99, Math.floor((Number(st.bytesSent || 0) / Number(st.totalBytes)) * 100)),
+          detail: `${formatTransferBytes(st.bytesSent)} de ${formatTransferBytes(st.totalBytes)}`,
+        };
+      },
+    });
+
+    if (status.status === 'completed') {
+      notifySuccess(
+        Number(summary.omittedCount) > 0
+          ? `"${summary.fileName}" baixado. ${summary.omittedCount} arquivo(s) só de visualização ficaram de fora (lista no LEIA-ME do ZIP).`
+          : `"${summary.fileName}" baixado.`,
+      );
+    } else if (status.status === 'not_started') {
+      errorBanner.value =
+        'O navegador não iniciou o download. Verifique se downloads automáticos estão bloqueados para este site e tente de novo.';
+    } else if (status.status === 'unknown') {
+      notifySuccess(`O download de "${summary.fileName}" continua no navegador.`);
+    } else if (status.status !== 'aborted') {
+      errorBanner.value = status.error || 'O download falhou.';
     }
   } catch (err) {
-    errorBanner.value = err?.message || 'Falha ao baixar arquivo.';
+    if (!folder && isMissingRouteError(err)) {
+      try {
+        const res = await portalApi.downloadStorageFile(node.id);
+        if (res?.blob) {
+          triggerBrowserDownload(res.blob, node.name);
+          notifySuccess(`Download de "${node.name}" iniciado.`);
+        }
+      } catch (legacyErr) {
+        errorBanner.value = legacyErr?.message || 'Falha ao baixar arquivo.';
+      }
+      return;
+    }
+    errorBanner.value = err?.message || 'Não foi possível preparar o download.';
+  } finally {
+    downloadAborters.delete(controller);
+    downloadProgress.value = null;
   }
 }
 
-async function handleDeleteFile(node) {
+// Exclusão sempre passa por confirmação (tecla Delete, botão e menu)
+const pendingDeleteNode = ref(null);
+const confirmDeleteButton = ref(null);
+
+function handleDeleteFile(node) {
+  if (!node) return;
   if (!canDeleteNode(node)) {
     errorBanner.value = 'Você só pode excluir arquivos enviados por você mesmo.';
     return;
   }
+  contextMenu.value = null;
+  pendingDeleteNode.value = node;
+  nextTick(() => confirmDeleteButton.value?.focus());
+}
+
+async function confirmPendingDelete() {
+  const node = pendingDeleteNode.value;
+  pendingDeleteNode.value = null;
+  if (!node) return;
   errorBanner.value = '';
   try {
     await portalApi.deleteStorageNode(node.id);
     nodes.value = nodes.value.filter((n) => n.id !== node.id);
     if (selectedNodeId.value === node.id) selectedNodeId.value = null;
-    notifySuccess(`"${node.name}" movido para a lixeira.`);
+    notifySuccess(`"${node.name}" movido para a lixeira.`, { undoNode: node, durationMs: 8000 });
   } catch (err) {
     errorBanner.value = err?.message || 'Falha ao excluir arquivo.';
   }
@@ -1414,6 +1516,8 @@ function handleIncomingSheetFrame(frame) {
   if (evt === 'sheet.snapshot' && Array.isArray(data.tabs || data.sheets)) {
     sheetTabs.value = evaluateSheetFormulas(data.tabs || data.sheets);
     if (data.rev) sheetRev.value = Number(data.rev);
+    // Recarga forçada pelo servidor (Excel no PC, upload ou check-out)
+    if (data.reason && data.message) notifySuccess(data.message);
   } else if (evt === 'sheet.presence' && Array.isArray(data.peers)) {
     sheetPeers.value = data.peers;
   } else if (evt === 'sheet.cursor' && (data.cellRef || data.cell)) {
@@ -1524,9 +1628,20 @@ onBeforeUnmount(() => {
         <PortalIcon name="check-circle" :size="15" />
         <span>{{ statusToast }}</span>
       </span>
-      <button type="button" class="p-0.5" aria-label="Fechar notificação" @click="statusToast = ''">
-        <PortalIcon name="x" :size="13" />
-      </button>
+      <span class="inline-flex items-center gap-1">
+        <button
+          v-if="undoDeleteNode"
+          type="button"
+          data-testid="cloud-undo-delete"
+          class="px-2 py-0.5 rounded-md font-bold underline underline-offset-2 hover:bg-emerald-500/15"
+          @click="undoLastDelete"
+        >
+          Desfazer
+        </button>
+        <button type="button" class="p-0.5" aria-label="Fechar notificação" @click="statusToast = ''">
+          <PortalIcon name="x" :size="13" />
+        </button>
+      </span>
     </div>
 
     <!-- QoL CONTEXT BAR: Department, Totals, Permission Hint & Quick File Type Filters -->
@@ -1768,6 +1883,20 @@ onBeforeUnmount(() => {
           </div>
 
           <button
+            v-if="currentFolderNode && canDownloadNode(currentFolderNode)"
+            type="button"
+            :title="`Baixar a pasta ${currentFolderNode.name} em ZIP`"
+            :aria-label="`Baixar a pasta ${currentFolderNode.name} em ZIP`"
+            :disabled="Boolean(downloadProgress)"
+            data-testid="portal-download-folder-zip"
+            class="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
+            @click="handleDownloadFile(currentFolderNode)"
+          >
+            <PortalIcon name="archive" :size="13" />
+            <span class="hidden sm:inline">Baixar pasta</span>
+          </button>
+
+          <button
             type="button"
             title="Atualizar"
             aria-label="Atualizar lista de arquivos"
@@ -1776,6 +1905,29 @@ onBeforeUnmount(() => {
           >
             <PortalIcon name="refresh-cw" :size="13" />
           </button>
+        </div>
+      </div>
+
+      <!-- Download Progress Bar -->
+      <div
+        v-if="downloadProgress"
+        data-testid="portal-download-progress"
+        role="status"
+        aria-live="polite"
+        class="px-4 py-2.5 bg-sky-500/10 border-b border-sky-500/20 space-y-1.5 text-xs text-sky-900 dark:text-sky-200"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-bold inline-flex items-center gap-1.5 min-w-0">
+            <PortalIcon name="download" :size="14" />
+            <span class="truncate">Baixando "{{ downloadProgress.fileName }}" · {{ downloadProgress.detail }}</span>
+          </span>
+          <span class="font-mono text-[11px] font-bold">{{ downloadProgress.pct }}%</span>
+        </div>
+        <div class="w-full h-1.5 rounded-full bg-sky-500/20 overflow-hidden">
+          <div
+            class="h-full rounded-full bg-sky-600 transition-all duration-300"
+            :style="{ width: `${Math.max(3, downloadProgress.pct)}%` }"
+          />
         </div>
       </div>
 
@@ -2308,7 +2460,7 @@ onBeforeUnmount(() => {
         </button>
 
         <button
-          v-if="!isFolder(contextMenu.node) && canDownloadNode(contextMenu.node)"
+          v-if="canDownloadNode(contextMenu.node)"
           type="button"
           class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2"
           @click="
@@ -2316,8 +2468,9 @@ onBeforeUnmount(() => {
             closeContextMenu();
           "
         >
-          <PortalIcon name="download" :size="13" />
-          <span>Baixar</span>
+          <PortalIcon v-if="isFolder(contextMenu.node)" name="archive" :size="13" />
+          <PortalIcon v-else name="download" :size="13" />
+          <span>{{ isFolder(contextMenu.node) ? 'Baixar (.zip)' : 'Baixar' }}</span>
         </button>
 
         <button
@@ -3212,6 +3365,51 @@ onBeforeUnmount(() => {
             @click="showAgentGuide = false"
           >
             Entendi, fechar guia
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- CONFIRMAÇÃO DE EXCLUSÃO -->
+    <div
+      v-if="pendingDeleteNode"
+      data-testid="portal-delete-confirm"
+      class="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"
+      @click="pendingDeleteNode = null"
+    >
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="portal-delete-title"
+        aria-describedby="portal-delete-desc"
+        class="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#111113] p-5 space-y-4 shadow-2xl"
+        @click.stop
+        @keydown.stop
+        @keydown.esc="pendingDeleteNode = null"
+      >
+        <h4 id="portal-delete-title" class="text-sm font-black flex items-center gap-2 text-slate-900 dark:text-white">
+          <PortalIcon name="trash-2" :size="16" class="text-rose-600" />
+          <span>Mover "{{ pendingDeleteNode.name }}" para a lixeira?</span>
+        </h4>
+        <div id="portal-delete-desc" class="space-y-2 text-xs text-slate-600 dark:text-zinc-400">
+          <p v-if="isFolder(pendingDeleteNode)">A pasta vai para a lixeira com tudo o que tem dentro.</p>
+          <p>Itens na lixeira ficam disponíveis por 30 dias e podem ser restaurados.</p>
+        </div>
+        <div class="flex justify-end gap-2">
+          <button
+            type="button"
+            class="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-zinc-800"
+            @click="pendingDeleteNode = null"
+          >
+            Cancelar
+          </button>
+          <button
+            ref="confirmDeleteButton"
+            type="button"
+            class="min-h-[36px] px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+            @click="confirmPendingDelete"
+          >
+            Mover para a lixeira
           </button>
         </div>
       </div>

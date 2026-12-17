@@ -574,6 +574,84 @@ describe('F-06: Hybrid Driver — SFTP / SSH Nativo Zero-Install', () => {
       expect(activeItems.some((n) => n.id === fileId)).toBe(false);
     });
 
+    it('T1.4b — baixa pasta em ZIP streaming via SFTP com leitura em pipeline (bytes idênticos)', async () => {
+      await connectEd25519Sftp(ownerSession.accessToken);
+      const folderRes = await cluster.apiFetch(ownerSession.accessToken, '/api/v1/storage/folders', {
+        method: 'POST',
+        body: { parentId: null, name: 'SftpZipDir' },
+      });
+      expect(folderRes.status).toBe(201);
+      const folderId = extractId(folderRes.data);
+
+      // > 6 blocos de 256 KB para exercitar o pipeline de leituras paralelas
+      const big = crypto.randomBytes(1_900_000);
+      const form = new FormData();
+      form.append('parentId', folderId);
+      form.append('fileName', 'grande.bin');
+      form.append('file', new Blob([big], { type: 'application/octet-stream' }), 'grande.bin');
+      const upRes = await cluster.apiFetch(ownerSession.accessToken, '/api/v1/storage/upload', {
+        method: 'POST',
+        body: form,
+      });
+      expect(upRes.status).toBe(201);
+
+      const prep = await cluster.apiFetch(ownerSession.accessToken, '/api/v1/storage/downloads', {
+        method: 'POST',
+        body: { nodeIds: [folderId] },
+      });
+      expect(prep.status).toBe(201);
+      const dl = await cluster.apiFetch(null, prep.data.downloadPath);
+      expect(dl.status).toBe(200);
+      expect(Number(dl.headers.get('content-length'))).toBe(dl.buffer.length);
+
+      const { extractArchiveBuffer } = await import('../../service-storage/src/services/archiveExtractor.js');
+      const extracted = await extractArchiveBuffer(dl.buffer, 'sftp.zip');
+      expect(extracted.files).toHaveLength(1);
+      expect(extracted.files[0].relativePath).toBe('grande.bin');
+      expect(extracted.files[0].buffer.equals(big)).toBe(true);
+    });
+
+    it('T1.4c — upload retomável grava em streaming via SFTP (arquivo temporário + troca) e substitui versão', async () => {
+      await connectEd25519Sftp(ownerSession.accessToken);
+      const token = ownerSession.accessToken;
+      const sendAll = async (fileName, data) => {
+        const created = await cluster.apiFetch(token, '/api/v1/storage/upload-sessions', {
+          method: 'POST',
+          body: { parentId: null, fileName, sizeBytes: data.length, sha256: crypto.createHash('sha256').update(data).digest('hex') },
+        });
+        expect(created.status).toBe(201);
+        const chunk = 1024 * 1024;
+        for (let start = 0; start < data.length; start += chunk) {
+          const part = data.subarray(start, start + chunk);
+          const put = await cluster.apiFetch(token, `/api/v1/storage/upload-sessions/${created.data.sessionId}`, {
+            method: 'PUT',
+            headers: {
+              'content-type': 'application/octet-stream',
+              'content-range': `bytes ${start}-${start + part.length - 1}/${data.length}`,
+            },
+            body: part,
+          });
+          expect(put.status).toBe(200);
+        }
+        return cluster.apiFetch(token, `/api/v1/storage/upload-sessions/${created.data.sessionId}/complete`, { method: 'POST', body: {} });
+      };
+
+      const v1 = crypto.randomBytes(2_500_000);
+      const first = await sendAll('sftp-stream.bin', v1);
+      expect(first.status).toBe(201);
+      const v2 = crypto.randomBytes(1_200_000);
+      const second = await sendAll('sftp-stream.bin', v2);
+      expect(second.status).toBe(200);
+      expect(second.data.version).toBe(2);
+
+      const dl = await cluster.apiFetch(token, `/api/v1/storage/nodes/${first.data.node.id}/download`);
+      expect(dl.status).toBe(200);
+      expect(dl.buffer.equals(v2)).toBe(true);
+      // Nenhum temporário esquecido no servidor
+      const leftovers = fs.readdirSync(sftpServer.rootDir || sftpServer.tempRoot || '.').filter((n) => n.includes('.nexus-upload-') || n.includes('.nexus-old-'));
+      expect(leftovers).toEqual([]);
+    });
+
     it('T1.5 — reports SFTP /health diagnostics and enforces zero hardcoded secrets & /opt/shineray protection', async () => {
       const token = cluster.createUserToken({
         sub: 'f06-t5-own',

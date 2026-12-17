@@ -23,6 +23,9 @@ ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV SERVICE_ENTRY=api-gateway/src/server.js
 
+# Diretório persistente para blocos de upload retomável (dono: node)
+RUN mkdir -p /var/lib/nexus-uploads && chown node:node /var/lib/nexus-uploads
+
 # Execução sem privilégios de root (CIS Docker Benchmark)
 USER node
 

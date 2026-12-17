@@ -37,6 +37,12 @@ import { hasFeature } from '../utils/entitlements';
 import { getGatewayBaseUrl, microservicesApi } from '../services/microservicesClient';
 import { evaluateCellValue, evaluateSheetFormulas } from '../utils/sheetFormulaEngine';
 import { uploadFolderTreeToVault } from '../utils/folderUpload';
+import {
+  describeDownloadContents,
+  formatTransferBytes,
+  isMissingRouteError,
+  runNativeDownload,
+} from '../utils/nativeDownload';
 import { classifyPreviewKind } from '../utils/documentPreview';
 import { getEmployees } from '../services/employeeService';
 import VpsOnboardingTutorial from '../components/cloud/VpsOnboardingTutorial';
@@ -104,6 +110,7 @@ const CloudVaultHub = () => {
     privateKey: '',
     endpointUrl: '',
     hmacToken: '',
+    tlsFingerprint: '',
     bucket: '',
     region: 'us-east-1',
     accessKey: '',
@@ -141,6 +148,15 @@ const CloudVaultHub = () => {
   const [showDesktopGuide, setShowDesktopGuide] = useState(false);
   const desktopPollRef = useRef(null);
   const desktopHintRef = useRef(null);
+  const downloadAbortersRef = useRef(new Set());
+
+  useEffect(() => {
+    const aborters = downloadAbortersRef.current;
+    return () => {
+      for (const controller of aborters) controller.abort();
+      aborters.clear();
+    };
+  }, []);
 
   // Tab 3: Permissões (ACL) & Audit
   const [aclNodeId, setAclNodeId] = useState('');
@@ -244,6 +260,7 @@ const CloudVaultHub = () => {
             quotaBytes: conn.quotaBytes ?? prev.quotaBytes,
             password: conn.credentialsMasked?.password || prev.password,
             hmacToken: conn.credentialsMasked?.hmacToken || prev.hmacToken,
+            tlsFingerprint: conn.tlsFingerprint || '',
           }));
         }
       }
@@ -268,6 +285,11 @@ const CloudVaultHub = () => {
         if (ev === 'sheet.snapshot' && Array.isArray(data.tabs || data.sheets)) {
           setSheetTabs(evaluateSheetFormulas(data.tabs || data.sheets));
           if (data.rev) setSheetRev(Number(data.rev));
+          // Recarga forçada pelo servidor (Excel no PC, upload ou check-out)
+          if (data.reason && data.message) {
+            if (data.reason === 'locked') toast.warning(data.message);
+            else toast.info(data.message);
+          }
         } else if (ev === 'sheet.presence' && Array.isArray(data.peers)) {
           setSheetPeers(data.peers);
         } else if (ev === 'sheet.cursor' && (data.cellRef || data.cell)) {
@@ -366,6 +388,7 @@ const CloudVaultHub = () => {
         region: connForm.region,
         quotaBytes: Number(connForm.quotaBytes || 53687091200),
         credentials,
+        ...(connForm.providerType === 'agent_node' ? { tlsFingerprint: String(connForm.tlsFingerprint || '').trim() } : {}),
       };
       const res = await microservicesApi.saveStorageConnection(payload);
       setConnStatus(res?.connection || res);
@@ -630,20 +653,96 @@ const CloudVaultHub = () => {
     }
   };
 
+  // Download nativo: o navegador baixa direto (progresso e tempo restante
+  // nativos) e o toast acompanha o andamento pelo status do ticket.
+  const runVaultDownload = async ({ nodeIds, archiveName, forceZip = false, legacyFallback }) => {
+    const toastId = `vault-dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const controller = new AbortController();
+    downloadAbortersRef.current.add(controller);
+    const retry = { label: 'Tentar de novo', onClick: () => runVaultDownload({ nodeIds, archiveName, forceZip }) };
+    let summary = null;
+    try {
+      const { status } = await runNativeDownload({
+        prepare: async () => {
+          const ticket = await microservicesApi.prepareStorageDownload({ nodeIds, archiveName, forceZip });
+          summary = ticket;
+          toast.loading(`Preparando "${ticket.fileName}"`, {
+            id: toastId,
+            description: `${describeDownloadContents(ticket)} — o download começa no navegador.`,
+          });
+          return ticket;
+        },
+        getStatus: (id) => microservicesApi.getStorageDownloadStatus(id),
+        buildUrl: (downloadPath) => microservicesApi.buildStorageDownloadUrl(downloadPath),
+        signal: controller.signal,
+        onUpdate: ({ phase, status: st }) => {
+          if (phase !== 'streaming' || !st?.totalBytes) return;
+          const pct = Math.min(99, Math.floor((Number(st.bytesSent || 0) / Number(st.totalBytes)) * 100));
+          toast.loading(`Baixando "${summary.fileName}" — ${pct}%`, {
+            id: toastId,
+            description: `${formatTransferBytes(st.bytesSent)} de ${formatTransferBytes(st.totalBytes)}`,
+          });
+        },
+      });
+
+      if (status.status === 'completed') {
+        toast.success(`"${summary.fileName}" baixado`, {
+          id: toastId,
+          description: describeDownloadContents(summary),
+        });
+        if (Number(summary.omittedCount) > 0) {
+          toast.warning(
+            `${summary.omittedCount} arquivo(s) com acesso só de visualização ficaram fora do ZIP. A lista está no arquivo "LEIA-ME" dentro dele.`,
+          );
+        }
+      } else if (status.status === 'not_started') {
+        toast.error('O navegador não iniciou o download', {
+          id: toastId,
+          description: 'Verifique se downloads automáticos estão bloqueados para este site e tente de novo.',
+          action: retry,
+        });
+      } else if (status.status === 'unknown') {
+        toast.info(`O download de "${summary.fileName}" continua no navegador.`, { id: toastId });
+      } else if (status.status === 'aborted') {
+        toast.dismiss(toastId);
+      } else {
+        toast.error(status.error || 'O download falhou.', { id: toastId, action: retry });
+      }
+    } catch (err) {
+      if (legacyFallback && isMissingRouteError(err)) {
+        toast.dismiss(toastId);
+        await legacyFallback();
+        return;
+      }
+      toast.error(err?.message || 'Não foi possível preparar o download.', { id: toastId });
+    } finally {
+      downloadAbortersRef.current.delete(controller);
+    }
+  };
+
+  const isFolderNode = (node) => (node?.nodeType || node?.node_type || node?.type) === 'folder';
+
   const handleDownloadNode = async (node) => {
+    if (!node?.id) return;
     if (node.effectiveAccess === 'viewer_online') {
-      toast.error('Perfil viewer_online permite apenas visualização online (download bloqueado).');
+      toast.error('Seu acesso a este item é só de visualização online (download bloqueado).');
       return;
     }
-    try {
-      const res = await microservicesApi.downloadStorageFile(node.id);
-      if (res?.blob) {
-        triggerBrowserDownload(res.blob, node.name);
-      }
-      toast.success(`Download de "${node.name}" iniciado.`);
-    } catch (err) {
-      toast.error(err?.message || 'Falha ao baixar arquivo.');
-    }
+    const folder = isFolderNode(node);
+    await runVaultDownload({
+      nodeIds: [node.id],
+      legacyFallback: async () => {
+        try {
+          const res = folder
+            ? await microservicesApi.downloadStorageZip([node.id])
+            : await microservicesApi.downloadStorageFile(node.id);
+          if (res?.blob) triggerBrowserDownload(res.blob, folder ? `${node.name}.zip` : node.name);
+          toast.success(`Download de "${node.name}" iniciado.`);
+        } catch (err) {
+          toast.error(err?.message || 'Falha ao baixar arquivo.');
+        }
+      },
+    });
   };
 
   const handlePreviewNode = async (node) => {
@@ -705,23 +804,39 @@ const CloudVaultHub = () => {
     }
   };
 
+  // Baixa a seleção (ou a pasta aberta) como um único ZIP. Sem seleção e fora
+  // de uma pasta, não há o que baixar.
   const handleDownloadZip = async (explicitIds) => {
     const ids =
       Array.isArray(explicitIds) && explicitIds.length > 0
         ? explicitIds
         : selectedNodeIds.length > 0
           ? selectedNodeIds
-          : nodes.slice(0, 2).map((n) => n.id);
-    if (ids.length === 0) return;
-    try {
-      const res = await microservicesApi.downloadStorageZip(ids);
-      if (res?.blob) {
-        triggerBrowserDownload(res.blob, 'nexus-vault-selecao.zip');
-      }
-      toast.success('Pacote ZIP gerado com sucesso.');
-    } catch (err) {
-      toast.error(err?.message || 'Falha ao baixar pacote ZIP.');
+          : currentFolderId
+            ? [currentFolderId]
+            : [];
+    if (ids.length === 0) {
+      toast.info('Selecione arquivos ou pastas para baixar em ZIP.');
+      return;
     }
+    const currentFolder = currentFolderId ? nodes.find((n) => n.id === currentFolderId) : null;
+    const isWholeFolder = ids.length === 1 && ids[0] === currentFolderId;
+    const archiveName =
+      ids.length > 1 && currentFolder?.name ? `${currentFolder.name} (seleção)` : undefined;
+    await runVaultDownload({
+      nodeIds: ids,
+      archiveName: isWholeFolder ? undefined : archiveName,
+      forceZip: true,
+      legacyFallback: async () => {
+        try {
+          const res = await microservicesApi.downloadStorageZip(ids);
+          if (res?.blob) triggerBrowserDownload(res.blob, `${archiveName || currentFolder?.name || 'Nexus-Vault'}.zip`);
+          toast.success('Pacote ZIP gerado com sucesso.');
+        } catch (err) {
+          toast.error(err?.message || 'Falha ao baixar pacote ZIP.');
+        }
+      },
+    });
   };
 
   const handleToggleLock = async (node) => {
@@ -754,11 +869,33 @@ const CloudVaultHub = () => {
     if (removedIds.length > 0) {
       setNodes((prev) => prev.filter((n) => !removedIds.includes(n.id)));
       setSelectedNodeIds((prev) => prev.filter((id) => !removedIds.includes(id)));
+      const removedNames = list.filter((n) => removedIds.includes(n.id)).map((n) => n.name);
       toast.success(
         removedIds.length === 1
-          ? `"${list[0].name}" movido para a lixeira da VPS.`
-          : `${removedIds.length} itens movidos para a lixeira da VPS.`,
+          ? `"${removedNames[0]}" movido para a lixeira.`
+          : `${removedIds.length} itens movidos para a lixeira.`,
+        {
+          duration: 8000,
+          action: { label: 'Desfazer', onClick: () => handleUndoDelete(removedIds) },
+        },
       );
+    }
+  };
+
+  // Desfazer a exclusão: a lixeira pessoal permite que quem excluiu restaure
+  const handleUndoDelete = async (ids) => {
+    let restored = 0;
+    for (const id of ids) {
+      try {
+        await microservicesApi.restoreMyStorageTrash(id);
+        restored += 1;
+      } catch (err) {
+        toast.error(err?.message || 'Não foi possível desfazer a exclusão.');
+      }
+    }
+    if (restored > 0) {
+      toast.success(restored === 1 ? 'Item restaurado.' : `${restored} itens restaurados.`);
+      await loadVaultOverview();
     }
   };
 
@@ -863,10 +1000,13 @@ const CloudVaultHub = () => {
     }
   };
 
+  // Gestores veem a lixeira da empresa; os demais, só o que eles excluíram
   const handleLoadTrash = async () => {
     setShowTrash(true);
     try {
-      const res = await microservicesApi.listStorageTrash();
+      const res = canManageAcl
+        ? await microservicesApi.listStorageTrash()
+        : await microservicesApi.listMyStorageTrash();
       setTrashNodes(res?.items || res?.trash || []);
     } catch (err) {
       toast.error(err?.message || 'Falha ao carregar lixeira.');
@@ -875,7 +1015,8 @@ const CloudVaultHub = () => {
 
   const handleRestoreTrashNode = async (nodeId) => {
     try {
-      await microservicesApi.restoreStorageTrash(nodeId);
+      if (canManageAcl) await microservicesApi.restoreStorageTrash(nodeId);
+      else await microservicesApi.restoreMyStorageTrash(nodeId);
       setTrashNodes((prev) => prev.filter((t) => t.id !== nodeId));
       toast.success('Item restaurado da lixeira.');
       await loadVaultOverview();
@@ -1611,7 +1752,7 @@ const CloudVaultHub = () => {
                       disabled={!canConnect}
                       value={connForm.endpointUrl}
                       onChange={(e) => setConnForm((p) => ({ ...p, endpointUrl: e.target.value }))}
-                      placeholder="http://IP-DA-VPS:9443"
+                      placeholder="https://IP-DA-VPS:9443"
                       className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 px-3 py-2 text-xs"
                     />
                   </div>
@@ -1628,6 +1769,26 @@ const CloudVaultHub = () => {
                       placeholder="Preservado automaticamente ao gerar script"
                       className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 px-3 py-2 text-xs"
                     />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label htmlFor="vps-tls-fp" className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1">
+                      Impressão digital TLS (SHA-256)
+                    </label>
+                    <input
+                      id="vps-tls-fp"
+                      type="text"
+                      disabled={!canConnect}
+                      value={connForm.tlsFingerprint}
+                      onChange={(e) => setConnForm((p) => ({ ...p, tlsFingerprint: e.target.value }))}
+                      placeholder="Cole a linha 'TLS SHA-256' mostrada no fim do script de instalação"
+                      spellCheck={false}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 px-3 py-2 text-xs font-mono"
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-zinc-400">
+                      {/^https:\/\//i.test(String(connForm.endpointUrl || '').trim())
+                        ? 'A plataforma só aceita o certificado com esta impressão digital. Em branco, a do primeiro teste de conexão é registrada.'
+                        : 'Endpoint em http:// trafega os arquivos sem criptografia. Reinstale o agente com o script atual para usar https://.'}
+                    </p>
                   </div>
                 </div>
               )}
@@ -1956,7 +2117,8 @@ const CloudVaultHub = () => {
           onLoadVersions={handleLoadVersions}
           onRestoreVersion={handleRestoreVersion}
           onRestoreTrashNode={handleRestoreTrashNode}
-          onPurgeTrashNode={handlePurgeTrashNode}
+          onPurgeTrashNode={canManageAcl ? handlePurgeTrashNode : undefined}
+          trashScope={canManageAcl ? 'company' : 'mine'}
           onOpenSheet={handleOpenSheetFromExplorer}
           onCreateSheet={handleCreateSheetInFolder}
           shareLinks={shareLinks}

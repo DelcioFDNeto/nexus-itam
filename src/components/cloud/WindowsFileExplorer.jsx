@@ -273,6 +273,7 @@ export default function WindowsFileExplorer({
   onRestoreVersion,
   onRestoreTrashNode,
   onPurgeTrashNode,
+  trashScope = 'company', // 'company' (gestores) | 'mine' (lixeira pessoal)
   onOpenSheet,
   onCreateSheet,
   shareLinks = [],
@@ -311,6 +312,22 @@ export default function WindowsFileExplorer({
 
   // Context menu (right-click)
   const [contextMenu, setContextMenu] = useState(null); // { x, y, node | null }
+
+  // Confirmação de exclusão definitiva na lixeira (não tem volta)
+  const [pendingPurge, setPendingPurge] = useState(null); // trash node | null
+
+  // Confirmação de exclusão (Delete, botões e menu de contexto passam por aqui)
+  const [pendingDelete, setPendingDelete] = useState(null); // node[] | null
+  const confirmDeleteRef = useRef(null);
+  const requestDelete = useCallback((list) => {
+    const items = (Array.isArray(list) ? list : [list]).filter(Boolean);
+    if (items.length === 0) return;
+    setContextMenu(null);
+    setPendingDelete(items);
+  }, []);
+  useEffect(() => {
+    if (pendingDelete) confirmDeleteRef.current?.focus();
+  }, [pendingDelete]);
 
   // Quick Share Link modal
   const [shareModalNode, setShareModalNode] = useState(null);
@@ -857,7 +874,7 @@ export default function WindowsFileExplorer({
     }
     if (e.key === 'Delete' && selectedNodes.length > 0 && canWrite && !showTrash) {
       e.preventDefault();
-      onDeleteNodes?.(selectedNodes);
+      requestDelete(selectedNodes);
       return;
     }
     if (e.key === 'Enter' && primarySelectedNode && !showTrash) {
@@ -964,7 +981,18 @@ export default function WindowsFileExplorer({
 
   const allVisibleSelected =
     displayedNodes.length > 0 && displayedNodes.every((n) => selectedNodeIds.includes(n.id));
-  const primaryCanDownload = primarySelectedNode && !isFolderNode(primarySelectedNode) && primarySelectedNode.effectiveAccess !== 'viewer_online';
+  const primaryCanDownload =
+    selectedNodes.length === 1 && primarySelectedNode && primarySelectedNode.effectiveAccess !== 'viewer_online';
+  // ZIP: seleção atual, ou a pasta aberta inteira quando nada está selecionado
+  const zipTargetLabel =
+    selectedNodeIds.length > 1
+      ? `Baixar ${selectedNodeIds.length} itens em um ZIP`
+      : selectedNodeIds.length === 1
+        ? 'Baixar seleção em ZIP'
+        : currentFolderObj
+          ? `Baixar a pasta "${currentFolderObj.name}" em ZIP`
+          : '';
+  const canDownloadZip = !showTrash && Boolean(zipTargetLabel);
   const primaryLockedBy = primarySelectedNode ? getLockedBy(primarySelectedNode) : null;
 
   return (
@@ -1125,8 +1153,8 @@ export default function WindowsFileExplorer({
                 <button
                   type="button"
                   onClick={() => onDownloadNode?.(primarySelectedNode)}
-                  title="Baixar arquivo selecionado"
-                  aria-label="Baixar selecionado"
+                  title={isFolderNode(primarySelectedNode) ? 'Baixar pasta (.zip)' : 'Baixar arquivo selecionado'}
+                  aria-label={isFolderNode(primarySelectedNode) ? 'Baixar pasta em ZIP' : 'Baixar selecionado'}
                   className="p-2 rounded-lg text-slate-700 dark:text-zinc-200 hover:bg-slate-200/70 dark:hover:bg-zinc-800"
                 >
                   <Download size={15} />
@@ -1136,9 +1164,10 @@ export default function WindowsFileExplorer({
               <button
                 type="button"
                 onClick={() => onDownloadZip?.(selectedNodeIds)}
-                title="Baixar seleção em pacote ZIP"
-                aria-label="Baixar ZIP"
-                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-1"
+                disabled={!canDownloadZip}
+                title={canDownloadZip ? zipTargetLabel : 'Selecione arquivos ou abra uma pasta para baixar em ZIP'}
+                aria-label={canDownloadZip ? zipTargetLabel : 'Baixar ZIP'}
+                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1"
               >
                 <Archive size={14} />
                 <span className="hidden md:inline">ZIP</span>
@@ -1195,7 +1224,7 @@ export default function WindowsFileExplorer({
                 <button
                   type="button"
                   disabled={selectedNodes.length === 0}
-                  onClick={() => onDeleteNodes?.(selectedNodes)}
+                  onClick={() => requestDelete(selectedNodes)}
                   title="Mover para a Lixeira (Delete)"
                   aria-label="Excluir selecionados"
                   className="p-2 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-35 disabled:pointer-events-none"
@@ -1830,7 +1859,7 @@ export default function WindowsFileExplorer({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    onDeleteNodes?.([node]);
+                                    requestDelete([node]);
                                   }}
                                   title="Excluir (enviar para Lixeira)"
                                   aria-label={`Excluir ${node.name}`}
@@ -1978,7 +2007,17 @@ export default function WindowsFileExplorer({
             <div className="flex-1 p-4 space-y-3 overflow-auto">
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
                 <span>
-                  Itens na Lixeira (.nexus_trash) ficam retidos por até <strong>30 dias</strong> antes da limpeza definitiva.
+                  {trashScope === 'mine' ? (
+                    <>
+                      Aqui ficam os itens que <strong>você</strong> excluiu. Eles podem ser restaurados por{' '}
+                      <strong>30 dias</strong>; depois são apagados de vez.
+                    </>
+                  ) : (
+                    <>
+                      Itens excluídos ficam na lixeira por <strong>30 dias</strong> e depois são apagados de vez
+                      automaticamente.
+                    </>
+                  )}
                 </span>
                 <button
                   type="button"
@@ -2006,6 +2045,11 @@ export default function WindowsFileExplorer({
                         <p className="text-[11px] font-mono text-slate-500 truncate">
                           Origem: {t.originalVirtualPath || t.virtualPath || '/'} • {formatBytes(t.sizeBytes ?? t.size_bytes)}
                         </p>
+                        {t.purgeAt && (
+                          <p className="text-[11px] text-slate-500">
+                            Apagado de vez em {new Date(t.purgeAt).toLocaleDateString('pt-BR')}
+                          </p>
+                        )}
                       </div>
                       <div className="flex items-center gap-2">
                         <button
@@ -2016,14 +2060,16 @@ export default function WindowsFileExplorer({
                           <RotateCcw size={12} />
                           <span>Restaurar</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => onPurgeTrashNode?.(t.id)}
-                          className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white font-bold inline-flex items-center gap-1"
-                        >
-                          <Trash2 size={12} />
-                          <span>Expurgar</span>
-                        </button>
+                        {onPurgeTrashNode && (
+                          <button
+                            type="button"
+                            onClick={() => setPendingPurge(t)}
+                            className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white font-bold inline-flex items-center gap-1"
+                          >
+                            <Trash2 size={12} />
+                            <span>Excluir de vez</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -2120,14 +2166,14 @@ export default function WindowsFileExplorer({
                           <span>Editar no PC (Excel / Auto-Sync)</span>
                         </button>
                       )}
-                      {!folder && !isViewerOnline && (
+                      {!isViewerOnline && (
                         <button
                           type="button"
                           onClick={() => onDownloadNode?.(inspectorNode)}
                           className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold flex items-center justify-center gap-1"
                         >
-                          <Download size={13} />
-                          <span>Baixar</span>
+                          {folder ? <Archive size={13} /> : <Download size={13} />}
+                          <span>{folder ? 'Baixar (.zip)' : 'Baixar'}</span>
                         </button>
                       )}
                       {!folder && kind.isSpreadsheet && onOpenSheet && (
@@ -2361,7 +2407,7 @@ export default function WindowsFileExplorer({
                     </button>
                   )}
 
-                  {!folder && !isViewerOnline && (
+                  {!isViewerOnline && (
                     <button
                       type="button"
                       role="menuitem"
@@ -2371,8 +2417,8 @@ export default function WindowsFileExplorer({
                       }}
                       className="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2.5"
                     >
-                      <Download size={14} />
-                      <span>Baixar</span>
+                      {folder ? <Archive size={14} /> : <Download size={14} />}
+                      <span>{folder ? 'Baixar (.zip)' : 'Baixar'}</span>
                     </button>
                   )}
 
@@ -2510,7 +2556,7 @@ export default function WindowsFileExplorer({
                         role="menuitem"
                         onClick={() => {
                           setContextMenu(null);
-                          onDeleteNodes?.([node]);
+                          requestDelete([node]);
                         }}
                         className="w-full px-3 py-1.5 text-left hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-between font-semibold"
                       >
@@ -2631,6 +2677,124 @@ export default function WindowsFileExplorer({
         onOpenSheet={onOpenSheet}
         onOpenDesktopEdit={onEditOnDesktop}
       />
+
+      {/* CONFIRMAÇÃO DE EXCLUSÃO DEFINITIVA (LIXEIRA) */}
+      {pendingPurge && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setPendingPurge(null)}
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="vfs-purge-title"
+            aria-describedby="vfs-purge-desc"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Escape') setPendingPurge(null);
+            }}
+            className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#111113] p-5 space-y-4 shadow-2xl"
+          >
+            <h4 id="vfs-purge-title" className="text-sm font-black flex items-center gap-2">
+              <Trash2 size={16} className="text-rose-600 dark:text-rose-400" />
+              <span>{`Excluir "${pendingPurge.name}" de vez?`}</span>
+            </h4>
+            <p id="vfs-purge-desc" className="text-xs text-slate-600 dark:text-zinc-400">
+              O item e todas as versões dele serão apagados da VPS. Isso não pode ser desfeito.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingPurge(null)}
+                className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-zinc-800"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => {
+                  const target = pendingPurge;
+                  setPendingPurge(null);
+                  onPurgeTrashNode?.(target.id);
+                }}
+                className="min-h-[36px] px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+              >
+                Excluir de vez
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRMAÇÃO DE EXCLUSÃO */}
+      {pendingDelete && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setPendingDelete(null)}
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="vfs-delete-title"
+            aria-describedby="vfs-delete-desc"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              // Não deixa Enter/Delete/Esc chegarem aos atalhos do explorador
+              e.stopPropagation();
+              if (e.key === 'Escape') setPendingDelete(null);
+            }}
+            className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#111113] p-5 space-y-4 shadow-2xl"
+          >
+            <h4 id="vfs-delete-title" className="text-sm font-black flex items-center gap-2">
+              <Trash2 size={16} className="text-rose-600 dark:text-rose-400" />
+              <span>
+                {pendingDelete.length === 1
+                  ? `Mover "${pendingDelete[0].name}" para a lixeira?`
+                  : `Mover ${pendingDelete.length} itens para a lixeira?`}
+              </span>
+            </h4>
+            <div id="vfs-delete-desc" className="space-y-2 text-xs text-slate-600 dark:text-zinc-400">
+              {pendingDelete.length > 1 && (
+                <ul className="max-h-28 overflow-auto rounded-lg bg-slate-50 dark:bg-zinc-900 px-3 py-2 space-y-0.5">
+                  {pendingDelete.slice(0, 8).map((n) => (
+                    <li key={n.id} className="truncate">
+                      {n.name}
+                    </li>
+                  ))}
+                  {pendingDelete.length > 8 && <li>e mais {pendingDelete.length - 8}…</li>}
+                </ul>
+              )}
+              {pendingDelete.some((n) => isFolderNode(n)) && (
+                <p>Pastas vão para a lixeira com tudo o que têm dentro.</p>
+              )}
+              <p>Você pode desfazer logo em seguida ou restaurar pela Lixeira por 30 dias.</p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDelete(null)}
+                className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-zinc-800"
+              >
+                Cancelar
+              </button>
+              <button
+                ref={confirmDeleteRef}
+                type="button"
+                onClick={() => {
+                  const items = pendingDelete;
+                  setPendingDelete(null);
+                  onDeleteNodes?.(items);
+                }}
+                className="min-h-[36px] px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+              >
+                Mover para a lixeira
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* QUICK SHARE LINK MODAL */}
       {shareModalNode && (

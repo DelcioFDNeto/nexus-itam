@@ -389,3 +389,49 @@ CREATE TABLE IF NOT EXISTS storage_svc.desktop_edit_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_desktop_edit_sessions_tenant_node
     ON storage_svc.desktop_edit_sessions(tenant_id, node_id, created_at DESC);
+
+-- -----------------------------------------------------------------------------
+-- Sincronização (Fase 0): registro de mudanças do cofre e dispositivos de sync
+-- -----------------------------------------------------------------------------
+-- Cada alteração em um nó gera uma linha; o cliente de sync pede "o que mudou
+-- depois do número N". O seq é global, mas é gravado sob lock por empresa,
+-- então dentro de uma empresa a ordem de gravação é a ordem do seq.
+CREATE TABLE IF NOT EXISTS storage_svc.storage_changes (
+    seq BIGSERIAL PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    node_id UUID NOT NULL,
+    kind VARCHAR(24) NOT NULL,
+    subtree BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_storage_changes_tenant_seq
+    ON storage_svc.storage_changes(tenant_id, seq);
+
+-- Até onde o registro já foi podado: cursores mais antigos exigem ressincronizar
+CREATE TABLE IF NOT EXISTS storage_svc.storage_change_watermarks (
+    tenant_id VARCHAR(64) PRIMARY KEY,
+    pruned_through BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Um computador registrado para sincronizar: token de longa duração (só o hash
+-- fica guardado), revogável, que só troca por tokens de acesso ao cofre.
+CREATE TABLE IF NOT EXISTS auth_svc.sync_devices (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id VARCHAR(64) NOT NULL,
+    user_id VARCHAR(128) NOT NULL,
+    user_email VARCHAR(255) NOT NULL,
+    name VARCHAR(120) NOT NULL,
+    platform VARCHAR(40) NOT NULL DEFAULT 'windows',
+    refresh_token_hash VARCHAR(64) UNIQUE NOT NULL,
+    role_ceiling VARCHAR(32) NOT NULL DEFAULT 'collaborator',
+    last_seen_at TIMESTAMPTZ,
+    last_ip VARCHAR(64),
+    revoked_at TIMESTAMPTZ,
+    revoked_by_email VARCHAR(255),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_devices_tenant_user
+    ON auth_svc.sync_devices(tenant_id, user_email);

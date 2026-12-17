@@ -91,6 +91,48 @@ describe('F-08: Hybrid Driver — S3 / MinIO / R2 (SigV4) & WebDAV', () => {
     return res;
   }
 
+  // Upload retomável (escrita em streaming) + download nativo (leitura em streaming)
+  async function resumableRoundTrip(token, fileName, data) {
+    const created = await cluster.apiFetch(token, '/api/v1/storage/upload-sessions', {
+      method: 'POST',
+      body: { parentId: null, fileName, sizeBytes: data.length, sha256: crypto.createHash('sha256').update(data).digest('hex') },
+    });
+    expect(created.status).toBe(201);
+    const { sessionId } = created.data;
+    const chunk = 1024 * 1024;
+    for (let start = 0; start < data.length; start += chunk) {
+      const part = data.subarray(start, start + chunk);
+      const res = await cluster.apiFetch(token, `/api/v1/storage/upload-sessions/${sessionId}`, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-range': `bytes ${start}-${start + part.length - 1}/${data.length}`,
+        },
+        body: part,
+      });
+      expect(res.status).toBe(200);
+    }
+    const done = await cluster.apiFetch(token, `/api/v1/storage/upload-sessions/${sessionId}/complete`, { method: 'POST', body: {} });
+    expect(done.status).toBe(201);
+    const prep = await cluster.apiFetch(token, '/api/v1/storage/downloads', { method: 'POST', body: { nodeIds: [done.data.node.id] } });
+    expect(prep.status).toBe(201);
+    const dl = await cluster.apiFetch(null, prep.data.downloadPath);
+    expect(dl.status).toBe(200);
+    expect(dl.buffer.equals(data)).toBe(true);
+  }
+
+  describe('Tier 0 — streaming (upload retomável e download nativo)', () => {
+    it('S3 e WebDAV gravam e leem em streaming sem diferença de bytes', async () => {
+      const s3Token = cluster.createUserToken({ sub: 'f08-stream-s3', email: 'stream.s3@iso.example.com', role: 'owner', tenantId: 'tenant-f08-stream-s3' });
+      await connectS3(s3Token);
+      await resumableRoundTrip(s3Token, 'stream-s3.bin', crypto.randomBytes(3 * 1024 * 1024 + 7));
+
+      const davToken = cluster.createUserToken({ sub: 'f08-stream-dav', email: 'stream.dav@iso.example.com', role: 'owner', tenantId: 'tenant-f08-stream-dav' });
+      await connectWebDav(davToken);
+      await resumableRoundTrip(davToken, 'stream-dav.bin', crypto.randomBytes(2 * 1024 * 1024 + 3));
+    });
+  });
+
   describe('Tier 1 — S3 SigV4 & WebDAV Connection, CRUD & Range 206', () => {
     it('T1.1 — configures S3 connection, masks secretKey, and executes SigV4 HeadBucket test', async () => {
       const token = cluster.createUserToken({

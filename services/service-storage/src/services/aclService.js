@@ -46,6 +46,41 @@ export function applyGlobalRoleCeiling(user, resolvedLevel) {
   return resolvedLevel;
 }
 
+function normalizeDepartmentName(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Setor de TI? Com NEXUS_IT_DEPARTMENTS definido (lista separada por vírgula),
+ * vale só a lista. Sem ela, reconhece "TI"/"IT" como palavra inteira,
+ * "Tecnologia..." e "Infraestrutura". Antes a regra era `includes('ti')`, que
+ * também pegava Logística, Marketing e Administrativo.
+ */
+export function isItDepartment(department) {
+  const dept = normalizeDepartmentName(department);
+  if (!dept) return false;
+  const configured = String(process.env.NEXUS_IT_DEPARTMENTS || '')
+    .split(',')
+    .map(normalizeDepartmentName)
+    .filter(Boolean);
+  if (configured.length > 0) return configured.includes(dept);
+  return (
+    /(^|[^a-z0-9])(ti|it)([^a-z0-9]|$)/.test(dept) ||
+    dept.startsWith('tecnologia') ||
+    dept.includes('infraestrutura')
+  );
+}
+
+function personalFolderOwner(vPath) {
+  if (!vPath.startsWith('/Espaco-Pessoal/')) return null;
+  return (vPath.slice('/Espaco-Pessoal/'.length).split('/')[0] || '').toLowerCase();
+}
+
 function defaultImplicitAccessForPath(user, virtualPath) {
   const role = String(user?.role || '').toLowerCase();
   const email = String(user?.email || '').toLowerCase();
@@ -56,11 +91,15 @@ function defaultImplicitAccessForPath(user, virtualPath) {
     return 'full_control';
   }
 
+  // Espaço Pessoal é privado: só o dono (e owner/admin/gestor acima) acessa
+  const personalOwner = personalFolderOwner(vPath);
+  if (personalOwner !== null) {
+    return email && personalOwner === email ? 'full_control' : 'none';
+  }
+
   if (['operator', 'member'].includes(role)) {
     if (vPath === '/Cofre-TI-Infra' || vPath.startsWith('/Cofre-TI-Infra/')) {
-      return department.toLowerCase().includes('ti') || department.toLowerCase().includes('tecnologia')
-        ? 'editor'
-        : 'reader';
+      return isItDepartment(department) ? 'editor' : 'reader';
     }
     return 'editor';
   }
@@ -171,12 +210,16 @@ export async function resolveEffectiveNodeAccess(tenantId, user, node, { nodesMa
   const isInsideSectorOrPersonal =
     vPath.startsWith('/Setores/') || vPath.startsWith('/Espaco-Pessoal/');
 
+  const isInsidePersonal = vPath.startsWith('/Espaco-Pessoal/');
   for (const item of chain) {
     const itemPath = item.virtual_path || item.virtualPath || '/';
+    // Regras da raiz /Setores ou /Espaco-Pessoal não descem para a pasta de
+    // outro setor/pessoa. Para o Espaço Pessoal isso vale a todos os papéis
+    // abaixo de gestor (owner/admin já retornaram acima).
     if (
-      role === 'collaborator' &&
       isInsideSectorOrPersonal &&
-      (itemPath === '/Setores' || itemPath === '/Espaco-Pessoal')
+      ((role === 'collaborator' && (itemPath === '/Setores' || itemPath === '/Espaco-Pessoal')) ||
+        (role !== 'manager' && isInsidePersonal && itemPath === '/Espaco-Pessoal'))
     ) {
       // Do not inherit root /Setores or /Espaco-Pessoal 'reader' rule into another sector's or user's subfolder
       break;
@@ -195,6 +238,68 @@ export async function resolveEffectiveNodeAccess(tenantId, user, node, { nodesMa
 
   const fallback = defaultImplicitAccessForPath(user, vPath);
   return applyGlobalRoleCeiling(user, fallback);
+}
+
+/**
+ * Resolve o acesso de muitos nós de uma vez (listagens, ZIP, cópia de pasta).
+ * Mesmo resultado de resolveEffectiveNodeAccess, mas guarda o "acesso herdado"
+ * de cada pasta: cada nó custa O(1) em vez de subir a árvore inteira.
+ */
+export function createAccessResolver(tenantId, user, { nodesMap, aclsByNodeId } = {}) {
+  const role = String(user?.role || '').toLowerCase();
+  const memo = new Map(); // `${flags}|${nodeId}` -> regra mais próxima (ou null)
+
+  async function rulesFor(item) {
+    if (aclsByNodeId && aclsByNodeId.has(item.id)) return aclsByNodeId.get(item.id) || [];
+    return storageRepo.listNodeAcls(tenantId, item.id);
+  }
+
+  return async function resolve(node) {
+    if (!user || isZeroKnowledgeRestricted(user)) return 'none';
+    if (role === 'owner' || role === 'admin') return 'full_control';
+    if (!node) {
+      return applyGlobalRoleCeiling(user, ['manager', 'operator', 'member'].includes(role) ? 'editor' : 'reader');
+    }
+
+    const vPath = node.virtual_path || node.virtualPath || '/';
+    const insideSectorOrPersonal = vPath.startsWith('/Setores/') || vPath.startsWith('/Espaco-Pessoal/');
+    const insidePersonal = vPath.startsWith('/Espaco-Pessoal/');
+    const flags = `${insideSectorOrPersonal ? 1 : 0}${insidePersonal ? 1 : 0}`;
+    const stopsAt = (itemPath) =>
+      insideSectorOrPersonal &&
+      ((role === 'collaborator' && (itemPath === '/Setores' || itemPath === '/Espaco-Pessoal')) ||
+        (role !== 'manager' && insidePersonal && itemPath === '/Espaco-Pessoal'));
+
+    // Sobe até achar um ancestral já resolvido, um ponto de corte ou a raiz
+    const pending = [];
+    let inherited = null;
+    let cur = node;
+    const visited = new Set();
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      const key = `${flags}|${cur.id}`;
+      if (memo.has(key)) {
+        inherited = memo.get(key);
+        break;
+      }
+      if (stopsAt(cur.virtual_path || cur.virtualPath || '/')) break;
+      pending.push(cur);
+      const parentId = cur.parent_id ?? cur.parentId ?? null;
+      if (!parentId) break;
+      cur = nodesMap && nodesMap.has(parentId) ? nodesMap.get(parentId) : await storageRepo.getNodeById(tenantId, parentId);
+    }
+
+    // Desce aplicando a regra mais próxima (a de baixo vence)
+    let nearest = inherited;
+    for (let i = pending.length - 1; i >= 0; i -= 1) {
+      const item = pending[i];
+      const matched = matchAclRulesOnSingleNode(user, await rulesFor(item));
+      if (matched !== null) nearest = matched;
+      memo.set(`${flags}|${item.id}`, nearest);
+    }
+
+    return applyGlobalRoleCeiling(user, nearest ?? defaultImplicitAccessForPath(user, vPath));
+  };
 }
 
 export function canAccessLevelPerform(accessLevel, requiredAction, { user, node } = {}) {

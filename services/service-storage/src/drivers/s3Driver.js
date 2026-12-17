@@ -4,11 +4,81 @@
 // =============================================================================
 
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import { Readable } from 'node:stream';
 import { normalizeVirtualVaultPath } from '../../../shared/security.js';
 import { parseHttpByteRange } from './sftpDriver.js';
 
+// PUT com corpo em streaming e Content-Length conhecido (o fetch do Node
+// usaria transfer-encoding chunked, que o S3 recusa).
+function streamPut(url, headers, openSource) {
+  const parsed = new URL(url);
+  const transport = parsed.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      fn(v);
+    };
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'PUT',
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => done(resolve, { status: res.statusCode || 500, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', (e) => done(reject, e));
+      },
+    );
+    req.setTimeout(120_000, () => req.destroy(new Error('Sem resposta por 2 min durante o envio.')));
+    req.on('error', (e) => done(reject, e));
+    const source = openSource();
+    source.on('error', (e) => {
+      req.destroy(e);
+      done(reject, e);
+    });
+    source.pipe(req);
+  });
+}
+
 function sha256Hex(data) {
   return crypto.createHash('sha256').update(data || Buffer.alloc(0)).digest('hex');
+}
+
+// GET em streaming: o limite de tempo vale só até os cabeçalhos chegarem; o
+// corpo segue enquanto houver dados (o fetch do Node aborta após inatividade).
+async function fetchBodyStream(url, { headers = {}, headerTimeoutMs = 15_000, label = 'storage' } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('timeout')), headerTimeoutMs);
+  let res;
+  try {
+    res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
+  } catch (err) {
+    clearTimeout(timer);
+    const wrapped = new Error(`Falha ao ler do ${label} (${err?.message || 'offline'}).`);
+    wrapped.statusCode = 502;
+    throw wrapped;
+  }
+  clearTimeout(timer);
+  if (res.status !== 200 || !res.body) {
+    try {
+      await res.arrayBuffer();
+    } catch {
+      /* ignore */
+    }
+    const err = new Error(`Arquivo não encontrado no ${label} (${res.status}).`);
+    err.statusCode = res.status === 404 ? 404 : res.status === 401 || res.status === 403 ? res.status : 502;
+    throw err;
+  }
+  return Readable.fromWeb(res.body);
 }
 
 function hmacSha256(key, data) {
@@ -23,13 +93,15 @@ export function signAwsV4Headers({
   region = 'us-east-1',
   service = 's3',
   payload = Buffer.alloc(0),
+  payloadHash: payloadHashOverride = null,
   extraHeaders = {},
 }) {
   const parsed = new URL(url);
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
   const dateStamp = amzDate.slice(0, 8);
-  const payloadHash = sha256Hex(payload);
+  // UNSIGNED-PAYLOAD: envio em streaming, cujo hash não é conhecido de antemão
+  const payloadHash = payloadHashOverride || sha256Hex(payload);
 
   const headersToSign = {
     host: parsed.host,
@@ -228,6 +300,46 @@ function createS3Driver(endpointUrl, rootPath, connection, credentials) {
       };
     },
 
+    async writeStream(virtualPath, openSource, { size } = {}) {
+      if (Number(size) > 5 * 1024 * 1024 * 1024) {
+        const err = new Error('No S3, arquivos acima de 5 GB exigem upload multipart (ainda não suportado).');
+        err.code = 'S3_SINGLE_PUT_LIMIT';
+        err.statusCode = 413;
+        throw err;
+      }
+      const key = toObjectKey(virtualPath);
+      const url = `${endpointUrl}/${encodeURIComponent(bucket)}/${encodeKeyPath(key)}`;
+      const signed = signAwsV4Headers({
+        method: 'PUT',
+        url,
+        accessKey,
+        secretKey,
+        region,
+        payloadHash: 'UNSIGNED-PAYLOAD',
+      });
+      const res = await streamPut(url, { ...signed, 'content-length': String(size) }, openSource);
+      if (res.status < 200 || res.status >= 300) {
+        const err = new Error(`Falha no upload S3 em streaming (${res.status})`);
+        err.statusCode = res.status >= 500 ? 502 : res.status;
+        throw err;
+      }
+      return { ok: true, size };
+    },
+
+    async createReadStream(virtualPath) {
+      const key = toObjectKey(virtualPath);
+      const url = `${endpointUrl}/${encodeURIComponent(bucket)}/${encodeKeyPath(key)}`;
+      const headers = signAwsV4Headers({
+        method: 'GET',
+        url,
+        accessKey,
+        secretKey,
+        region,
+        payload: Buffer.alloc(0),
+      });
+      return fetchBodyStream(url, { headers, label: 'S3' });
+    },
+
     async copy(fromVirtualPath, toVirtualPath) {
       const srcKey = toObjectKey(fromVirtualPath);
       const dstKey = toObjectKey(toVirtualPath);
@@ -399,6 +511,30 @@ function createWebDavDriver(endpointUrl, rootPath, connection, credentials) {
         contentRange: res.headers.get('content-range') || null,
         acceptRanges: res.headers.get('accept-ranges') || 'bytes',
       };
+    },
+
+    async writeStream(virtualPath, openSource, { size } = {}) {
+      const vPath = normalizeVirtualVaultPath(virtualPath);
+      const parts = vPath.split('/').filter(Boolean);
+      if (parts.length > 1) await this.mkdir(`/${parts.slice(0, -1).join('/')}`);
+      const res = await streamPut(
+        toDavUrl(vPath),
+        { Authorization: buildAuthHeader(), 'content-length': String(size), 'content-type': 'application/octet-stream' },
+        openSource,
+      );
+      if (res.status < 200 || res.status >= 300) {
+        const err = new Error(`Falha no WebDAV PUT em streaming (${res.status})`);
+        err.statusCode = res.status === 401 || res.status === 403 ? res.status : 502;
+        throw err;
+      }
+      return { ok: true, size };
+    },
+
+    async createReadStream(virtualPath) {
+      return fetchBodyStream(toDavUrl(virtualPath), {
+        headers: { Authorization: buildAuthHeader() },
+        label: 'WebDAV',
+      });
     },
 
     async rename(fromVirtualPath, toVirtualPath) {

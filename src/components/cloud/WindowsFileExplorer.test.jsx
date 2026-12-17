@@ -267,4 +267,53 @@ describe('WindowsFileExplorer (UX Estilo Windows Nativo)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Gerenciar permissões da pasta' }));
     expect(onOpenPermissions).toHaveBeenCalledWith(expect.objectContaining({ id: 'f-setores' }));
   });
+
+  it('botão ZIP: desabilitado na raiz sem seleção, baixa a seleção ou a pasta aberta', () => {
+    const onDownloadZip = vi.fn();
+    render(<StatefulHarness onDownloadZip={onDownloadZip} />);
+
+    const zipAtRoot = screen.getByRole('button', { name: 'Baixar ZIP' });
+    expect(zipAtRoot).toBeDisabled();
+
+    fireEvent.click(screen.getByTestId('vfs-node-Manual-TI.pdf'));
+    const zipWithSelection = screen.getByRole('button', { name: 'Baixar seleção em ZIP' });
+    expect(zipWithSelection).not.toBeDisabled();
+    fireEvent.click(zipWithSelection);
+    expect(onDownloadZip).toHaveBeenCalledWith(['doc-1']);
+
+    // Dentro de uma pasta, sem seleção, o ZIP leva a pasta inteira
+    fireEvent.doubleClick(screen.getByTestId('vfs-node-Setores'));
+    const zipFolder = screen.getByRole('button', { name: 'Baixar a pasta "Setores" em ZIP' });
+    fireEvent.click(zipFolder);
+    expect(onDownloadZip).toHaveBeenLastCalledWith([]);
+  });
+
+  it('excluir pede confirmação (tecla Delete e menu) e só apaga ao confirmar', () => {
+    const onDeleteNodes = vi.fn();
+    render(<StatefulHarness onDeleteNodes={onDeleteNodes} />);
+
+    fireEvent.click(screen.getByTestId('vfs-node-Manual-TI.pdf'));
+    fireEvent.keyDown(screen.getByLabelText('Explorador de Arquivos Windows Nexus Vault'), { key: 'Delete' });
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveTextContent('Mover "Manual-TI.pdf" para a lixeira?');
+    expect(onDeleteNodes).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(onDeleteNodes).not.toHaveBeenCalled();
+
+    fireEvent.contextMenu(screen.getByTestId('vfs-node-Setores'), { clientX: 120, clientY: 120 });
+    fireEvent.click(screen.getByRole('menuitem', { name: /Excluir/ }));
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('Pastas vão para a lixeira');
+    fireEvent.click(screen.getByRole('button', { name: 'Mover para a lixeira' }));
+    expect(onDeleteNodes).toHaveBeenCalledWith([expect.objectContaining({ id: 'f-setores' })]);
+  });
+
+  it('menu de contexto de pasta oferece "Baixar (.zip)"', () => {
+    const onDownloadNode = vi.fn();
+    render(<StatefulHarness onDownloadNode={onDownloadNode} />);
+    fireEvent.contextMenu(screen.getByTestId('vfs-node-Setores'), { clientX: 120, clientY: 120 });
+    fireEvent.click(screen.getByRole('menuitem', { name: /Baixar \(\.zip\)/ }));
+    expect(onDownloadNode).toHaveBeenCalledWith(expect.objectContaining({ id: 'f-setores' }));
+  });
 });

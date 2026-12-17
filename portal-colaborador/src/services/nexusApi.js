@@ -343,6 +343,24 @@ export const portalApi = {
   },
   downloadStorageFile: (nodeId) =>
     request(`/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/download`),
+  // Lixeira pessoal: restaurar o que a própria pessoa excluiu
+  listMyStorageTrash: () => request('/api/v1/storage/my-trash'),
+  restoreMyStorageTrash: (nodeId) =>
+    request(`/api/v1/storage/my-trash/${encodeURIComponent(nodeId)}/restore`, { method: 'POST', body: {} }),
+  // Download nativo (arquivo ou pasta em ZIP) com ticket de uso único
+  prepareStorageDownload: ({ nodeIds = [], archiveName, forceZip = false } = {}) =>
+    request('/api/v1/storage/downloads', {
+      method: 'POST',
+      body: {
+        nodeIds,
+        ...(archiveName ? { archiveName } : {}),
+        forceZip: Boolean(forceZip),
+        tzOffsetMinutes: new Date().getTimezoneOffset(),
+      },
+    }),
+  getStorageDownloadStatus: (ticketId) =>
+    request(`/api/v1/storage/downloads/${encodeURIComponent(ticketId)}`),
+  buildStorageDownloadUrl: (downloadPath) => `${GATEWAY_BASE_URL}${downloadPath}`,
   previewStorageFile: (nodeId) =>
     request(`/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/preview`),
   deleteStorageNode: (nodeId) =>

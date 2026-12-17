@@ -8,9 +8,13 @@
 // =============================================================================
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 
 function sha256Hex(buf) {
@@ -129,6 +133,14 @@ export async function startNexusStorageNodeAgent({
   host = process.env.NEXUS_NODE_BIND || '0.0.0.0',
   maxSkewMs = Number(process.env.NEXUS_NODE_MAX_SKEW_MS || 60_000),
   maxBodyBytes = Number(process.env.NEXUS_NODE_MAX_BODY_BYTES || 120 * 1024 * 1024),
+  // TLS: o instalador gera um certificado autoassinado; a plataforma confere a
+  // impressão digital SHA-256 (pinning), então não depende de autoridade certificadora.
+  tlsCertPath = process.env.NEXUS_NODE_TLS_CERT || '',
+  tlsKeyPath = process.env.NEXUS_NODE_TLS_KEY || '',
+  tlsCert = null,
+  tlsKey = null,
+  // Escrita em streaming (upload retomável da plataforma): sem limite de memória
+  maxStreamBytes = Number(process.env.NEXUS_NODE_MAX_STREAM_BYTES || 20 * 1024 * 1024 * 1024),
   logger = false,
 } = {}) {
   if (!hmacToken || String(hmacToken).trim().length < 16) {
@@ -284,6 +296,12 @@ export async function startNexusStorageNodeAgent({
   }
 
   function verifyAgentHmac(req, rawBody) {
+    return verifyAgentHmacWithBodyHash(req, sha256Hex(rawBody));
+  }
+
+  // Mesma assinatura do protocolo normal, mas com o hash do corpo declarado no
+  // cabeçalho (o corpo ainda vai chegar). O hash real é conferido no fim.
+  function verifyAgentHmacWithBodyHash(req, bodyHashHex) {
     const tsHeader = req.headers['x-nexus-ts'];
     const sigHeader = req.headers['x-nexus-sig'];
     if (!tsHeader || !sigHeader) {
@@ -295,7 +313,7 @@ export async function startNexusStorageNodeAgent({
       return { ok: false, status: 401, code: 'AUTH_EXPIRED', message: 'Timestamp outside anti-replay window' };
     }
 
-    const canonical = `${String(tsHeader)}.${req.method.toUpperCase()}.${req.url}.${sha256Hex(rawBody)}`;
+    const canonical = `${String(tsHeader)}.${req.method.toUpperCase()}.${req.url}.${bodyHashHex}`;
     const expectedSig = crypto.createHmac('sha256', safeToken).update(canonical, 'utf8').digest('hex');
 
     const providedBuf = Buffer.from(String(sigHeader).trim().toLowerCase(), 'utf8');
@@ -307,9 +325,83 @@ export async function startNexusStorageNodeAgent({
     return { ok: true };
   }
 
-  const server = http.createServer(async (req, res) => {
+  const certPem = tlsCert || (tlsCertPath ? fs.readFileSync(tlsCertPath) : null);
+  const keyPem = tlsKey || (tlsKeyPath ? fs.readFileSync(tlsKeyPath) : null);
+  const useTls = Boolean(certPem && keyPem);
+  const createServer = useTls
+    ? (handler) => https.createServer({ cert: certPem, key: keyPem, minVersion: 'TLSv1.2' }, handler)
+    : (handler) => http.createServer(handler);
+  const tlsFingerprint = useTls ? new crypto.X509Certificate(certPem).fingerprint256 : null;
+
+  async function handleStreamingWrite(req, res, parsedUrl) {
+    const declaredHash = String(req.headers['x-nexus-content-sha256'] || '').toLowerCase();
+    const declaredSize = Number(req.headers['content-length']);
+    const rejectEarly = (status, payload) => {
+      sendJson(res, status, payload);
+      req.resume();
+    };
+    if (!/^[0-9a-f]{64}$/.test(declaredHash) || !Number.isSafeInteger(declaredSize) || declaredSize < 0) {
+      return rejectEarly(400, { error: 'INVALID_STREAM_HEADERS', message: 'Content-Length e x-nexus-content-sha256 são obrigatórios.' });
+    }
+    const authResult = verifyAgentHmacWithBodyHash(req, declaredHash);
+    if (!authResult.ok) {
+      return rejectEarly(authResult.status, { error: authResult.code, message: authResult.message });
+    }
+    if (declaredSize > maxStreamBytes) {
+      return rejectEarly(413, { error: 'STREAM_TOO_LARGE', message: 'Arquivo maior que o limite do Storage Node.' });
+    }
+
+    const { absTarget, virtualNormalized } = resolveNodePath(requireNonEmptyPath(parsedUrl.searchParams.get('path'), 'path'));
+    await assertNoSymlinkEscape(absTarget);
+    const currentUsed = await getFastUsedBytes();
+    const existingSize = await computePathSize(absTarget);
+    if (currentUsed - existingSize + declaredSize > effectiveQuota) {
+      return rejectEarly(413, {
+        error: 'QUOTA_EXCEEDED',
+        message: 'Quota exceeded on storage node',
+        quotaBytes: effectiveQuota,
+        usedBytes: currentUsed,
+        requestedBytes: declaredSize,
+      });
+    }
+
+    await fsp.mkdir(path.dirname(absTarget), { recursive: true });
+    const tmpPath = `${absTarget}.nexus-upload-${crypto.randomBytes(6).toString('hex')}`;
+    const hasher = crypto.createHash('sha256');
+    let seen = 0;
+    const meter = new Transform({
+      transform(chunk, _enc, cb) {
+        seen += chunk.length;
+        if (seen > declaredSize) return cb(new Error('Corpo maior que o Content-Length declarado.'));
+        hasher.update(chunk);
+        return cb(null, chunk);
+      },
+    });
+    try {
+      await pipeline(req, meter, fs.createWriteStream(tmpPath, { flags: 'wx', mode: 0o640 }));
+    } catch (err) {
+      await fsp.rm(tmpPath, { force: true }).catch(() => {});
+      if (!res.headersSent) return sendJson(res, 400, { error: 'STREAM_ABORTED', message: err?.message || 'Envio interrompido.' });
+      return undefined;
+    }
+    if (seen !== declaredSize || hasher.digest('hex') !== declaredHash) {
+      await fsp.rm(tmpPath, { force: true }).catch(() => {});
+      return sendJson(res, 400, { error: 'CHECKSUM_MISMATCH', message: 'Conteúdo recebido não confere com o hash declarado.' });
+    }
+    // Troca atômica: quem lê o arquivo nunca vê uma versão pela metade
+    await fsp.rename(tmpPath, absTarget);
+    adjustUsedBytes(declaredSize - existingSize);
+    return sendJson(res, 201, { ok: true, path: virtualNormalized, sizeBytes: declaredSize, sha256: declaredHash });
+  }
+
+  const server = createServer(async (req, res) => {
     try {
       const method = String(req.method || 'GET').toUpperCase();
+      // Upload em streaming: tratado antes de ler o corpo inteiro para a memória
+      const earlyUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      if (method === 'PUT' && earlyUrl.pathname === '/files/stream') {
+        return await handleStreamingWrite(req, res, earlyUrl);
+      }
       const bodyLimitForMethod = ['GET', 'HEAD', 'DELETE'].includes(method) ? 1024 * 1024 : maxBodyBytes;
       const rawBody = await readRawBody(req, bodyLimitForMethod);
 
@@ -335,6 +427,8 @@ export async function startNexusStorageNodeAgent({
           totalBytes: effectiveQuota,
           pid: process.pid,
           nodeVersion: process.version,
+          capabilities: ['stream-write', 'stream-read'],
+          maxStreamBytes,
         });
       }
 
@@ -619,7 +713,10 @@ export async function startNexusStorageNodeAgent({
 
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
-  server.requestTimeout = 120_000;
+  // Sem limite de duração total (uploads de GB em link lento); a conexão cai
+  // após 2 min sem tráfego.
+  server.requestTimeout = 0;
+  server.setTimeout(120_000, (socket) => socket.destroy());
   server.on('connection', (socket) => {
     socket.setNoDelay(true);
     socket.setKeepAlive(true, 30_000);
@@ -636,7 +733,9 @@ export async function startNexusStorageNodeAgent({
 
   return {
     port: listenPort,
-    url: `http://${displayHost}:${listenPort}`,
+    url: `${useTls ? 'https' : 'http'}://${displayHost}:${listenPort}`,
+    tls: useTls,
+    tlsFingerprint,
     rootDir: resolvedRoot,
     quotaBytes: effectiveQuota,
     async stop() {
@@ -652,7 +751,11 @@ const isMainEntry =
 
 if (isMainEntry) {
   const agent = await startNexusStorageNodeAgent({ logger: true });
-  console.log(`[Nexus Storage Node] Ouvindo em ${process.env.NEXUS_NODE_BIND || '0.0.0.0'}:${agent.port} | Raiz: ${agent.rootDir}`);
+  console.log(
+    `[Nexus Storage Node] Ouvindo em ${agent.tls ? 'https' : 'http'}://${process.env.NEXUS_NODE_BIND || '0.0.0.0'}:${agent.port} | Raiz: ${agent.rootDir}`,
+  );
+  if (agent.tls) console.log(`[Nexus Storage Node] TLS SHA-256: ${agent.tlsFingerprint}`);
+  else console.warn('[Nexus Storage Node] AVISO: sem TLS. Os arquivos trafegam sem criptografia.');
   const shutdown = async () => {
     await agent.stop();
     process.exit(0);

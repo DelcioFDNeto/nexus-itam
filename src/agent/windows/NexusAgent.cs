@@ -7379,8 +7379,18 @@ namespace NexusITAM
         }
     }
 
+    internal enum VaultUploadOutcome
+    {
+        Unchanged,
+        Uploaded,
+        Failed,
+        SessionGone,
+        Locked
+    }
+
     internal class VaultEditJob
     {
+        public bool SessionLostNotified;
         public string SessionToken = "";
         public string ApiBase = "";
         public string FileName = "";
@@ -7439,6 +7449,7 @@ namespace NexusITAM
             {
                 AgentLog.Write("VaultSync init aviso: {0}", ex.Message);
             }
+            LoadPendingUploads();
             _worker = new Thread(Loop);
             _worker.IsBackground = true;
             _worker.Name = "NexusVaultSync";
@@ -7533,12 +7544,23 @@ namespace NexusITAM
         private void Loop()
         {
             AgentLog.Write("Nexus Vault Auto-Sync iniciado.");
+            try
+            {
+                // Sessões que ficaram para trás (agente fechado, queda de energia,
+                // reinício do Windows): nada editado se perde.
+                RecoverOrphanSessions();
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("VaultSync recuperacao aviso: {0}", ex.Message);
+            }
             while (_running)
             {
                 try
                 {
                     DrainInbox();
                     TickJobs();
+                    RetryPendingUploads();
                 }
                 catch (Exception ex)
                 {
@@ -7658,6 +7680,7 @@ namespace NexusITAM
             Directory.CreateDirectory(sessionDir);
             string localPath = Path.Combine(sessionDir, fileName);
             File.WriteAllBytes(localPath, fileBytes);
+            MarkAsDownloadedIfMacroCapable(localPath, apiBase);
 
             FileInfo fi = new FileInfo(localPath);
             VaultEditJob job = new VaultEditJob();
@@ -7672,6 +7695,7 @@ namespace NexusITAM
             job.LastHeartbeatUtc = DateTime.UtcNow;
             job.LastWriteSeenUtc = fi.LastWriteTimeUtc;
             job.LastLengthSeen = fi.Length;
+            WriteSessionMeta(job);
 
             try
             {
@@ -7750,6 +7774,20 @@ namespace NexusITAM
             {
                 if (job.Closed)
                 {
+                    // Sessão encerrada pelo servidor com o arquivo ainda aberto:
+                    // avisa uma vez e espera o usuário fechar para guardar a cópia.
+                    if (IsFileStillOpen(job))
+                    {
+                        if (!job.SessionLostNotified)
+                        {
+                            job.SessionLostNotified = true;
+                            if (_ui != null)
+                            {
+                                _ui.ShowVaultBalloon("Nexus Vault - Edicao encerrada", "A sessao de '" + job.FileName + "' expirou. Ao fechar o arquivo, suas alteracoes ficam guardadas em Documentos\\" + PendingFolderName + ".", ToolTipIcon.Warning);
+                            }
+                        }
+                        continue;
+                    }
                     finished.Add(job);
                     continue;
                 }
@@ -7881,17 +7919,28 @@ namespace NexusITAM
             return null;
         }
 
-        private void UploadJobIfChanged(VaultEditJob job)
+        private VaultUploadOutcome UploadJobIfChanged(VaultEditJob job)
         {
             job.Uploading = true;
             try
             {
                 job.Dirty = false;
                 byte[] bytes = ReadFileBytesWithRetry(job.LocalPath);
-                if (bytes == null || bytes.Length == 0) return;
+                if (bytes == null)
+                {
+                    // Arquivo existe mas nao pode ser lido agora (programa gravando): reagenda
+                    if (File.Exists(job.LocalPath))
+                    {
+                        job.Dirty = true;
+                        job.LastChangeSignalUtc = DateTime.UtcNow;
+                        return VaultUploadOutcome.Failed;
+                    }
+                    return VaultUploadOutcome.Unchanged;
+                }
+                if (bytes.Length == 0) return VaultUploadOutcome.Unchanged;
 
                 string hash = Crypto.Sha256HexBytes(bytes);
-                if (string.Equals(hash, job.LastHash, StringComparison.OrdinalIgnoreCase)) return;
+                if (string.Equals(hash, job.LastHash, StringComparison.OrdinalIgnoreCase)) return VaultUploadOutcome.Unchanged;
 
                 string uploadUrl = job.ApiBase + "/api/v1/storage/desktop-sessions/" + Uri.EscapeDataString(job.SessionToken) + "/upload";
                 HttpResult res = null;
@@ -7911,25 +7960,31 @@ namespace NexusITAM
                     job.LastHash = hash;
                     job.SyncCount++;
                     job.LastSyncedLocal = DateTime.Now;
+                    WriteSessionMeta(job);
                     string summary = "Salvo na VPS: '" + job.FileName + "' (v" + nextVer + " as " + job.LastSyncedLocal.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ")";
                     lock (_lock) _lastStatusLine = summary;
                     AgentLog.Write("VaultSync {0}", summary);
                     NotifyUi();
                     if (_ui != null) _ui.ShowVaultBalloon("Salvo na VPS - Nexus Vault", "'" + job.FileName + "' sincronizado (versao " + nextVer + ").", ToolTipIcon.Info);
+                    return VaultUploadOutcome.Uploaded;
                 }
-                else if (res != null && res.Status == 410)
+                if (res != null && (res.Status == 410 || res.Status == 404))
                 {
                     job.Closed = true;
                     AgentLog.Write("VaultSync sessao encerrada no servidor para {0}.", job.FileName);
+                    return VaultUploadOutcome.SessionGone;
                 }
-                else
+                if (res != null && res.Status == 423)
                 {
-                    int st = res != null ? res.Status : 0;
-                    AgentLog.Write("VaultSync upload falhou ({0}) para {1}: {2}", st, job.FileName, res != null ? Http.Brief(res.Body) : "");
-                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault Auto-Sync", "Falha ao salvar '" + job.FileName + "' na VPS (" + st + "). Sera tentado novamente.", ToolTipIcon.Warning);
-                    job.Dirty = true;
-                    job.LastChangeSignalUtc = DateTime.UtcNow.AddSeconds(5);
+                    AgentLog.Write("VaultSync {0} bloqueado por outra pessoa no servidor.", job.FileName);
+                    return VaultUploadOutcome.Locked;
                 }
+                int st = res != null ? res.Status : 0;
+                AgentLog.Write("VaultSync upload falhou ({0}) para {1}: {2}", st, job.FileName, res != null ? Http.Brief(res.Body) : "");
+                if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault Auto-Sync", "Falha ao salvar '" + job.FileName + "' na VPS (" + st + "). Sera tentado novamente.", ToolTipIcon.Warning);
+                job.Dirty = true;
+                job.LastChangeSignalUtc = DateTime.UtcNow.AddSeconds(5);
+                return VaultUploadOutcome.Failed;
             }
             finally
             {
@@ -7955,24 +8010,60 @@ namespace NexusITAM
                 try { job.Watcher.EnableRaisingEvents = false; job.Watcher.Dispose(); } catch { }
                 job.Watcher = null;
             }
+            VaultUploadOutcome outcome = VaultUploadOutcome.Unchanged;
             if (!job.Closed)
             {
-                UploadJobIfChanged(job);
-                try
+                outcome = UploadJobIfChanged(job);
+                // Só encerra a sessão (e libera o bloqueio) se o conteúdo chegou ao
+                // servidor; senão o bloqueio segura o arquivo até o reenvio.
+                if (outcome == VaultUploadOutcome.Unchanged || outcome == VaultUploadOutcome.Uploaded)
                 {
-                    string url = job.ApiBase + "/api/v1/storage/desktop-sessions/" + Uri.EscapeDataString(job.SessionToken) + "/close";
-                    Http.Send("POST", url, "{}", "application/json; charset=utf-8", null, 15000);
+                    CloseServerSession(job.ApiBase, job.SessionToken);
                 }
-                catch { }
                 job.Closed = true;
+            }
+            else if (HasUnsavedLocalChanges(job))
+            {
+                outcome = VaultUploadOutcome.SessionGone;
             }
             if (job.SpawnedProcess != null)
             {
                 try { job.SpawnedProcess.Dispose(); } catch { }
                 job.SpawnedProcess = null;
             }
+
+            bool unsaved = outcome == VaultUploadOutcome.Failed || outcome == VaultUploadOutcome.Locked || outcome == VaultUploadOutcome.SessionGone;
+            if (unsaved)
+            {
+                // Nunca apaga trabalho que não chegou ao servidor: guarda uma
+                // cópia visível ao usuário antes de limpar a pasta temporária.
+                string kept = KeepUnsavedCopy(job);
+                if (kept == null)
+                {
+                    AgentLog.Write("VaultSync: nao foi possivel guardar copia de {0}; pasta da sessao mantida em {1}.", job.FileName, job.SessionDir);
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Alteracoes nao salvas", "'" + job.FileName + "' nao foi salvo na nuvem. O arquivo continua em " + job.SessionDir + ".", ToolTipIcon.Error);
+                    return;
+                }
+                if (outcome == VaultUploadOutcome.Failed)
+                {
+                    EnqueuePendingUpload(job, kept);
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Envio pendente", "'" + job.FileName + "' ainda nao foi salvo na nuvem (sem conexao?). Vamos tentar de novo sozinhos; uma copia esta em Documentos\\" + PendingFolderName + ".", ToolTipIcon.Warning);
+                }
+                else
+                {
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Alteracoes nao salvas", "A sessao de '" + job.FileName + "' foi encerrada antes do envio. Suas alteracoes estao em Documentos\\" + PendingFolderName + ": envie pelo portal.", ToolTipIcon.Warning);
+                }
+            }
+
             // Limpeza segura do diretorio temporario de sessao
             try { if (Directory.Exists(job.SessionDir)) Directory.Delete(job.SessionDir, true); } catch { }
+
+            if (unsaved)
+            {
+                lock (_lock) _lastStatusLine = "Pendente: '" + job.FileName + "' guardado em Documentos\\" + PendingFolderName;
+                AgentLog.Write("VaultSync finalizado com pendencia: {0} ({1})", job.FileName, outcome);
+                return;
+            }
 
             string doneLine = "Edicao finalizada: '" + job.FileName + "' (v" + job.CurrentVersion + ") desbloqueado na VPS";
             lock (_lock) _lastStatusLine = doneLine;
@@ -7980,6 +8071,341 @@ namespace NexusITAM
             if (!silent && _ui != null)
             {
                 _ui.ShowVaultBalloon("Nexus Vault - Concluido", "'" + job.FileName + "' salvo e desbloqueado no servidor.", ToolTipIcon.Info);
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Proteção contra perda de edições: metadados da sessão, cópia de
+        // segurança visível ao usuário e fila de reenvio persistente.
+        // ---------------------------------------------------------------------
+        private const string SessionMetaName = ".nexus-session.dat";
+        private const string PendingFolderName = "Nexus Vault - Pendentes";
+        private static readonly byte[] VaultEntropy = Encoding.UTF8.GetBytes("NexusVault.DesktopSync.v1");
+
+        private class PendingVaultUpload
+        {
+            public string Token = "";
+            public string ApiBase = "";
+            public string FileName = "";
+            public string KeptPath = "";
+            public DateTime QueuedUtc = DateTime.UtcNow;
+            public DateTime NextAttemptUtc = DateTime.UtcNow;
+            public int Attempts;
+        }
+
+        private readonly List<PendingVaultUpload> _pending = new List<PendingVaultUpload>();
+
+        private static string PendingQueueFile
+        {
+            get { return Path.Combine(AgentPaths.VaultSyncDir, "pending-uploads.dat"); }
+        }
+
+        private static string PendingFolder
+        {
+            get
+            {
+                string docs = "";
+                try { docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments); } catch { }
+                if (string.IsNullOrEmpty(docs)) docs = AgentPaths.VaultSyncDir;
+                return Path.Combine(docs, PendingFolderName);
+            }
+        }
+
+        // Token da sessão fica cifrado com DPAPI do usuário (não vai em texto puro para o disco)
+        private static void WriteProtectedJson(string path, object value)
+        {
+            byte[] plain = Encoding.UTF8.GetBytes(Json.Serializer.Serialize(value));
+            byte[] cipher = ProtectedData.Protect(plain, VaultEntropy, DataProtectionScope.CurrentUser);
+            string tmp = path + ".tmp";
+            File.WriteAllBytes(tmp, cipher);
+            if (File.Exists(path)) File.Delete(path);
+            File.Move(tmp, path);
+        }
+
+        private static object ReadProtectedJson(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return null;
+                byte[] plain = ProtectedData.Unprotect(File.ReadAllBytes(path), VaultEntropy, DataProtectionScope.CurrentUser);
+                return Json.Serializer.DeserializeObject(Encoding.UTF8.GetString(plain));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void WriteSessionMeta(VaultEditJob job)
+        {
+            try
+            {
+                Dictionary<string, object> meta = new Dictionary<string, object>();
+                meta["token"] = job.SessionToken;
+                meta["apiBase"] = job.ApiBase;
+                meta["fileName"] = job.FileName;
+                meta["lastHash"] = job.LastHash;
+                meta["currentVersion"] = job.CurrentVersion;
+                WriteProtectedJson(Path.Combine(job.SessionDir, SessionMetaName), meta);
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("VaultSync metadados aviso ({0}): {1}", job.FileName, ex.Message);
+            }
+        }
+
+        private static bool HasUnsavedLocalChanges(VaultEditJob job)
+        {
+            byte[] bytes = ReadFileBytesWithRetry(job.LocalPath);
+            if (bytes == null || bytes.Length == 0) return false;
+            return !string.Equals(Crypto.Sha256HexBytes(bytes), job.LastHash, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string KeepUnsavedCopy(VaultEditJob job)
+        {
+            try
+            {
+                if (!File.Exists(job.LocalPath)) return null;
+                string folder = PendingFolder;
+                Directory.CreateDirectory(folder);
+                string baseName = Path.GetFileNameWithoutExtension(job.FileName);
+                string ext = Path.GetExtension(job.FileName);
+                string stamp = DateTime.Now.ToString("yyyy-MM-dd HHmm", CultureInfo.InvariantCulture);
+                string target = Path.Combine(folder, baseName + " (nao sincronizado " + stamp + ")" + ext);
+                int counter = 2;
+                while (File.Exists(target))
+                {
+                    target = Path.Combine(folder, baseName + " (nao sincronizado " + stamp + " " + counter.ToString(CultureInfo.InvariantCulture) + ")" + ext);
+                    counter++;
+                }
+                File.Copy(job.LocalPath, target, false);
+                AgentLog.Write("VaultSync copia de seguranca: {0} -> {1}", job.FileName, target);
+                return target;
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("VaultSync falha ao guardar copia de {0}: {1}", job.FileName, ex.Message);
+                return null;
+            }
+        }
+
+        private static void CloseServerSession(string apiBase, string token)
+        {
+            try
+            {
+                string url = apiBase.TrimEnd('/') + "/api/v1/storage/desktop-sessions/" + Uri.EscapeDataString(token) + "/close";
+                Http.Send("POST", url, "{}", "application/json; charset=utf-8", null, 15000);
+            }
+            catch { }
+        }
+
+        private void LoadPendingUploads()
+        {
+            object raw = ReadProtectedJson(PendingQueueFile);
+            object[] list = raw as object[];
+            if (list == null) return;
+            lock (_lock)
+            {
+                _pending.Clear();
+                foreach (object item in list)
+                {
+                    Dictionary<string, object> d = item as Dictionary<string, object>;
+                    if (d == null) continue;
+                    PendingVaultUpload p = new PendingVaultUpload();
+                    p.Token = Json.Str(d, "token");
+                    p.ApiBase = Json.Str(d, "apiBase");
+                    p.FileName = Json.Str(d, "fileName");
+                    p.KeptPath = Json.Str(d, "keptPath");
+                    p.Attempts = (int)Json.Long(d, "attempts", 0);
+                    DateTime? queued = Json.Time(Json.Str(d, "queuedUtc"));
+                    p.QueuedUtc = queued.HasValue ? queued.Value : DateTime.UtcNow;
+                    p.NextAttemptUtc = DateTime.UtcNow;
+                    if (!string.IsNullOrEmpty(p.Token) && !string.IsNullOrEmpty(p.KeptPath)) _pending.Add(p);
+                }
+            }
+        }
+
+        private void SavePendingUploads()
+        {
+            try
+            {
+                List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+                lock (_lock)
+                {
+                    foreach (PendingVaultUpload p in _pending)
+                    {
+                        Dictionary<string, object> d = new Dictionary<string, object>();
+                        d["token"] = p.Token;
+                        d["apiBase"] = p.ApiBase;
+                        d["fileName"] = p.FileName;
+                        d["keptPath"] = p.KeptPath;
+                        d["attempts"] = p.Attempts;
+                        d["queuedUtc"] = p.QueuedUtc.ToString("o", CultureInfo.InvariantCulture);
+                        list.Add(d);
+                    }
+                }
+                Directory.CreateDirectory(AgentPaths.VaultSyncDir);
+                WriteProtectedJson(PendingQueueFile, list);
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("VaultSync fila pendente aviso: {0}", ex.Message);
+            }
+        }
+
+        private void EnqueuePendingUpload(VaultEditJob job, string keptPath)
+        {
+            PendingVaultUpload p = new PendingVaultUpload();
+            p.Token = job.SessionToken;
+            p.ApiBase = job.ApiBase;
+            p.FileName = job.FileName;
+            p.KeptPath = keptPath;
+            p.QueuedUtc = DateTime.UtcNow;
+            p.NextAttemptUtc = DateTime.UtcNow.AddSeconds(30);
+            lock (_lock) _pending.Add(p);
+            SavePendingUploads();
+        }
+
+        // Reenvia o que ficou pendente enquanto a sessão do servidor ainda vale
+        // (ela segura o bloqueio do arquivo). Recuo exponencial até 15 min; após
+        // 4 h desiste e deixa a cópia em Documentos para envio manual.
+        private void RetryPendingUploads()
+        {
+            List<PendingVaultUpload> snapshot;
+            lock (_lock) snapshot = new List<PendingVaultUpload>(_pending);
+            if (snapshot.Count == 0) return;
+
+            DateTime now = DateTime.UtcNow;
+            List<PendingVaultUpload> done = new List<PendingVaultUpload>();
+            bool changed = false;
+            foreach (PendingVaultUpload p in snapshot)
+            {
+                if (p.NextAttemptUtc > now) continue;
+                if (!File.Exists(p.KeptPath))
+                {
+                    done.Add(p);
+                    continue;
+                }
+                if (!TrustedHosts.IsTrustedUrl(AgentConfig.Load(null), p.ApiBase, true))
+                {
+                    done.Add(p);
+                    continue;
+                }
+                byte[] bytes = ReadFileBytesWithRetry(p.KeptPath);
+                HttpResult res = null;
+                if (bytes != null && bytes.Length > 0)
+                {
+                    string url = p.ApiBase.TrimEnd('/') + "/api/v1/storage/desktop-sessions/" + Uri.EscapeDataString(p.Token) + "/upload";
+                    res = Http.SendBytes("POST", url, bytes, "application/octet-stream", null, 120000);
+                }
+                if (res != null && res.Status >= 200 && res.Status < 300)
+                {
+                    CloseServerSession(p.ApiBase, p.Token);
+                    try { File.Delete(p.KeptPath); } catch { }
+                    done.Add(p);
+                    AgentLog.Write("VaultSync pendente enviado: {0}", p.FileName);
+                    if (_ui != null) _ui.ShowVaultBalloon("Salvo na VPS - Nexus Vault", "'" + p.FileName + "' que estava pendente foi salvo na nuvem.", ToolTipIcon.Info);
+                }
+                else if (res != null && (res.Status == 410 || res.Status == 404 || res.Status == 423 || res.Status == 400))
+                {
+                    done.Add(p);
+                    AgentLog.Write("VaultSync pendente recusado ({0}) para {1}; copia mantida em {2}.", res.Status, p.FileName, p.KeptPath);
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Envio manual necessario", "Nao foi possivel enviar '" + p.FileName + "' automaticamente. A copia esta em " + p.KeptPath + ": envie pelo portal.", ToolTipIcon.Warning);
+                }
+                else
+                {
+                    p.Attempts++;
+                    changed = true;
+                    if (now - p.QueuedUtc > TimeSpan.FromHours(4))
+                    {
+                        done.Add(p);
+                        if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Envio manual necessario", "'" + p.FileName + "' continua sem conexao com a nuvem. A copia esta em " + p.KeptPath + ".", ToolTipIcon.Warning);
+                    }
+                    else
+                    {
+                        double waitSeconds = Math.Min(900.0, 30.0 * Math.Pow(2, Math.Min(5, p.Attempts)));
+                        p.NextAttemptUtc = now.AddSeconds(waitSeconds);
+                    }
+                }
+            }
+            if (done.Count > 0)
+            {
+                lock (_lock)
+                {
+                    foreach (PendingVaultUpload p in done) _pending.Remove(p);
+                }
+                changed = true;
+            }
+            if (changed) SavePendingUploads();
+        }
+
+        // Ao iniciar, revisa pastas de sessão que ficaram para trás: o que foi
+        // editado e não enviado vira cópia em Documentos + reenvio automático.
+        private void RecoverOrphanSessions()
+        {
+            if (!Directory.Exists(AgentPaths.VaultSyncDir)) return;
+            foreach (string dir in Directory.GetDirectories(AgentPaths.VaultSyncDir))
+            {
+                Dictionary<string, object> meta = ReadProtectedJson(Path.Combine(dir, SessionMetaName)) as Dictionary<string, object>;
+                if (meta == null) continue;
+                VaultEditJob job = new VaultEditJob();
+                job.SessionToken = Json.Str(meta, "token");
+                job.ApiBase = Json.Str(meta, "apiBase");
+                job.FileName = Json.Str(meta, "fileName");
+                job.LastHash = Json.Str(meta, "lastHash");
+                job.CurrentVersion = (int)Json.Long(meta, "currentVersion", 1);
+                job.SessionDir = dir;
+                job.LocalPath = Path.Combine(dir, job.FileName);
+                if (string.IsNullOrEmpty(job.SessionToken) || string.IsNullOrEmpty(job.FileName)) continue;
+
+                if (HasUnsavedLocalChanges(job))
+                {
+                    string kept = KeepUnsavedCopy(job);
+                    if (kept == null) continue; // mantém a pasta intacta
+                    EnqueuePendingUpload(job, kept);
+                    AgentLog.Write("VaultSync recuperado apos reinicio: {0}", job.FileName);
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Edicao recuperada", "Alteracoes em '" + job.FileName + "' que nao tinham sido enviadas foram recuperadas e serao salvas na nuvem.", ToolTipIcon.Info);
+                }
+                else if (TrustedHosts.IsTrustedUrl(AgentConfig.Load(null), job.ApiBase, true))
+                {
+                    CloseServerSession(job.ApiBase, job.SessionToken);
+                }
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        // Mark-of-the-Web só para formatos que podem conter macros: o Office
+        // abre no Modo Protegido e bloqueia macros de arquivos de terceiros.
+        // Documentos sem macro continuam abrindo direto para edição.
+        private static readonly HashSet<string> MacroCapableExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".xlsm", ".xlsb", ".xls", ".xltm", ".docm", ".doc", ".dotm", ".pptm", ".ppt", ".potm"
+        };
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string fileName, uint desiredAccess, uint shareMode, IntPtr securityAttributes, uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
+
+        private static void MarkAsDownloadedIfMacroCapable(string localPath, string apiBase)
+        {
+            if (!MacroCapableExtensions.Contains(Path.GetExtension(localPath) ?? "")) return;
+            try
+            {
+                const uint GenericWrite = 0x40000000;
+                const uint CreateAlways = 2;
+                const uint FileAttributeNormal = 0x80;
+                using (Microsoft.Win32.SafeHandles.SafeFileHandle handle = CreateFileW(localPath + ":Zone.Identifier", GenericWrite, 0, IntPtr.Zero, CreateAlways, FileAttributeNormal, IntPtr.Zero))
+                {
+                    if (handle.IsInvalid) return;
+                    using (FileStream fs = new FileStream(handle, FileAccess.Write))
+                    {
+                        byte[] data = Encoding.ASCII.GetBytes("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=" + apiBase + "\r\n");
+                        fs.Write(data, 0, data.Length);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("VaultSync Mark-of-the-Web aviso ({0}): {1}", Path.GetFileName(localPath), ex.Message);
             }
         }
 

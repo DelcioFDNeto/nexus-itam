@@ -5,6 +5,7 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { Client as SshClient } from 'ssh2';
 import { normalizeVirtualVaultPath } from '../../../shared/security.js';
 
@@ -300,6 +301,71 @@ export function createSftpDriver(connection, credentials = {}) {
     });
   }
 
+  // Leitura em streaming com pipeline de N pedidos simultâneos: em WAN, ler um
+  // bloco por vez deixaria a velocidade presa à latência (RTT) da VPS.
+  const STREAM_CHUNK_BYTES = 256 * 1024;
+  const STREAM_PIPELINE_DEPTH = 6;
+
+  function sftpOpen(sftp, remotePath) {
+    return new Promise((resolve, reject) => {
+      sftp.open(remotePath, 'r', (openErr, handle) => {
+        if (openErr) {
+          const notFound = new Error('Arquivo não encontrado via SFTP.');
+          notFound.statusCode = 404;
+          return reject(notFound);
+        }
+        resolve(handle);
+      });
+    });
+  }
+
+  function sftpReadRange(sftp, handle, start, length) {
+    return new Promise((resolve, reject) => {
+      const buf = Buffer.allocUnsafe(length);
+      let filled = 0;
+      const step = () => {
+        sftp.read(handle, buf, filled, length - filled, start + filled, (readErr, bytesRead) => {
+          if (readErr) return reject(readErr);
+          if (!bytesRead || bytesRead <= 0) return resolve(buf.subarray(0, filled));
+          filled += bytesRead;
+          if (filled >= length) return resolve(buf);
+          return step();
+        });
+      };
+      step();
+    });
+  }
+
+  async function* streamRemoteFile(sftp, handle, size) {
+    const pending = [];
+    let nextOffset = 0;
+    try {
+      while (nextOffset < size || pending.length > 0) {
+        while (pending.length < STREAM_PIPELINE_DEPTH && nextOffset < size) {
+          const len = Math.min(STREAM_CHUNK_BYTES, size - nextOffset);
+          const p = sftpReadRange(sftp, handle, nextOffset, len);
+          p.catch(() => {}); // evita rejeição não tratada se o consumidor abortar
+          pending.push({ p, len });
+          nextOffset += len;
+        }
+        const { p, len } = pending.shift();
+        const chunk = await p;
+        const entry = sftpPool.get(credFingerprint);
+        if (entry && entry.sftp === sftp) touchPooledSftp(credFingerprint, entry);
+        if (chunk.length > 0) yield chunk;
+        if (chunk.length < len) break; // arquivo encolheu durante a leitura
+      }
+    } finally {
+      await new Promise((resolve) => {
+        try {
+          sftp.close(handle, () => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    }
+  }
+
   async function removeRecursive(sftp, remotePath) {
     let stats;
     try {
@@ -400,6 +466,89 @@ export function createSftpDriver(connection, credentials = {}) {
         contentRange: null,
         acceptRanges: 'bytes',
       };
+    },
+
+    // Envio em streaming para um arquivo temporário e troca no fim. Não passa
+    // pela repetição automática do withSftpSession: um envio pela metade não
+    // pode ser repetido com a fonte já consumida.
+    async writeStream(virtualPath, openSource, { size } = {}) {
+      const remotePath = resolveRemotePath(virtualPath);
+      const tmpPath = `${remotePath}.nexus-upload-${crypto.randomBytes(6).toString('hex')}`;
+      const sftp = await withSftpSession(async (sftpConn) => {
+        await ensureRemoteDir(sftpConn, path.posix.dirname(remotePath));
+        return sftpConn;
+      });
+      const unlinkQuiet = (p) => new Promise((resolve) => sftp.unlink(p, () => resolve()));
+      try {
+        await new Promise((resolve, reject) => {
+          let failed = false;
+          const fail = (e) => {
+            if (failed) return;
+            failed = true;
+            reject(e);
+          };
+          const ws = sftp.createWriteStream(tmpPath, { flags: 'w' });
+          const source = openSource();
+          source.on('data', () => {
+            const entry = sftpPool.get(credFingerprint);
+            if (entry && entry.sftp === sftp) touchPooledSftp(credFingerprint, entry);
+          });
+          source.on('error', (e) => {
+            ws.destroy(e);
+            fail(e);
+          });
+          ws.on('error', fail);
+          ws.on('close', () => {
+            if (!failed) resolve();
+          });
+          source.pipe(ws);
+        });
+        if (size !== undefined) {
+          const st = await sftpStat(sftp, tmpPath);
+          if (Number(st.size) !== Number(size)) {
+            const err = new Error(`Envio SFTP incompleto (${st.size} de ${size} bytes).`);
+            err.statusCode = 502;
+            throw err;
+          }
+        }
+        // SFTP v3 não sobrescreve no rename: guarda o original até a troca dar certo
+        const renameP = (from, to) =>
+          new Promise((resolve, reject) => sftp.rename(from, to, (err) => (err ? reject(err) : resolve())));
+        const backupPath = `${remotePath}.nexus-old-${crypto.randomBytes(6).toString('hex')}`;
+        const hadOriginal = await renameP(remotePath, backupPath).then(
+          () => true,
+          () => false,
+        );
+        try {
+          await renameP(tmpPath, remotePath);
+        } catch (renameErr) {
+          if (hadOriginal) await renameP(backupPath, remotePath).catch(() => {});
+          throw renameErr;
+        }
+        if (hadOriginal) await unlinkQuiet(backupPath);
+      } catch (err) {
+        await unlinkQuiet(tmpPath);
+        const wrapped = new Error(sanitizeSftpErrorMessage(err?.message, secretValues));
+        wrapped.code = err?.code || 'SFTP_ERROR';
+        wrapped.statusCode = err?.statusCode || 502;
+        throw wrapped;
+      }
+      return { ok: true, size };
+    },
+
+    async createReadStream(virtualPath) {
+      const remotePath = resolveRemotePath(virtualPath);
+      const { sftp, handle, size } = await withSftpSession(async (sftpConn) => {
+        const stats = await sftpStat(sftpConn, remotePath).catch(() => null);
+        if (!stats) {
+          const notFound = new Error('Arquivo não encontrado via SFTP.');
+          notFound.statusCode = 404;
+          throw notFound;
+        }
+        const fileHandle = await sftpOpen(sftpConn, remotePath);
+        return { sftp: sftpConn, handle: fileHandle, size: Number(stats.size ?? 0) };
+      });
+      return Readable.from(streamRemoteFile(sftp, handle, size), { objectMode: false });
     },
 
     async rename(fromVirtualPath, toVirtualPath) {

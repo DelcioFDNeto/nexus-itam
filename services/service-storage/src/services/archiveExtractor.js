@@ -8,24 +8,14 @@
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
+import { BLOCKED_EXTENSIONS } from './fileSafety.js';
 
 const require = createRequire(import.meta.url);
+
 
 export const MAX_EXTRACT_FILES = 500;
 export const MAX_EXTRACT_SINGLE_FILE_BYTES = 100 * 1024 * 1024; // 100 MB
 export const MAX_EXTRACT_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB
-
-const BLOCKED_EXTENSIONS = new Set([
-  '.exe',
-  '.bat',
-  '.cmd',
-  '.msi',
-  '.ps1',
-  '.vbs',
-  '.scr',
-  '.com',
-  '.pif',
-]);
 
 const SYSTEM_JUNK_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
 
@@ -216,9 +206,23 @@ function extractZipBuffer(buf, limits) {
     throw makeArchiveError('INVALID_ARCHIVE', 'Cabeçalho central do arquivo ZIP não encontrado (arquivo corrompido).');
   }
 
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
-  const centralDirSize = buf.readUInt32LE(eocdOffset + 12);
-  const centralDirOffset = buf.readUInt32LE(eocdOffset + 16);
+  let totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  let centralDirSize = buf.readUInt32LE(eocdOffset + 12);
+  let centralDirOffset = buf.readUInt32LE(eocdOffset + 16);
+
+  // ZIP64: os campos do EOCD clássico vêm saturados e os valores reais ficam
+  // no registro ZIP64 EOCD, apontado pelo locator logo antes do EOCD.
+  if (totalEntries === 0xffff || centralDirSize === 0xffffffff || centralDirOffset === 0xffffffff) {
+    const locatorOffset = eocdOffset - 20;
+    if (locatorOffset >= 0 && buf.readUInt32LE(locatorOffset) === 0x07064b50) {
+      const zip64EocdOffset = Number(buf.readBigUInt64LE(locatorOffset + 8));
+      if (zip64EocdOffset + 56 <= buf.length && buf.readUInt32LE(zip64EocdOffset) === 0x06064b50) {
+        totalEntries = Number(buf.readBigUInt64LE(zip64EocdOffset + 32));
+        centralDirSize = Number(buf.readBigUInt64LE(zip64EocdOffset + 40));
+        centralDirOffset = Number(buf.readBigUInt64LE(zip64EocdOffset + 48));
+      }
+    }
+  }
 
   if (centralDirOffset + centralDirSize > buf.length) {
     throw makeArchiveError('INVALID_ARCHIVE', 'Estrutura interna do arquivo ZIP está truncada.');
