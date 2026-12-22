@@ -9,6 +9,25 @@ const secCollection = collection(db, 'sectors');
 const sortByName = (list) =>
   [...list].sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR', { sensitivity: 'base' }));
 
+const getDocsResilient = async (q) => {
+  try {
+    return await getDocs(q);
+  } catch (err) {
+    const code = String(err?.code || '').toLowerCase();
+    if (code === 'resource-exhausted' || code === 'unavailable') {
+      const mod = await import('firebase/firestore');
+      if (typeof mod.getDocsFromCache === 'function') {
+        try {
+          return await mod.getDocsFromCache(q);
+        } catch {
+          // cache vazio
+        }
+      }
+    }
+    throw err;
+  }
+};
+
 // --- COLABORADORES ---
 export const getEmployees = async (tenantId) => {
   if (!tenantId) return [];
@@ -30,7 +49,7 @@ export const getEmployees = async (tenantId) => {
     empCollection, 
     where('tenantId', '==', tenantId)
   );
-  const snapshot = await getDocs(q);
+  const snapshot = await getDocsResilient(q);
   const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
   return sortByName(list);
 };

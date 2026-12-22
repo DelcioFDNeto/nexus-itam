@@ -6,6 +6,7 @@ import ProjectDetails from './ProjectDetails';
 import * as authContext from '../contexts/AuthContext';
 import * as projectService from '../services/projectService';
 import * as employeeService from '../services/employeeService';
+import * as taskService from '../services/taskService';
 
 describe('ProjectDetails', () => {
   const mockUser = {
@@ -33,6 +34,11 @@ describe('ProjectDetails', () => {
     ]
   };
 
+  const mockTasks = [
+    { id: 't-1', projectId: 'proj-1', title: 'Migrar banco principal', status: 'Concluída', priority: 'Alta' },
+    { id: 't-2', projectId: 'proj-1', title: 'Validar backup na VPS', status: 'Pendente', priority: 'Média' }
+  ];
+
   beforeEach(() => {
     vi.spyOn(authContext, 'useAuth').mockReturnValue({
       currentUser: mockUser
@@ -42,6 +48,7 @@ describe('ProjectDetails', () => {
       { id: 'emp-1', name: 'João da Silva' },
       { id: 'emp-2', name: 'Délcio Farias' }
     ]);
+    vi.spyOn(taskService, 'getTasksByProject').mockResolvedValue(mockTasks);
   });
 
   afterEach(() => {
@@ -151,5 +158,80 @@ describe('ProjectDetails', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('lists linked deliverables, adds a new task, toggles status and syncs progress', async () => {
+    const addTaskSpy = vi.spyOn(taskService, 'addTask').mockResolvedValue('t-3');
+    const updateTaskSpy = vi.spyOn(taskService, 'updateTask').mockResolvedValue(true);
+    const updateProjectSpy = vi.spyOn(projectService, 'updateProject').mockResolvedValue(true);
+
+    render(
+      <MemoryRouter initialEntries={['/projects/proj-1']}>
+        <Routes>
+          <Route path="/projects/:id" element={<ProjectDetails />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Migrar banco principal')).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('Validar backup na VPS')).toBeInTheDocument();
+
+    // Sincronizar progresso com base nas entregas (1/2 = 50% vs 75% atual)
+    fireEvent.click(screen.getByText(/Sincronizar progresso \(50%\)/i));
+    await waitFor(() => {
+      expect(updateProjectSpy).toHaveBeenCalledWith('proj-1', expect.objectContaining({ progress: 50 }));
+    });
+
+    // Alternar entrega pendente para concluida
+    fireEvent.click(screen.getByLabelText('Concluir "Validar backup na VPS"'));
+    await waitFor(() => {
+      expect(updateTaskSpy).toHaveBeenCalledWith('t-2', { status: 'Concluída' });
+    });
+
+    // Adicionar nova entrega vinculada ao projeto
+    fireEvent.click(screen.getByText('Nova Entrega'));
+    fireEvent.change(screen.getByPlaceholderText(/Homologar certificado TLS/i), {
+      target: { value: 'Configurar monitoramento Grafana' }
+    });
+    fireEvent.click(screen.getByText('Adicionar Entrega'));
+
+    await waitFor(() => {
+      expect(addTaskSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: 'tenant-ap3htf6',
+          projectId: 'proj-1',
+          title: 'Configurar monitoramento Grafana'
+        })
+      );
+    });
+  });
+
+  it('supports quick status change directly from the hero banner', async () => {
+    const updateSpy = vi.spyOn(projectService, 'updateProject').mockResolvedValue(true);
+
+    render(
+      <MemoryRouter initialEntries={['/projects/proj-1']}>
+        <Routes>
+          <Route path="/projects/:id" element={<ProjectDetails />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Migração ERP Nuvem')).toBeInTheDocument();
+    });
+
+    const quickSelect = screen.getByLabelText('Alterar status do projeto');
+    fireEvent.change(quickSelect, { target: { value: 'Concluído' } });
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'proj-1',
+        expect.objectContaining({ status: 'Concluído', progress: 100 })
+      );
+    });
   });
 });

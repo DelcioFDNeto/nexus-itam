@@ -1,19 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Users, Server, DollarSign, Plus, ClipboardCheck, Activity, FolderGit2, ChevronDown, CheckCircle2, AlertTriangle, RefreshCw,
+  Users, Server, DollarSign, Plus, ClipboardCheck, Activity, FolderGit2, ChevronDown,
+  CheckCircle2, AlertTriangle, RefreshCw, ArrowRight, Calendar, Clock,
 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 
-import { collection, getCountFromServer, query, where } from 'firebase/firestore';
+import { collection, getDocs, query, where } from 'firebase/firestore';
 import { db } from '../services/firebase';
 import { getAllAssets, getRecentActivity } from '../services/assetService';
 import { getEmployees } from '../services/employeeService';
+import { getProjects } from '../services/projectService';
 import { useAuth } from '../contexts/AuthContext';
 import { isRetired } from '../utils/assetStatus';
 import { getAssetType } from '../utils/assetTypes';
 import { can, isSuperadmin } from '../utils/permissions';
 import { formatUsage, isModuleEnabled, usageRatio, usageTone } from '../utils/entitlements';
 import { parseMoney } from '../utils/terms';
+import { describeProjectDeadline, isProjectDelayed, normalizeProgress, sortProjects } from '../utils/projects';
 
 import DashboardSkeleton from '../components/dashboard/DashboardSkeleton';
 
@@ -23,6 +26,62 @@ const DashboardCharts = React.lazy(() => import('../components/dashboard/Dashboa
 const brl = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', notation: 'compact', maximumFractionDigits: 1 });
 
 const greetingFor = (hour) => (hour < 12 ? 'Bom dia' : hour < 18 ? 'Boa tarde' : 'Boa noite');
+
+const INACTIVE_PERSON_STATUSES = new Set(['suspended', 'blocked', 'disabled', 'inativo', 'desligado', 'inactive']);
+
+const isPersonActive = (person) => {
+  if (!person) return false;
+  if (person.active === false) return false;
+  const st = String(person.status || '').trim().toLowerCase();
+  return !st || !INACTIVE_PERSON_STATUSES.has(st);
+};
+
+const normKey = (value) =>
+  String(value ?? '')
+    .trim()
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toLowerCase();
+
+const readDashCache = (tenantId) => {
+  try {
+    const raw = window.localStorage?.getItem(`nexus_dash_snap_${tenantId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeDashCache = (tenantId, data) => {
+  try {
+    window.localStorage?.setItem(`nexus_dash_snap_${tenantId}`, JSON.stringify(data));
+  } catch {
+    // modo privado ou sem quota
+  }
+};
+
+const getTenantUsersResilient = async (tenantId) => {
+  if (!tenantId) return [];
+  const q = query(collection(db, 'users'), where('tenantId', '==', tenantId));
+  try {
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  } catch (err) {
+    const code = String(err?.code || '').toLowerCase();
+    if (code === 'resource-exhausted' || code === 'unavailable') {
+      const mod = await import('firebase/firestore');
+      if (typeof mod.getDocsFromCache === 'function') {
+        try {
+          const cached = await mod.getDocsFromCache(q);
+          return cached.docs.map((d) => ({ id: d.id, ...d.data() }));
+        } catch {
+          // cache vazio
+        }
+      }
+    }
+    throw err;
+  }
+};
 
 /** Tipos com mais itens + "Outros": cada empresa ve os proprios tipos, inclusive personalizados. */
 const topTypes = (assets, limit = 6) => {
@@ -36,6 +95,27 @@ const topTypes = (assets, limit = 6) => {
   const rest = sorted.slice(limit).reduce((sum, [, n]) => sum + n, 0);
   if (rest > 0) top.Outros = (top.Outros || 0) + rest;
   return top;
+};
+
+const projectStatusPillCls = (status) => {
+  switch (status) {
+    case 'Concluído':
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900/60';
+    case 'Em Andamento':
+    case 'Revisão':
+      return 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-900/60';
+    case 'Pausado':
+      return 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900/60';
+    default:
+      return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700';
+  }
+};
+
+const priorityDotCls = (priority) => {
+  if (priority === 'Crítica') return 'bg-rose-500';
+  if (priority === 'Alta') return 'bg-amber-500';
+  if (priority === 'Baixa') return 'bg-slate-400';
+  return 'bg-sky-500';
 };
 
 const MetricCard = ({ icon: Icon, tone, label, value, hint, onClick }) => {
@@ -76,8 +156,9 @@ const TenantDashboard = () => {
   const [reloadKey, setReloadKey] = useState(0);
   const [assets, setAssets] = useState([]);
   const [recentActivity, setRecentActivity] = useState([]);
-  const [totalEmployees, setTotalEmployees] = useState(0);
-  const [totalProjects, setTotalProjects] = useState(0);
+  const [employees, setEmployees] = useState([]);
+  const [systemUsers, setSystemUsers] = useState([]);
+  const [projects, setProjects] = useState([]);
   const [activityLimit, setActivityLimit] = useState(6);
   const [loadingMore, setLoadingMore] = useState(false);
 
@@ -91,36 +172,68 @@ const TenantDashboard = () => {
     if (!tenantId) return undefined;
     let cancelled = false;
     (async () => {
-      const countEmployees = async (tId) => {
-        if (isGateway) {
-          const empList = await getEmployees(tId);
-          return empList.length;
-        }
-        const snap = await getCountFromServer(query(collection(db, 'employees'), where('tenantId', '==', tId)));
-        return snap.data().count;
-      };
-      const countProjects = async (tId) => {
-        if (isGateway) return 0;
-        const snap = await getCountFromServer(query(collection(db, 'projects'), where('tenantId', '==', tId)));
-        return snap.data().count;
-      };
+      const cached = readDashCache(tenantId);
 
+      // Usa getEmployees / getProjects / users com fallback para cache local do Firestore
+      // em vez de getCountFromServer (que nao le cache e zera indicadores em burst de cota).
       const results = await Promise.allSettled([
         getAllAssets(tenantId),
-        countEmployees(tenantId),
-        showProjects ? countProjects(tenantId) : Promise.resolve(0),
+        getEmployees(tenantId),
+        showProjects ? getProjects(tenantId) : Promise.resolve([]),
         getRecentActivity(tenantId, 6),
+        !isGateway ? getTenantUsersResilient(tenantId) : Promise.resolve([]),
       ]);
       if (cancelled) return;
-      setAssets(results[0].status === 'fulfilled' ? results[0].value : []);
-      setTotalEmployees(results[1].status === 'fulfilled' ? results[1].value : 0);
-      setTotalProjects(results[2].status === 'fulfilled' ? results[2].value : 0);
-      setRecentActivity(results[3].status === 'fulfilled' ? results[3].value : []);
+
+      const loadedAssets = results[0].status === 'fulfilled' ? results[0].value || [] : [];
+      const loadedEmployees =
+        results[1].status === 'fulfilled'
+          ? results[1].value || []
+          : (cached?.employees || []);
+      const loadedProjects =
+        results[2].status === 'fulfilled'
+          ? results[2].value || []
+          : (cached?.projects || []);
+      const loadedActivity = results[3].status === 'fulfilled' ? results[3].value || [] : [];
+      const loadedUsers =
+        results[4].status === 'fulfilled'
+          ? results[4].value || []
+          : (cached?.systemUsers || []);
+
+      setAssets(loadedAssets);
+      setEmployees(loadedEmployees);
+      setProjects(loadedProjects);
+      setRecentActivity(loadedActivity);
+      setSystemUsers(loadedUsers);
+
+      if (results[1].status === 'fulfilled' || results[2].status === 'fulfilled' || results[4].status === 'fulfilled') {
+        writeDashCache(tenantId, {
+          employees: loadedEmployees.map((e) => ({ id: e.id, name: e.name, email: e.email, status: e.status })),
+          systemUsers: loadedUsers.map((u) => ({ id: u.id, name: u.name, email: u.email, status: u.status, role: u.role })),
+          projects: loadedProjects.map((p) => ({
+            id: p.id,
+            name: p.name,
+            version: p.version,
+            status: p.status,
+            priority: p.priority,
+            progress: normalizeProgress(p.progress, p.status),
+            leader: p.leader,
+            deadline: p.deadline,
+            category: p.category,
+          })),
+          savedAt: Date.now(),
+        });
+      }
+
       const failedCount = results.filter((r) => r.status === 'rejected').length;
-      results.forEach((r, i) => { if (r.status === 'rejected') console.error(`Falha ao carregar o painel [${i}]:`, r.reason); });
-      setLoadError(results[0].status === 'rejected' || failedCount === results.length
-        ? 'Não foi possível carregar os indicadores do inventário.'
-        : '');
+      results.forEach((r, i) => {
+        if (r.status === 'rejected') console.error(`Falha ao carregar o painel [${i}]:`, r.reason);
+      });
+      setLoadError(
+        results[0].status === 'rejected' || failedCount === results.length
+          ? 'Não foi possível carregar os indicadores do inventário.'
+          : ''
+      );
       setLoading(false);
     })();
     return () => { cancelled = true; };
@@ -147,6 +260,89 @@ const TenantDashboard = () => {
 
   const activeAssets = useMemo(() => assets.filter((a) => !isRetired(a.status)), [assets]);
   const retiredCount = assets.length - activeAssets.length;
+
+  // Consolida Equipe Ativa (colaboradores + usuarios do console ativos, sem duplicidade)
+  const teamSummary = useMemo(() => {
+    const activeEmployees = employees.filter(isPersonActive);
+    const activeUsers = systemUsers.filter(isPersonActive);
+
+    const uniqueKeys = new Set();
+    activeEmployees.forEach((e) => {
+      const k = normKey(e.email) || normKey(e.name) || e.id;
+      if (k) uniqueKeys.add(k);
+    });
+    activeUsers.forEach((u) => {
+      const k = normKey(u.email) || normKey(u.name) || u.id;
+      if (k) uniqueKeys.add(k);
+    });
+
+    // Fallback seguro caso ambos ainda estejam vazios mas existam responsaveis nos ativos
+    if (uniqueKeys.size === 0 && activeAssets.length > 0) {
+      const custodians = new Set();
+      activeAssets.forEach((a) => {
+        const k = normKey(a.assignedTo);
+        if (k && k !== 'estoque' && k !== 'disponivel') custodians.add(k);
+      });
+      if (custodians.size > 0) {
+        return {
+          total: custodians.size,
+          hint: 'responsáveis com ativos',
+        };
+      }
+    }
+
+    const total = uniqueKeys.size || activeEmployees.length || activeUsers.length;
+    const parts = [];
+    if (activeEmployees.length > 0) {
+      parts.push(`${activeEmployees.length} ${activeEmployees.length === 1 ? 'colab.' : 'colabs.'}`);
+    }
+    if (activeUsers.length > 0) {
+      parts.push(`${activeUsers.length} ${activeUsers.length === 1 ? 'acesso' : 'acessos'}`);
+    }
+
+    return {
+      total,
+      hint: parts.join(' · ') || 'Nenhum membro ativo',
+    };
+  }, [employees, systemUsers, activeAssets]);
+
+  // Consolida metricas e destaques de Projetos para o Dashboard
+  const projectSummary = useMemo(() => {
+    const total = projects.length;
+    const inProgress = projects.filter((p) => p.status === 'Em Andamento' || p.status === 'Revisão').length;
+    const completed = projects.filter((p) => p.status === 'Concluído').length;
+    const delayed = projects.filter((p) => isProjectDelayed(p)).length;
+    const avgProgress =
+      total > 0
+        ? Math.round(projects.reduce((acc, p) => acc + normalizeProgress(p.progress, p.status), 0) / total)
+        : 0;
+
+    // Prioriza projetos em andamento/revisao, depois planejamento/pausados, depois concluidos
+    const statusWeight = (st) => {
+      if (st === 'Em Andamento' || st === 'Revisão') return 0;
+      if (st === 'Planejamento') return 1;
+      if (st === 'Pausado') return 2;
+      return 3;
+    };
+    const featured = sortProjects(projects, 'priority')
+      .sort((a, b) => statusWeight(a.status) - statusWeight(b.status))
+      .slice(0, 6);
+
+    const hintParts = [];
+    if (inProgress > 0) hintParts.push(`${inProgress} ativos`);
+    if (completed > 0) hintParts.push(`${completed} concluídos`);
+    if (delayed > 0) hintParts.push(`${delayed} atrasados`);
+
+    return {
+      total,
+      inProgress,
+      completed,
+      delayed,
+      avgProgress,
+      featured,
+      hint: total > 0 ? hintParts.slice(0, 2).join(' · ') || `${avgProgress}% progresso médio` : 'Nenhum projeto cadastrado',
+    };
+  }, [projects]);
 
   const totalValue = activeAssets.reduce((acc, asset) => {
     if (asset.category === 'Promocional' || asset.internalId?.includes('PRM')) return acc;
@@ -181,7 +377,7 @@ const TenantDashboard = () => {
             {greetingFor(new Date().getHours())}, {(currentUser?.name || '').split(' ')[0] || 'Gestor'}.
           </h1>
           <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1 max-w-xl">
-            Inventário consolidado de hardware, colaboradores e telemetria operacional.
+            Inventário consolidado de hardware, colaboradores, projetos estratégicos e telemetria operacional.
           </p>
         </div>
 
@@ -247,7 +443,8 @@ const TenantDashboard = () => {
             icon={Users}
             tone="bg-blue-50 text-blue-600 dark:bg-blue-950/40 dark:text-blue-400"
             label="Equipe Ativa"
-            value={totalEmployees.toLocaleString('pt-BR')}
+            value={teamSummary.total.toLocaleString('pt-BR')}
+            hint={teamSummary.hint}
             onClick={() => navigate('/employees')}
           />
         )}
@@ -256,7 +453,8 @@ const TenantDashboard = () => {
             icon={FolderGit2}
             tone="bg-sky-50 text-sky-600 dark:bg-sky-950/40 dark:text-sky-400"
             label="Projetos"
-            value={totalProjects.toLocaleString('pt-BR')}
+            value={projectSummary.total.toLocaleString('pt-BR')}
+            hint={projectSummary.hint}
             onClick={() => navigate('/projects')}
           />
         )}
@@ -306,6 +504,105 @@ const TenantDashboard = () => {
       >
         <DashboardCharts typeCounts={typeCounts} statusCounts={statusCounts} totalAssets={activeAssets.length} />
       </React.Suspense>
+
+      {/* PORTFÓLIO DE PROJETOS EM DESTAQUE */}
+      {showProjects && (
+        <section
+          aria-label="Projetos cadastrados no sistema"
+          className="bg-white dark:bg-[#111113] p-5 rounded-xl border border-slate-200/90 dark:border-zinc-800 shadow-sm space-y-4"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-zinc-800">
+            <div>
+              <h2 className="font-bold text-slate-900 dark:text-[#fafafa] text-sm flex items-center gap-2">
+                <FolderGit2 size={16} className="text-sky-500" aria-hidden="true" />
+                <span>Projetos Cadastrados</span>
+                <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 text-xs font-mono font-bold tabular-nums">
+                  {projectSummary.total}
+                </span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 tabular-nums">
+                {projectSummary.total > 0
+                  ? `${projectSummary.inProgress} em execução · ${projectSummary.completed} concluídos · progresso médio ${projectSummary.avgProgress}%`
+                  : 'Acompanhe as iniciativas estratégicas e entregas de TI'}
+              </p>
+            </div>
+            <Link
+              to="/projects"
+              className="min-h-[40px] self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-slate-200/80 dark:border-zinc-800 text-xs font-bold text-slate-700 dark:text-zinc-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+            >
+              <span>Ver todos ({projectSummary.total})</span>
+              <ArrowRight size={14} aria-hidden="true" />
+            </Link>
+          </div>
+
+          {projectSummary.featured.length === 0 ? (
+            <div className="py-6 text-center space-y-2">
+              <p className="text-xs text-slate-500 dark:text-zinc-400">Nenhum projeto cadastrado ainda.</p>
+              <Link
+                to="/projects"
+                className="min-h-[44px] px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-brand-aa hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded"
+              >
+                <Plus size={14} aria-hidden="true" /> Abrir Central de Projetos
+              </Link>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              {projectSummary.featured.map((proj) => {
+                const pct = normalizeProgress(proj.progress, proj.status);
+                const deadline = describeProjectDeadline(proj);
+                return (
+                  <Link
+                    key={proj.id}
+                    to={`/projects/${proj.id}`}
+                    className="group p-4 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/40 dark:bg-zinc-900/40 hover:border-brand/40 hover:bg-white dark:hover:bg-zinc-900 transition-colors flex flex-col justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${priorityDotCls(proj.priority)}`}
+                              title={`Prioridade ${proj.priority || 'Média'}`}
+                            />
+                            <span className="text-xs font-bold text-slate-900 dark:text-[#fafafa] group-hover:text-brand-aa truncate transition-colors">
+                              {proj.name}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500 dark:text-zinc-400">
+                            <span className="font-mono font-bold px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 tabular-nums">
+                              v{proj.version || '1.0'}
+                            </span>
+                            {proj.leader && <span className="truncate">{proj.leader.split(' ')[0]}</span>}
+                          </div>
+                        </div>
+                        <span className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wide border shrink-0 ${projectStatusPillCls(proj.status)}`}>
+                          {proj.status || 'Planejamento'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] tabular-nums">
+                        <span className={`inline-flex items-center gap-1 font-semibold ${deadline.delayed ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500 dark:text-zinc-400'}`}>
+                          {deadline.delayed ? <Clock size={11} aria-hidden="true" /> : <Calendar size={11} aria-hidden="true" />}
+                          {deadline.shortLabel}
+                        </span>
+                        <span className="font-mono font-bold text-slate-700 dark:text-zinc-200">{pct}%</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-zinc-800 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${proj.status === 'Concluído' || pct === 100 ? 'bg-emerald-500' : deadline.delayed ? 'bg-amber-500' : 'bg-brand'}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  </Link>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Destaques do Inventário */}

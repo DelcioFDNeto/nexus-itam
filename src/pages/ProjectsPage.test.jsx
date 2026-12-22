@@ -6,6 +6,7 @@ import ProjectsPage from './ProjectsPage';
 import * as authContext from '../contexts/AuthContext';
 import * as projectService from '../services/projectService';
 import * as employeeService from '../services/employeeService';
+import * as taskService from '../services/taskService';
 
 describe('ProjectsPage', () => {
   const mockUser = {
@@ -62,12 +63,18 @@ describe('ProjectsPage', () => {
     { id: 'emp-3', name: 'Admin Corporativo', role: 'Diretor' }
   ];
 
+  const mockTasks = [
+    { id: 't-1', projectId: 'proj-1', title: 'Configurar banco', status: 'Concluída' },
+    { id: 't-2', projectId: 'proj-1', title: 'Homologar rotas', status: 'Pendente' }
+  ];
+
   beforeEach(() => {
     vi.spyOn(authContext, 'useAuth').mockReturnValue({
       currentUser: mockUser
     });
     vi.spyOn(projectService, 'getProjects').mockResolvedValue(mockProjects);
     vi.spyOn(employeeService, 'getEmployees').mockResolvedValue(mockEmployees);
+    vi.spyOn(taskService, 'getTasks').mockResolvedValue(mockTasks);
   });
 
   afterEach(() => {
@@ -127,6 +134,7 @@ describe('ProjectsPage', () => {
 
     expect(screen.getByText('Planejamento & Backlog')).toBeInTheDocument();
     expect(screen.getByText('Em Execução & Revisão')).toBeInTheDocument();
+    expect(screen.getByText('Pausados')).toBeInTheDocument();
     expect(screen.getByText('Entregues & Concluídos')).toBeInTheDocument();
 
     // Clica no botão Tabela
@@ -169,6 +177,68 @@ describe('ProjectsPage', () => {
           name: 'Renovação Data Center',
           budget: 120000
         })
+      );
+    });
+  });
+
+  it('displays linked deliverables summary and supports quick edit modal', async () => {
+    const updateSpy = vi.spyOn(projectService, 'updateProject').mockResolvedValue(true);
+
+    render(
+      <BrowserRouter>
+        <ProjectsPage />
+      </BrowserRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Migração ERP Nuvem')).toBeInTheDocument();
+    });
+
+    // Resumo de entregas vinculadas (1/2)
+    expect(screen.getByText('1/2 (50%)')).toBeInTheDocument();
+
+    // Abre edicao rapida direto do card
+    fireEvent.click(screen.getByLabelText('Editar projeto Migração ERP Nuvem'));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    const versionInput = screen.getByDisplayValue('2.0');
+    fireEvent.change(versionInput, { target: { value: '2.5' } });
+
+    fireEvent.click(screen.getByText('Salvar Alterações'));
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'proj-1',
+        expect.objectContaining({
+          name: 'Migração ERP Nuvem',
+          version: '2.5'
+        })
+      );
+    });
+  });
+
+  it('allows quick status change from Kanban view', async () => {
+    const updateSpy = vi.spyOn(projectService, 'updateProject').mockResolvedValue(true);
+
+    render(
+      <BrowserRouter>
+        <ProjectsPage />
+      </BrowserRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Migração ERP Nuvem')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTitle('Visualização em Kanban'));
+
+    const statusSelect = screen.getByLabelText('Mover status de Migração ERP Nuvem');
+    fireEvent.change(statusSelect, { target: { value: 'Revisão' } });
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'proj-1',
+        expect.objectContaining({ status: 'Revisão' })
       );
     });
   });
