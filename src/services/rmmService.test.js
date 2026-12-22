@@ -107,7 +107,7 @@ describe('rmmService', () => {
     expect(resolveRuntimePolicy({})).toEqual({
       remoteAccess: 'consent',
       commandsEnabled: true,
-      heartbeatSeconds: 30,
+      heartbeatSeconds: 180,
       keepAwakeOnAc: false,
       allowedCommands: ALL_REMOTE_COMMANDS,
       accessRestrictions: DEFAULT_ACCESS_RESTRICTIONS,
@@ -120,7 +120,7 @@ describe('rmmService', () => {
     expect(resolveRuntimePolicy({ remoteAccess: 'disabled', commandsEnabled: false, heartbeatSeconds: 5000 })).toMatchObject({
       remoteAccess: 'disabled',
       commandsEnabled: false,
-      heartbeatSeconds: 900,
+      heartbeatSeconds: 1800,
       keepAwakeOnAc: false,
     });
   });

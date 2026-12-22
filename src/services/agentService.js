@@ -502,6 +502,30 @@ export const subscribeAgentSubmissions = (tenantId, onUpdate, max = 100) => {
   );
 };
 
+/**
+ * Escuta APENAS envios pendentes na fila (usado pelo aceite automatico global).
+ * Evita ler ate 100 registros historicos ja processados a cada aba aberta.
+ */
+export const subscribePendingAgentSubmissions = (tenantId, onUpdate, max = 50) => {
+  if (!tenantId || typeof onSnapshot !== 'function') return () => {};
+  const q = query(
+    agentInboxCollection,
+    where('tenantId', '==', tenantId),
+    where('status', '==', 'pending'),
+    limit(max),
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items = (snapshot?.docs || []).map((submission) => ({ id: submission.id, ...submission.data() }));
+      onUpdate(items);
+    },
+    (err) => {
+      console.warn('Falha ao escutar fila pendente do agente:', err);
+    },
+  );
+};
+
 /** Reserva o envio para este navegador. Devolve null se outro ja pegou. */
 const claimSubmission = (submissionId, user) =>
   runTransaction(db, async (tx) => {

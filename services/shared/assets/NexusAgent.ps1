@@ -1,4 +1,4 @@
-﻿# Nexus ITAM - Agente de inventario para Windows (versao 3.10.0)
+﻿# Nexus ITAM - Agente de inventario para Windows (versao 3.11.0)
 # Coleta hardware, sistema, seguranca e softwares desta maquina e envia para a
 # fila do Nexus ITAM da empresa. Somente leitura: nao altera nada no computador.
 # Compativel com Windows PowerShell 5.1. Rodando como SYSTEM/Administrador
@@ -14,7 +14,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$AgentVersion = '3.10.0'
+$AgentVersion = '3.11.0'
 $ProjectId = 'itam-nexus'
 $ApiKey = 'AIzaSyD2xQylkDVj0FTykAVM_dtwFtU9inzj53s'
 $TenantId = ''

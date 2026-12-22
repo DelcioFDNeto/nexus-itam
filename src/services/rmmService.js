@@ -177,7 +177,7 @@ export const resolveAccessRestrictions = (raw = {}) => {
 export const DEFAULT_RUNTIME_POLICY = {
   remoteAccess: 'consent',
   commandsEnabled: true,
-  heartbeatSeconds: 30,
+  heartbeatSeconds: 180,
   keepAwakeOnAc: false,
   allowedCommands: ALL_REMOTE_COMMANDS,
   accessRestrictions: DEFAULT_ACCESS_RESTRICTIONS,
@@ -680,24 +680,83 @@ export const detectDuplicateLiveDevices = (assets = [], liveDevices = [], nowMs 
   return groups;
 };
 
+const HIDDEN_PAUSE_DELAY_MS = 45 * 1000;
+
 /**
  * Escuta em tempo real todos os dispositivos com agente instalado no tenant (ignorando revogados).
+ * Economia de leituras Firestore: pausa automaticamente o listener quando a aba fica oculta
+ * por mais de 45 s e retoma instantaneamente ao voltar para o primeiro plano.
  */
 export const subscribeAgentDevices = (tenantId, onUpdate, onError) => {
   if (!tenantId) return () => {};
   const q = query(collection(db, 'agentDevices'), where('tenantId', '==', tenantId));
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const devices = snapshot.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .filter((d) => d.status !== 'revoked');
-      onUpdate(devices);
-    },
-    (err) => {
-      if (onError) onError(err);
+  let active = true;
+  let unsubSnapshot = null;
+  let pauseTimer = null;
+
+  const attach = () => {
+    if (!active || unsubSnapshot) return;
+    unsubSnapshot = onSnapshot(
+      q,
+      (snapshot) => {
+        const devices = snapshot.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .filter((d) => d.status !== 'revoked');
+        onUpdate(devices);
+      },
+      (err) => {
+        if (onError) onError(err);
+      }
+    );
+  };
+
+  const detach = () => {
+    if (typeof unsubSnapshot === 'function') {
+      unsubSnapshot();
+      unsubSnapshot = null;
     }
-  );
+  };
+
+  attach();
+
+  const hasVisibility =
+    typeof document !== 'undefined' &&
+    typeof document.addEventListener === 'function' &&
+    typeof document.removeEventListener === 'function';
+
+  const onVisibilityChange = () => {
+    if (!active) return;
+    if (document.visibilityState === 'hidden') {
+      if (!pauseTimer) {
+        pauseTimer = setTimeout(() => {
+          pauseTimer = null;
+          if (active && document.visibilityState === 'hidden') detach();
+        }, HIDDEN_PAUSE_DELAY_MS);
+      }
+    } else {
+      if (pauseTimer) {
+        clearTimeout(pauseTimer);
+        pauseTimer = null;
+      }
+      attach();
+    }
+  };
+
+  if (hasVisibility) {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  return () => {
+    active = false;
+    if (pauseTimer) {
+      clearTimeout(pauseTimer);
+      pauseTimer = null;
+    }
+    if (hasVisibility) {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    detach();
+  };
 };
 
 /**
@@ -740,7 +799,7 @@ export const subscribeAgentDevice = (tenantId, deviceKey, onUpdate, onError) => 
 export const resolveRuntimePolicy = (data = {}) => ({
   remoteAccess: ['disabled', 'consent', 'unattended'].includes(data?.remoteAccess) ? data.remoteAccess : DEFAULT_RUNTIME_POLICY.remoteAccess,
   commandsEnabled: typeof data?.commandsEnabled === 'boolean' ? data.commandsEnabled : DEFAULT_RUNTIME_POLICY.commandsEnabled,
-  heartbeatSeconds: Math.min(900, Math.max(30, Number(data?.heartbeatSeconds) || DEFAULT_RUNTIME_POLICY.heartbeatSeconds)),
+  heartbeatSeconds: Math.min(1800, Math.max(30, Number(data?.heartbeatSeconds) || DEFAULT_RUNTIME_POLICY.heartbeatSeconds)),
   keepAwakeOnAc: typeof data?.keepAwakeOnAc === 'boolean' ? data.keepAwakeOnAc : DEFAULT_RUNTIME_POLICY.keepAwakeOnAc,
   accessRestrictions: resolveAccessRestrictions(data?.accessRestrictions),
   // Sem lista gravada (empresas anteriores a 3.6): todos os tipos, como antes.

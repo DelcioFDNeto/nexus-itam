@@ -109,19 +109,65 @@ export async function verifyFirebaseIdToken(idToken, { projectId, keysProvider =
   return payload;
 }
 
+const PROFILE_CACHE_TTL_MS = 5 * 60 * 1000;
+const PROFILE_STALE_ON_QUOTA_MS = 30 * 60 * 1000;
+const PROFILE_CACHE_MAX_ENTRIES = 500;
+const profileCache = new Map();
+
+export function resetFirestoreProfileCache() {
+  profileCache.clear();
+}
+
 /**
  * Lê /users/{uid} no Firestore com o PRÓPRIO ID token da pessoa (as regras só
  * deixam cada um ler o seu perfil). Devolve { tenantId, role, status, email } ou null.
+ * Usa cache curto em memória (5 min) para poupar leituras no Firestore; se a cota
+ * diária do Firestore estourar (HTTP 429), reaproveita o perfil ativo recente por
+ * até 30 min sem derrubar o Gateway.
  */
 export async function fetchFirestoreProfile({ projectId, uid, idToken, fetchImpl = globalThis.fetch }) {
+  const cacheKey = `${projectId}:${uid}`;
+  const now = Date.now();
+  const cached = profileCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.profile;
+  }
+
   const url =
     `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}` +
     `/databases/(default)/documents/users/${encodeURIComponent(uid)}`;
   const res = await fetchImpl(url, { headers: { Authorization: `Bearer ${idToken}` } });
-  if (res.status === 404 || res.status === 403) return null;
-  if (!res.ok) throw new Error(`Perfil do Firestore indisponível (HTTP ${res.status}).`);
+  if (res.status === 404 || res.status === 403) {
+    profileCache.delete(cacheKey);
+    return null;
+  }
+  if (!res.ok) {
+    if (
+      (res.status === 429 || res.status === 503) &&
+      cached &&
+      cached.staleUntil > now &&
+      cached.profile?.status === 'active'
+    ) {
+      return cached.profile;
+    }
+    throw new Error(`Perfil do Firestore indisponível (HTTP ${res.status}).`);
+  }
   const doc = await res.json();
   const f = doc?.fields || {};
   const str = (k) => (f[k]?.stringValue !== undefined ? String(f[k].stringValue) : '');
-  return { tenantId: str('tenantId'), role: str('role'), status: str('status') || 'active', email: str('email') };
+  const profile = { tenantId: str('tenantId'), role: str('role'), status: str('status') || 'active', email: str('email') };
+  if (profile.status === 'active') {
+    if (profileCache.size >= PROFILE_CACHE_MAX_ENTRIES) {
+      const oldestKey = profileCache.keys().next().value;
+      if (oldestKey !== undefined) profileCache.delete(oldestKey);
+    }
+    profileCache.set(cacheKey, {
+      profile,
+      expiresAt: now + PROFILE_CACHE_TTL_MS,
+      staleUntil: now + PROFILE_STALE_ON_QUOTA_MS,
+    });
+  } else {
+    profileCache.delete(cacheKey);
+  }
+  return profile;
 }

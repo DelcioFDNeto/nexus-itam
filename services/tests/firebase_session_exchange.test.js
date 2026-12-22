@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApiGateway } from '../api-gateway/src/server.js';
 import { resetMemoryStoreWithSeed } from '../shared/db.js';
+import { fetchFirestoreProfile, resetFirestoreProfileCache } from '../shared/firebaseAuth.js';
 import { verifyJwt } from '../shared/security.js';
 
 const PROJECT_ID = 'nexus-test-project';
@@ -108,5 +109,48 @@ describe('POST /api/v1/auth/firebase-session', () => {
     const res = await exchange(signFirebaseToken({ sub: 'uid-owner', email: 'desconhecido@example.com' }));
     expect(res.statusCode).toBe(403);
     expect(res.json().error).toBe('GATEWAY_ACCOUNT_REQUIRED');
+  });
+
+  it('fetchFirestoreProfile usa cache em memoria e reaproveita perfil ativo em caso de 429', async () => {
+    resetFirestoreProfileCache();
+    let calls = 0;
+    const mockFetch = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            fields: {
+              tenantId: { stringValue: 'tenant-ap3htf6' },
+              role: { stringValue: 'owner' },
+              status: { stringValue: 'active' },
+              email: { stringValue: OWNER_EMAIL },
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 429 };
+    };
+
+    const first = await fetchFirestoreProfile({
+      projectId: PROJECT_ID,
+      uid: 'uid-cache-test',
+      idToken: 'tok-1',
+      fetchImpl: mockFetch,
+    });
+    expect(first).toEqual({ tenantId: 'tenant-ap3htf6', role: 'owner', status: 'active', email: OWNER_EMAIL });
+    expect(calls).toBe(1);
+
+    // Segunda chamada dentro do TTL de 5 min nao consulta Firestore novamente.
+    const second = await fetchFirestoreProfile({
+      projectId: PROJECT_ID,
+      uid: 'uid-cache-test',
+      idToken: 'tok-1',
+      fetchImpl: mockFetch,
+    });
+    expect(second).toEqual(first);
+    expect(calls).toBe(1);
+    resetFirestoreProfileCache();
   });
 });

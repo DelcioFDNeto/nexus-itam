@@ -80,14 +80,14 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Nexus ITAM")]
 [assembly: AssemblyProduct("Nexus ITAM - NexusDesk & Vault Sync")]
 [assembly: AssemblyCopyright("Nexus ITAM")]
-[assembly: AssemblyVersion("3.10.0.0")]
-[assembly: AssemblyFileVersion("3.10.0.0")]
+[assembly: AssemblyVersion("3.11.0.0")]
+[assembly: AssemblyFileVersion("3.11.0.0")]
 
 namespace NexusITAM
 {
     internal static class AgentInfo
     {
-        public const string Version = "3.10.0";
+        public const string Version = "3.11.0";
         public const string DefaultRelayBase = "https://itam-api-164-152-195-199.sslip.io";
         public const string ServiceName = "NexusITAMAgent";
         public const string ServiceDisplayName = "Nexus ITAM Agent";
@@ -411,6 +411,7 @@ namespace NexusITAM
         public static string CredentialFile { get { return Path.Combine(DataDir, "device.dat"); } }
         public static string WakeFile { get { return Path.Combine(DataDir, "wake.json"); } }
         public static string StatusFile { get { return Path.Combine(DataDir, "status.json"); } }
+        public static string PolicyCacheFile { get { return Path.Combine(DataDir, "policy.json"); } }
         public static string CollectorScript { get { return Path.Combine(DataDir, "NexusAgent.ps1"); } }
         public static string LogDir { get { return Path.Combine(DataDir, "logs"); } }
         public static string InstalledExe { get { return Path.Combine(MachineDir, "NexusAgent.exe"); } }
@@ -1213,7 +1214,7 @@ namespace NexusITAM
         public bool serviceMode;
         public bool inventoryRunning;
         public string serviceVersion = "";
-        public int heartbeatSeconds = 30;
+        public int heartbeatSeconds = 180;
         public string remoteAccess = "consent";
         public bool keepAwakeOnAc;
         public bool accessControlActive;
@@ -2071,18 +2072,18 @@ namespace NexusITAM
             p.BlockExtensions = Json.Bool(fields, "blockExtensions", false);
             p.DisableDnsOverHttps = Json.Bool(fields, "disableDnsOverHttps", false);
             object domains;
-            if (fields.TryGetValue("blockedDomains", out domains) && domains is List<object>)
+            if (fields.TryGetValue("blockedDomains", out domains) && domains is System.Collections.IEnumerable && !(domains is string))
             {
-                foreach (object item in (List<object>)domains)
+                foreach (object item in (System.Collections.IEnumerable)domains)
                 {
                     string s = item as string;
                     if (!string.IsNullOrEmpty(s)) p.BlockedDomains.Add(s.Trim());
                 }
             }
             object procs;
-            if (fields.TryGetValue("blockedProcesses", out procs) && procs is List<object>)
+            if (fields.TryGetValue("blockedProcesses", out procs) && procs is System.Collections.IEnumerable && !(procs is string))
             {
-                foreach (object item in (List<object>)procs)
+                foreach (object item in (System.Collections.IEnumerable)procs)
                 {
                     string s = item as string;
                     if (!string.IsNullOrEmpty(s)) p.BlockedProcesses.Add(s.Trim());
@@ -2090,13 +2091,30 @@ namespace NexusITAM
             }
             return p;
         }
+
+        public Dictionary<string, object> ToDictionary()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["enabled"] = Enabled;
+            d["downloadRestriction"] = DownloadRestriction;
+            d["blockUserDirExecutables"] = BlockUserDirExecutables;
+            d["blockExtensions"] = BlockExtensions;
+            d["disableDnsOverHttps"] = DisableDnsOverHttps;
+            d["blockedDomains"] = BlockedDomains.ToArray();
+            d["blockedProcesses"] = BlockedProcesses.ToArray();
+            return d;
+        }
     }
 
     internal class AgentPolicy
     {
+        public const int DefaultHeartbeatSeconds = 180;
+        public const int MinHeartbeatSeconds = 30;
+        public const int MaxHeartbeatSeconds = 1800;
+
         public string RemoteAccess = "consent";
         public bool CommandsEnabled = true;
-        public int HeartbeatSeconds = 30;
+        public int HeartbeatSeconds = DefaultHeartbeatSeconds;
         public bool KeepAwakeOnAc = false;
         public AccessRestrictionsPolicy AccessRestrictions = new AccessRestrictionsPolicy();
         /// <summary>Tipos de comando liberados pela empresa (null = todos, empresas anteriores a 3.6).</summary>
@@ -2114,20 +2132,65 @@ namespace NexusITAM
             string mode = Json.Str(fields, "remoteAccess");
             if (mode == "disabled" || mode == "consent" || mode == "unattended") p.RemoteAccess = mode;
             p.CommandsEnabled = Json.Bool(fields, "commandsEnabled", true);
-            p.HeartbeatSeconds = (int)Math.Max(30, Math.Min(900, Json.Long(fields, "heartbeatSeconds", 30)));
+            p.HeartbeatSeconds = (int)Math.Max(MinHeartbeatSeconds, Math.Min(MaxHeartbeatSeconds, Json.Long(fields, "heartbeatSeconds", DefaultHeartbeatSeconds)));
             p.KeepAwakeOnAc = Json.Bool(fields, "keepAwakeOnAc", false);
             p.AccessRestrictions = AccessRestrictionsPolicy.From(Json.Map(fields, "accessRestrictions"));
             object allowed;
-            if (fields.TryGetValue("allowedCommands", out allowed) && allowed is List<object>)
+            if (fields.TryGetValue("allowedCommands", out allowed) && allowed is System.Collections.IEnumerable && !(allowed is string))
             {
                 p.AllowedCommands = new HashSet<string>(StringComparer.Ordinal);
-                foreach (object item in (List<object>)allowed)
+                foreach (object item in (System.Collections.IEnumerable)allowed)
                 {
                     string type = item as string;
                     if (!string.IsNullOrEmpty(type)) p.AllowedCommands.Add(type);
                 }
             }
             return p;
+        }
+
+        public Dictionary<string, object> ToDictionary()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["remoteAccess"] = RemoteAccess;
+            d["commandsEnabled"] = CommandsEnabled;
+            d["heartbeatSeconds"] = HeartbeatSeconds;
+            d["keepAwakeOnAc"] = KeepAwakeOnAc;
+            if (AllowedCommands != null)
+            {
+                List<string> list = new List<string>(AllowedCommands);
+                d["allowedCommands"] = list.ToArray();
+            }
+            d["accessRestrictions"] = AccessRestrictions != null ? AccessRestrictions.ToDictionary() : new AccessRestrictionsPolicy().ToDictionary();
+            return d;
+        }
+
+        public void SaveCache(string path)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, Json.Serializer.Serialize(ToDictionary()), new UTF8Encoding(false));
+                File.Copy(tmp, path, true);
+                try { File.Delete(tmp); } catch { }
+            }
+            catch { }
+        }
+
+        public static AgentPolicy LoadCache(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return null;
+                Dictionary<string, object> raw = Json.Serializer.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
+                if (raw == null) return null;
+                return From(raw);
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 
@@ -4198,6 +4261,34 @@ namespace NexusITAM
             return "unknown";
         }
 
+        /// <summary>
+        /// Detecta tela bloqueada (Win+L / tela de login) mesmo rodando no servico SYSTEM (Sessao 0),
+        /// verificando a presenca de LogonUI.exe sem depender de permissoes de sessao interativa.
+        /// </summary>
+        public static bool IsWorkstationLocked()
+        {
+            Process[] procs = null;
+            try
+            {
+                procs = Process.GetProcessesByName("LogonUI");
+                return procs != null && procs.Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (procs != null)
+                {
+                    foreach (Process p in procs)
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+            }
+        }
+
         public static void ApplyExecutionState(bool keepSystem, bool keepDisplay)
         {
             uint desired = NativeMethods.ES_CONTINUOUS;
@@ -4938,10 +5029,16 @@ namespace NexusITAM
     internal class AgentEngine
     {
         private const int WakeWindowSeconds = 180;
-        private const int AwakeHeartbeatSeconds = 10;
+        private const int AwakeHeartbeatSeconds = 20;
         private const int AwakePollMs = 2000;
         private const int SessionPollMs = 250;
-        private const int FallbackPollMinutes = 1;
+        // O console "acorda" a maquina gravando consoleWakeAt em agentDevices, lido na resposta do
+        // proprio Heartbeat() sem leitura extra. O fallback e apenas rede de seguranca para reduzir
+        // drasticamente as leituras no Firestore com dezenas de notebooks.
+        private const int FallbackPollMinutes = 15;
+        private const int TrayFallbackPollMinutes = 30;
+        private const int PolicyRefreshMinutes = 30;
+        private const int TopProcessesRefreshMinutes = 5;
         private const int CommandMaxAgeMinutes = 15;
         private const int InventoryHours = 12;
 
@@ -4952,6 +5049,7 @@ namespace NexusITAM
         private CloudClient _cloud;
         private AgentPolicy _policy = new AgentPolicy();
         private DateTime _policyAt = DateTime.MinValue;
+        private DateTime _policyCacheReadAt = DateTime.MinValue;
         private AgentState _state;
         private Thread _thread;
         private Thread _streamThread;
@@ -4962,6 +5060,14 @@ namespace NexusITAM
 
         private DateTime _lastHeartbeat = DateTime.MinValue;
         private DateTime _lastControlPoll = DateTime.MinValue;
+        private DateTime _lastTopProcessesAt = DateTime.MinValue;
+        private List<object> _cachedTopProcesses;
+        private DateTime _lastEconomyCheckAt = DateTime.MinValue;
+        private int _cachedBaseEffective = AgentPolicy.DefaultHeartbeatSeconds;
+        private string _cachedEconomyMode = "normal";
+        private int _effectiveHeartbeatSeconds = AgentPolicy.DefaultHeartbeatSeconds;
+        private readonly Random _rng = new Random();
+        private double _jitterFactor = 1.0;
         private DateTime _lastFirestoreFrameAt = DateTime.MinValue;
         private DateTime _relayBackoffUntil = DateTime.MinValue;
         private DateTime _wsBackoffUntil = DateTime.MinValue;
@@ -5021,7 +5127,7 @@ namespace NexusITAM
         public string RemoteAccessPolicy { get { return _policy != null ? _policy.RemoteAccess : "consent"; } }
         public bool KeepAwakeOnAcEnabled { get { return _policy != null && _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake; } }
         public bool AccessControlActive { get { return AccessPolicyEnforcer.IsEffectivelyActive(_policy != null ? _policy.AccessRestrictions : null); } }
-        public int HeartbeatIntervalSeconds { get { return _policy != null ? _policy.HeartbeatSeconds : 30; } }
+        public int HeartbeatIntervalSeconds { get { return _effectiveHeartbeatSeconds > 0 ? _effectiveHeartbeatSeconds : (_policy != null ? _policy.HeartbeatSeconds : AgentPolicy.DefaultHeartbeatSeconds); } }
         public string LastErrorMessage { get { return _cloud != null ? _cloud.LastError : ""; } }
 
         private DateTime _lastServiceSyncRead = DateTime.MinValue;
@@ -5051,7 +5157,7 @@ namespace NexusITAM
                     snap.connected = connected;
                     snap.serviceMode = _isService;
                     snap.serviceVersion = AgentInfo.Version;
-                    snap.heartbeatSeconds = _policy.HeartbeatSeconds;
+                    snap.heartbeatSeconds = _effectiveHeartbeatSeconds > 0 ? _effectiveHeartbeatSeconds : _policy.HeartbeatSeconds;
                     snap.remoteAccess = _policy.RemoteAccess;
                     snap.keepAwakeOnAc = _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake;
                     snap.accessControlActive = AccessPolicyEnforcer.IsEffectivelyActive(_policy.AccessRestrictions);
@@ -5146,7 +5252,7 @@ namespace NexusITAM
                 AgentLog.Write("Rede disponivel novamente: acelerando reconexao.");
                 _failures = 0;
                 _retryAt = DateTime.MinValue;
-                _forceHeartbeat = true;
+                if ((DateTime.UtcNow - _lastHeartbeat).TotalSeconds >= 15) _forceHeartbeat = true;
                 _lastControlPoll = DateTime.MinValue;
                 _kick.Set();
             }
@@ -5159,7 +5265,7 @@ namespace NexusITAM
                 AgentLog.Write("Sistema retomado do standby: acelerando reconexao.");
                 _failures = 0;
                 _retryAt = DateTime.MinValue;
-                _forceHeartbeat = true;
+                if ((DateTime.UtcNow - _lastHeartbeat).TotalSeconds >= 15) _forceHeartbeat = true;
                 _lastControlPoll = DateTime.MinValue;
                 _kick.Set();
             }
@@ -5478,12 +5584,37 @@ namespace NexusITAM
 
             if (telemetry)
             {
-                int interval = awake ? AwakeHeartbeatSeconds : _policy.HeartbeatSeconds;
-                if (_forceHeartbeat || (now - _lastHeartbeat).TotalSeconds >= interval) Heartbeat();
+                string economyMode;
+                int baseEffective;
+                if (awake)
+                {
+                    economyMode = "awake";
+                    baseEffective = AwakeHeartbeatSeconds;
+                }
+                else if (_forceHeartbeat || (now - _lastEconomyCheckAt).TotalSeconds >= 15)
+                {
+                    baseEffective = ComputeEffectiveHeartbeatSeconds(false, out economyMode);
+                    _cachedBaseEffective = baseEffective;
+                    _cachedEconomyMode = economyMode;
+                    _lastEconomyCheckAt = now;
+                }
+                else
+                {
+                    baseEffective = _cachedBaseEffective;
+                    economyMode = _cachedEconomyMode;
+                }
+                int scheduledInterval = awake
+                    ? baseEffective
+                    : Math.Max(AgentPolicy.MinHeartbeatSeconds, (int)Math.Round(baseEffective * _jitterFactor));
+                if (_forceHeartbeat || (now - _lastHeartbeat).TotalSeconds >= scheduledInterval)
+                {
+                    Heartbeat(awake, baseEffective, economyMode);
+                }
             }
 
             int pollMs = _session.Active ? SessionPollMs : AwakePollMs;
-            bool fallback = (now - _lastControlPoll).TotalMinutes >= FallbackPollMinutes;
+            int fallbackMinutes = telemetry ? FallbackPollMinutes : TrayFallbackPollMinutes;
+            bool fallback = (now - _lastControlPoll).TotalMinutes >= fallbackMinutes;
             if ((awake && (now - _lastControlPoll).TotalMilliseconds >= pollMs) || fallback) PollControl();
 
             if (!_isService && _session.Active) _streamKick.Set();
@@ -5510,17 +5641,37 @@ namespace NexusITAM
         {
             _failures++;
             bool serviceOnline = !DoesTelemetry() && CurrentHealth.IsFreshOnline(DateTime.UtcNow);
-            int maxBackoff = serviceOnline ? 15 : 120;
-            int seconds = (int)Math.Min(maxBackoff, 5 * Math.Pow(2, Math.Min(5, _failures - 1)));
+            int seconds;
+            if (status == 429)
+            {
+                // Cota do Firestore temporariamente esgotada: recuo longo com jitter para nao sobrecarregar.
+                int[] quotaSteps = { 300, 600, 900, 1800 };
+                int stepIdx = Math.Min(quotaSteps.Length - 1, Math.Max(0, _failures - 1));
+                seconds = quotaSteps[stepIdx] + _rng.Next(5, 60);
+            }
+            else
+            {
+                int maxBackoff = serviceOnline ? 30 : 180;
+                seconds = (int)Math.Min(maxBackoff, 5 * Math.Pow(2, Math.Min(5, _failures - 1)));
+            }
             _retryAt = DateTime.UtcNow.AddSeconds(seconds);
             if (DoesTelemetry())
             {
-                WriteHealthSnapshot(false, _inventoryRunning, _cloud != null ? _cloud.LastError : "Erro de rede");
+                string errLabel = status == 429
+                    ? "Cota diaria da nuvem atingida (429); aguardando recuo automatico"
+                    : (_cloud != null ? _cloud.LastError : "Erro de rede");
+                WriteHealthSnapshot(false, _inventoryRunning, errLabel);
             }
             if (serviceOnline)
             {
                 SetStatus("CONECTADO", Color.FromArgb(52, 211, 153),
                     "Servico online; sincronizando canal da bandeja em " + seconds + " s.");
+            }
+            else if (status == 429)
+            {
+                int mins = Math.Max(1, (int)Math.Ceiling(seconds / 60.0));
+                SetStatus("MODO ECONOMIA", Color.FromArgb(251, 191, 36),
+                    "Cota da nuvem temporariamente limitada (429). Nova tentativa em " + mins + " min.");
             }
             else
             {
@@ -5586,24 +5737,79 @@ namespace NexusITAM
 
         private void RefreshPolicy(bool force)
         {
-            if (!force && (DateTime.UtcNow - _policyAt).TotalMinutes < 5) return;
+            DateTime now = DateTime.UtcNow;
+            // Bandeja acompanhada do servico le a politica do cache local gravado pelo servico: zero leituras extras no Firestore.
+            if (!DoesTelemetry() && !force)
+            {
+                if ((now - _policyCacheReadAt).TotalSeconds < 30) return;
+                _policyCacheReadAt = now;
+                AgentPolicy cached = AgentPolicy.LoadCache(AgentPaths.PolicyCacheFile);
+                if (cached != null)
+                {
+                    _policy = cached;
+                    _policyAt = now;
+                    return;
+                }
+            }
+
+            if (!force && (now - _policyAt).TotalMinutes < PolicyRefreshMinutes) return;
             int status;
             RemoteDoc doc = _cloud.Get("agentPolicies", _cred.tenantId, out status);
             if (status == 200 || status == 404)
             {
                 _policy = AgentPolicy.From(doc != null ? doc.Fields : null);
-                _policyAt = DateTime.UtcNow;
-                if (DoesTelemetry() && (_isService || Installer.IsAdmin()))
+                _policyAt = now;
+                if (DoesTelemetry())
                 {
-                    AccessPolicyEnforcer.Apply(_policy.AccessRestrictions, _cfg);
+                    _policy.SaveCache(AgentPaths.PolicyCacheFile);
+                    if (_isService || Installer.IsAdmin())
+                    {
+                        AccessPolicyEnforcer.Apply(_policy.AccessRestrictions, _cfg);
+                    }
                 }
                 if (!DoesTelemetry() && _failures > 0) NoteSuccess();
             }
             else if (status == 403)
             {
-                _policyAt = DateTime.UtcNow;
+                _policyAt = now;
                 _verified = false;
             }
+            else if (status == 429)
+            {
+                NoteFailure(429);
+            }
+        }
+
+        /// <summary>
+        /// Calcula o intervalo efetivo do sinal de vida:
+        ///  - Sessao ativa / console acordado: 20 s para resposta imediata;
+        ///  - Maquina bloqueada ou sem usuario logado: 2,5x o intervalo da politica (ate 30 min);
+        ///  - Notebook na bateria: 1,5x o intervalo da politica (ate 30 min);
+        ///  - Uso normal na tomada: intervalo exato da politica da empresa (padrao 180 s).
+        /// O valor efetivo e publicado em agentDevices.heartbeatSeconds para o console manter
+        /// a tolerancia online exata sem falsos offline.
+        /// </summary>
+        private int ComputeEffectiveHeartbeatSeconds(bool awake, out string economyMode)
+        {
+            if (awake)
+            {
+                economyMode = "awake";
+                return AwakeHeartbeatSeconds;
+            }
+            int baseSec = Math.Max(AgentPolicy.MinHeartbeatSeconds, Math.Min(AgentPolicy.MaxHeartbeatSeconds, _policy != null ? _policy.HeartbeatSeconds : AgentPolicy.DefaultHeartbeatSeconds));
+            bool unattended = string.IsNullOrEmpty(MachineIdentity.LoggedUser(_isService)) || PowerManager.IsWorkstationLocked();
+            if (unattended)
+            {
+                economyMode = "locked";
+                return Math.Max(baseSec, Math.Min(AgentPolicy.MaxHeartbeatSeconds, (int)Math.Round(baseSec * 2.5)));
+            }
+            if (PowerManager.PowerSourceLabel() == "battery")
+            {
+                economyMode = "battery";
+                return Math.Max(baseSec, Math.Min(AgentPolicy.MaxHeartbeatSeconds, (int)Math.Round(baseSec * 1.5)));
+            }
+            economyMode = "normal";
+            return baseSec;
         }
 
         // ---- sinal de vida e "campainha" do console -------------------------
@@ -5619,7 +5825,15 @@ namespace NexusITAM
 
         private void Heartbeat()
         {
+            string mode;
+            int eff = ComputeEffectiveHeartbeatSeconds(false, out mode);
+            Heartbeat(false, eff, mode);
+        }
+
+        private void Heartbeat(bool awake, int effectiveHeartbeatSeconds, string economyMode)
+        {
             _forceHeartbeat = false;
+            _effectiveHeartbeatSeconds = Math.Max(AgentPolicy.MinHeartbeatSeconds, effectiveHeartbeatSeconds);
             string ip, mac;
             MachineIdentity.PrimaryNetwork(out ip, out mac);
             Dictionary<string, object> f = Identity();
@@ -5636,7 +5850,10 @@ namespace NexusITAM
             f["status"] = "online";
             f["lastSeenAt"] = _cloud.ServerNowUtc;
             f["updatedAt"] = _cloud.ServerNowUtc;
-            f["heartbeatSeconds"] = _policy.HeartbeatSeconds;
+            // Publica o intervalo efetivo (inclui margem de +10% do jitter) para o console nunca
+            // marcar erroneamente como offline quando o notebook estiver em modo economia/bateria.
+            int reportedInterval = awake ? AwakeHeartbeatSeconds : Math.Min(AgentPolicy.MaxHeartbeatSeconds, (int)Math.Ceiling(_effectiveHeartbeatSeconds * 1.1));
+            f["heartbeatSeconds"] = reportedInterval;
             Dictionary<string, object> caps = new Dictionary<string, object>();
             List<string> wolMacs;
             List<string> wolBroadcasts;
@@ -5654,18 +5871,31 @@ namespace NexusITAM
             caps["wakeOnLan"] = true;
             caps["wakeDisplay"] = true;
             caps["keepAwakeOnAc"] = _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake;
+            caps["adaptiveHeartbeat"] = true;
+            caps["economyMode"] = economyMode ?? "normal";
             caps["accessRestrictions"] = AccessPolicyEnforcer.Snapshot(_policy.AccessRestrictions);
             caps["powerSource"] = PowerManager.PowerSourceLabel();
             caps["wolMacs"] = wolMacs.ToArray();
             caps["wolBroadcasts"] = wolBroadcasts.ToArray();
             caps["localPolicy"] = LocalPolicy.Snapshot();
             f["capabilities"] = caps;
-            f["metrics"] = Telemetry.Metrics();
-            f["topProcesses"] = Telemetry.TopProcesses(15);
+
+            Dictionary<string, object> metrics = Telemetry.Metrics();
+            f["metrics"] = metrics;
+
+            bool highLoad = Json.Long(metrics, "cpuPct", 0) >= 80 || Json.Long(metrics, "ramPct", 0) >= 85;
+            if (awake || highLoad || _cachedTopProcesses == null || (DateTime.UtcNow - _lastTopProcessesAt).TotalMinutes >= TopProcessesRefreshMinutes)
+            {
+                _cachedTopProcesses = Telemetry.TopProcesses(15);
+                _lastTopProcessesAt = DateTime.UtcNow;
+            }
+            f["topProcesses"] = _cachedTopProcesses;
 
             int status;
             RemoteDoc doc = _cloud.Patch("agentDevices", DocId(), f, TelemetryFields, new string[] { "consoleWakeAt" }, 20000, out status);
             _lastHeartbeat = DateTime.UtcNow;
+            // Jitter +/- 10% para espalhar os envios da frota e evitar picos simultaneos no Firestore.
+            _jitterFactor = 0.90 + (_rng.NextDouble() * 0.20);
             if (doc == null)
             {
                 if (status == 403) _verified = false;
@@ -5724,7 +5954,7 @@ namespace NexusITAM
             if (doc == null)
             {
                 if (status == 403) _verified = false;
-                else if (status == 0) NoteFailure(status);
+                else if (status == 0 || status == 429) NoteFailure(status);
                 return;
             }
             if (!DoesTelemetry()) NoteSuccess();

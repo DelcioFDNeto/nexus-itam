@@ -689,7 +689,9 @@ describe('agente: politica e trilha de acessos', () => {
     await assertFails(setDoc(doc(as('manager1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'manager1' })));
     await assertFails(setDoc(doc(as('master'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'master' })));
     await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', remoteAccess: 'sempre' })));
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', heartbeatSeconds: 1800 })));
     await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', heartbeatSeconds: 5 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', heartbeatSeconds: 2000 })));
   });
 
   it('lista de comandos permitidos: so tipos conhecidos', async () => {

@@ -18,6 +18,7 @@ import {
   formatAccessId,
   isDeviceOnline,
   REMOTE_COMMANDS,
+  subscribeAgentDevice,
   subscribeAgentDevices,
 } from '../../services/rmmService';
 import { AGENT_VERSION, agentHealth, ALERT_LEVELS, resolveAgentPolicy } from '../../utils/agentInventory';
@@ -80,13 +81,22 @@ const AgentInventoryCard = ({ asset }) => {
     syncTimersRef.current = [];
   }, []);
 
+  const knownDeviceKey = asset.agent?.deviceKey || asset.agentDeviceKey || '';
+
   useEffect(() => {
     if (!currentUser?.tenantId || !canRemote) return undefined;
+    // Se o ativo ja tem deviceKey vinculado, escuta apenas 1 documento (evita ler toda a frota).
+    if (knownDeviceKey) {
+      const unsub = subscribeAgentDevice(currentUser.tenantId, knownDeviceKey, (dev) => {
+        setLiveDevices(dev && dev.status !== 'revoked' ? [dev] : []);
+      });
+      return () => unsub();
+    }
     const unsub = subscribeAgentDevices(currentUser.tenantId, (list) => {
       setLiveDevices(list);
     });
     return () => unsub();
-  }, [currentUser?.tenantId, canRemote]);
+  }, [currentUser?.tenantId, canRemote, knownDeviceKey]);
 
   useEffect(() => {
     if (!ownTenant) return undefined;

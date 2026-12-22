@@ -4,19 +4,18 @@ import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { useAuth } from '../contexts/AuthContext';
 import { useTenantSettings } from './useTenantSettings';
-import { processAgentInbox, subscribeAgentSubmissions } from '../services/agentService';
+import { processAgentInbox, subscribePendingAgentSubmissions } from '../services/agentService';
 import { assertWithinLimit } from '../services/tenantService';
 import { can, isSuperadmin } from '../utils/permissions';
 import { hasFeature } from '../utils/entitlements';
 
-const FIRST_RUN_DELAY_MS = 2_500;
-const INTERVAL_MS = 3 * 60 * 1000;
+const RETRY_PENDING_INTERVAL_MS = 10 * 60 * 1000;
 
 /**
  * Aceite automatico do Agente ITAM. O plano Spark nao tem servidor: quem
  * processa a fila e o navegador de um administrador logado.
- * Por padrao fica ativo (settings.autoAcceptEnabled !== false), escuta a fila
- * em tempo real (onSnapshot) e tambem roda periodicamente com Web Locks.
+ * Escuta APENAS envios com status == 'pending' (zero leituras ociosas quando a
+ * fila esta vazia) e so aciona processAgentInbox quando ha item real pendente.
  */
 export const useAgentAutoSync = () => {
   const { currentUser } = useAuth();
@@ -24,6 +23,7 @@ export const useAgentAutoSync = () => {
   const navigate = useNavigate();
   const userRef = useRef(currentUser);
   const runningRef = useRef(false);
+  const hasPendingRef = useRef(false);
 
   useEffect(() => {
     userRef.current = currentUser;
@@ -80,10 +80,16 @@ export const useAgentAutoSync = () => {
         ? navigator.locks.request('nexus-agent-autosync', { ifAvailable: true }, (lock) => (lock ? work() : undefined))
         : work();
 
-    const first = setTimeout(run, FIRST_RUN_DELAY_MS);
-    const timer = setInterval(run, INTERVAL_MS);
-    const unsub = subscribeAgentSubmissions(tenantId, (items) => {
-      const hasPending = items.some((item) => item.status === 'pending');
+    // Retry esporadico APENAS se houver itens pendentes e a aba estiver visivel.
+    const timer = setInterval(() => {
+      if (cancelled || !hasPendingRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      run();
+    }, RETRY_PENDING_INTERVAL_MS);
+
+    const unsub = subscribePendingAgentSubmissions(tenantId, (items) => {
+      const hasPending = items.length > 0;
+      hasPendingRef.current = hasPending;
       if (hasPending && !cancelled) {
         run();
       }
@@ -91,7 +97,7 @@ export const useAgentAutoSync = () => {
 
     return () => {
       cancelled = true;
-      clearTimeout(first);
+      hasPendingRef.current = false;
       clearInterval(timer);
       if (typeof unsub === 'function') unsub();
     };

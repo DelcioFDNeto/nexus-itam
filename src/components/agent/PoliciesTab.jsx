@@ -43,9 +43,22 @@ const COMMAND_LABELS = {
 };
 
 // Intervalo do sinal de vida = tempo maximo para a maquina atender o console.
-// No plano Spark (20 mil gravacoes/dia para o projeto todo) cada maquina gasta
-// 86.400 / intervalo gravacoes por dia so com o sinal.
-const HEARTBEAT_OPTIONS = [30, 60, 120, 300, 600];
+// No plano Spark (20 mil gravacoes/dia para o projeto todo), o agente v3.11+ tambem
+// reduz automaticamente a frequencia em tela bloqueada (2,5x) e na bateria (1,5x).
+const HEARTBEAT_OPTIONS = [
+  { seconds: 30, tag: 'Alta frequência (Blaze)' },
+  { seconds: 60, tag: 'Rápido' },
+  { seconds: 120, tag: 'Equilibrado' },
+  { seconds: 180, tag: 'Recomendado · Padrão' },
+  { seconds: 300, tag: 'Economia Spark' },
+  { seconds: 600, tag: 'Frota média' },
+  { seconds: 900, tag: 'Frota grande' },
+  { seconds: 1800, tag: 'Economia máxima' },
+];
+
+const formatHeartbeatLabel = (seconds) => (seconds < 60 ? `${seconds} s` : `${seconds / 60} min`);
+// Estimativa realista de 12h ligadas/dia com economia adaptativa (~0.78x fator medio de bateria/tela bloqueada)
+const estimateDailyWritesPerMachine = (seconds) => Math.max(24, Math.round((43200 / Math.max(30, seconds)) * 0.78));
 
 const REMOTE_ACCESS_HELP = {
   disabled: 'Ninguém vê nem controla a tela das máquinas.',
@@ -432,13 +445,48 @@ const PoliciesTab = ({ tenantId, currentUser, agentToken, onTokenChange }) => {
               className={field}
               disabled={!loaded}
             >
-              {HEARTBEAT_OPTIONS.map((seconds) => (
+              {HEARTBEAT_OPTIONS.map(({ seconds, tag }) => (
                 <option key={seconds} value={seconds}>
-                  {seconds < 60 ? `${seconds} s` : `${seconds / 60} min`} ({Math.round(86400 / seconds)} gravações/dia por máquina)
+                  {formatHeartbeatLabel(seconds)} — {tag} (~{estimateDailyWritesPerMachine(seconds)} grav./dia/máq)
                 </option>
               ))}
             </select>
-            <p className="mt-1 text-xs text-gray-500 dark:text-zinc-400">Quanto menor, mais rápido a máquina atende o console e mais cota do Firestore consome.</p>
+            <p className="mt-1 text-xs text-gray-500 dark:text-zinc-400">
+              Agente v3.11+ usa modo adaptativo automático: desacelera 1,5x na bateria e 2,5x com tela bloqueada, e acelera para 20 s somente quando você abre o NexusDesk ou envia um comando.
+            </p>
+            {(() => {
+              const perMachine = estimateDailyWritesPerMachine(runtime.heartbeatSeconds);
+              const for15 = perMachine * 15;
+              const for50 = perMachine * 50;
+              const sparkLimit = 20000;
+              const fits50 = for50 <= sparkLimit * 0.75;
+              const fits15 = for15 <= sparkLimit * 0.75;
+              return (
+                <div
+                  className={`mt-2 rounded-xl border px-3 py-2 text-xs ${
+                    fits50
+                      ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200'
+                      : fits15
+                      ? 'border-amber-200 bg-amber-50/70 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200'
+                      : 'border-rose-200 bg-rose-50/70 text-rose-900 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-200'
+                  }`}
+                >
+                  <div className="font-bold flex flex-wrap items-center justify-between gap-1 tabular-nums">
+                    <span>Estimativa Firestore (12h úteis/dia)</span>
+                    <span>
+                      15 máqs: ~{for15.toLocaleString('pt-BR')} · 50 máqs: ~{for50.toLocaleString('pt-BR')} grav./dia
+                    </span>
+                  </div>
+                  <p className="mt-0.5 opacity-90">
+                    {fits50
+                      ? 'Excelente: até 50 notebooks cabem com folga no plano gratuito Spark (limite 20.000 grav./dia).'
+                      : fits15
+                      ? 'Adequado para frotas pequenas (até ~15 notebooks no Spark). Para 30+ máquinas, use 3 min ou 5 min.'
+                      : 'Consumo elevado: pode esgotar a cota diária do plano gratuito Spark. Recomendado 3 min ou 5 min.'}
+                  </p>
+                </div>
+              );
+            })()}
           </div>
         </div>
         <fieldset disabled={!loaded || !runtime.commandsEnabled} className="space-y-2 disabled:opacity-60">

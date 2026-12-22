@@ -554,7 +554,7 @@ service cloud.firestore {
         request.resource.data.get('allowedCommands', []).hasOnly(remoteCommandTypes()) &&
         request.resource.data.heartbeatSeconds is int &&
         request.resource.data.heartbeatSeconds >= 30 &&
-        request.resource.data.heartbeatSeconds <= 900 &&
+        request.resource.data.heartbeatSeconds <= 1800 &&
         request.resource.data.updatedByUid == request.auth.uid;
       allow delete: if false;
     }
