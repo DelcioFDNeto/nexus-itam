@@ -1,18 +1,46 @@
 // scripts/updateProjectsFromAudit.js
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-function getGoogleAccessToken() {
+let refreshedOnce = false;
+
+function findFirebaseConfigPath() {
   const candidates = [
     path.join(os.homedir(), '.config', 'configstore', 'firebase-tools.json'),
     'C:/Users/ShinerayADM/.config/configstore/firebase-tools.json',
   ];
-  const configPath = candidates.find((p) => fs.existsSync(p));
-  if (!configPath) {
-    throw new Error('Arquivo firebase-tools.json não encontrado.');
+  return candidates.find((p) => fs.existsSync(p));
+}
+
+function refreshFirebaseToken() {
+  if (process.platform === 'win32') {
+    execFileSync('cmd.exe', ['/d', '/s', '/c', 'npx.cmd firebase-tools projects:list --non-interactive'], {
+      stdio: 'ignore',
+    });
+  } else {
+    execFileSync('npx', ['firebase-tools', 'projects:list', '--non-interactive'], {
+      stdio: 'ignore',
+    });
   }
-  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  refreshedOnce = true;
+}
+
+function getGoogleAccessToken(forceRefresh = false) {
+  const configPath = findFirebaseConfigPath();
+  if (!configPath) {
+    throw new Error('Arquivo firebase-tools.json não encontrado. Faça login com "npx firebase-tools login".');
+  }
+  let config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  const expiresAt = Number(config.tokens?.expires_at || 0);
+  const expired = !expiresAt || Date.now() >= expiresAt - 60_000;
+
+  if ((forceRefresh || expired) && !refreshedOnce) {
+    refreshFirebaseToken();
+    config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  }
+
   const token = config.tokens?.access_token;
   if (!token) {
     throw new Error('Token de acesso não encontrado em firebase-tools.json.');
@@ -20,10 +48,26 @@ function getGoogleAccessToken() {
   return token;
 }
 
+async function fetchWithAutoRefresh(url, init = {}) {
+  const run = (token) =>
+    fetch(url, {
+      ...init,
+      headers: {
+        ...(init.headers || {}),
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+  let res = await run(getGoogleAccessToken(false));
+  if (res.status === 401 && !refreshedOnce) {
+    res = await run(getGoogleAccessToken(true));
+  }
+  return res;
+}
+
 export async function getProjectDoc(projectId) {
-  const token = getGoogleAccessToken();
   const url = `https://firestore.googleapis.com/v1/projects/itam-nexus/databases/(default)/documents/projects/${projectId}`;
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  const res = await fetchWithAutoRefresh(url);
   if (!res.ok) {
     if (res.status === 404) return null;
     const body = await res.text().catch(() => '');
@@ -33,7 +77,6 @@ export async function getProjectDoc(projectId) {
 }
 
 export async function patchProjectDoc(projectId, updates) {
-  const token = getGoogleAccessToken();
   const existing = await getProjectDoc(projectId);
   if (!existing) {
     throw new Error(`Projeto ${projectId} não existe para atualização.`);
@@ -106,10 +149,9 @@ export async function patchProjectDoc(projectId, updates) {
   const queryParams = fieldPaths.map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
   const patchUrl = `https://firestore.googleapis.com/v1/projects/itam-nexus/databases/(default)/documents/projects/${projectId}?${queryParams}`;
 
-  const res = await fetch(patchUrl, {
+  const res = await fetchWithAutoRefresh(patchUrl, {
     method: 'PATCH',
     headers: {
-      Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ fields }),
@@ -124,7 +166,6 @@ export async function patchProjectDoc(projectId, updates) {
 }
 
 export async function createProjectDoc(projectId, data) {
-  const token = getGoogleAccessToken();
   const url = `https://firestore.googleapis.com/v1/projects/itam-nexus/databases/(default)/documents/projects?documentId=${projectId}`;
 
   const changelogValues = (data.changelog || []).map((str) => ({ stringValue: str }));
@@ -149,10 +190,9 @@ export async function createProjectDoc(projectId, data) {
   };
   if (data.liveUrl) fields.liveUrl = { stringValue: data.liveUrl };
 
-  const res = await fetch(url, {
+  const res = await fetchWithAutoRefresh(url, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ fields }),

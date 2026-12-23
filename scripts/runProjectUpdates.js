@@ -7,35 +7,35 @@ async function main() {
   // 1. Nexus ITAM (K3NaLEPgdfve7ND5hcfK)
   console.log('1. Atualizando Nexus ITAM (K3NaLEPgdfve7ND5hcfK)...');
   await patchProjectDoc('K3NaLEPgdfve7ND5hcfK', {
-    version: '3.10.0',
+    version: '3.11.0',
     status: 'Em Andamento',
     priority: 'Alta',
     category: 'Sistemas & ERP',
-    progress: 96,
+    progress: 97,
     deadline: '2027-01-31',
     liveUrl: 'https://itam-nexus.web.app',
     leader: 'Délcio Farias Dias Neto',
     description:
-      'Plataforma B2B Enterprise de Gestão de Ativos de TI (ITAM), Licenças (SAM), Termos CLT com Assinatura Digital, Service Desk Hub, Cloud Vault & VPS (ZIP streaming, HTTPS/TLS pinning, Sheets Live e Sync Fase 0) e Frota RMM com 6 Microsserviços e WebSocket RFC 6455.',
+      'Plataforma B2B Enterprise de Gestão de Ativos de TI (ITAM), Licenças (SAM), Termos CLT com Assinatura Digital, Service Desk Hub, Cloud Vault & VPS (ZIP streaming, HTTPS/TLS pinning, Sheets Live e Sync Fase 0), Frota RMM otimizada para larga escala e Módulo de Projetos & Entregas com 6 Microsserviços e WebSocket RFC 6455.',
     newChangelogEntry:
-      'v3.10.0: [Deploy] Lançamento do Nexus Cloud Vault com download nativo de pastas em ZIP streaming, Sprints 1–3 de hardening (HTTPS com pinning TLS no Storage Node, lixeira com retenção de 30 dias, links públicos seguros), Fase 0 de sincronização (change log, ETags/cTags, upload retomável até 10 GB), Frota organizada por filial/usuário em cards e lista e integração de Projetos e Entregas no Dashboard. (22/12/2026)',
+      'v3.11.0: [Deploy] Dashboard resiliente ao cache (Equipe Ativa + Projetos Cadastrados), upgrade completo do módulo de Projetos (entregas vinculadas, edição rápida, Kanban em 4 colunas, filtros avançados e CSV), Cloud Vault ZIP streaming + Sync Fase 0 e redução de ~90% no consumo de cota do Firestore no console, regras e gateway. (23/12/2026)',
   });
   console.log('-> Nexus ITAM atualizado.');
 
   // 2. Agente ITAM V3 (gc98F4re7ypE0uDobBUw)
   console.log('2. Atualizando Agente ITAM V3 (gc98F4re7ypE0uDobBUw)...');
   await patchProjectDoc('gc98F4re7ypE0uDobBUw', {
-    version: '3.10.0',
+    version: '3.11.0',
     status: 'Em Andamento',
     priority: 'Alta',
     category: 'Infraestrutura & TI',
-    progress: 95,
+    progress: 96,
     deadline: '2027-01-31',
     leader: 'Délcio Farias Dias Neto',
     description:
-      'Agente Windows RMM & NexusDesk (serviço SYSTEM, acesso remoto por quadros diferenciais, Wake-on-LAN, políticas de controle de acesso, inventário nativo WMI/Registry, Vault Auto-Sync com recuperação pós-reinício) + cliente Windows NexusVaultSync (CFAPI arquivos sob demanda estilo OneDrive).',
+      'Agente Windows RMM & NexusDesk (serviço SYSTEM, heartbeat adaptativo com economia em bateria/tela bloqueada, acesso remoto por quadros diferenciais, Wake-on-LAN, políticas de controle de acesso, inventário nativo WMI/Registry, Vault Auto-Sync com recuperação pós-reinício) + cliente Windows NexusVaultSync (CFAPI sob demanda estilo OneDrive).',
     newChangelogEntry:
-      'v3.10.0: [Deploy] Evolução para v3.10.0 com NexusDesk otimizado, Wake-on-LAN em standby, AccessPolicyEnforcer (bloqueio de domínios/downloads/processos), coleta nativa WMI+Registry, Vault Auto-Sync à prova de falhas (Documentos\\Nexus Vault - Pendentes + Modo Protegido do Office para macros) e conclusão da Fase 1 do cliente Windows NexusVaultSync (CFAPI sob demanda, 18/18 E2E). (22/12/2026)',
+      'v3.11.0: [Deploy] Heartbeat adaptativo (padrão 3 min, 1,5x na bateria, 2,5x com tela bloqueada, 20 s sob demanda e jitter ±10%), eliminação de polling duplicado entre serviço e bandeja (policy.json local + fallback 15/30 min), recuo inteligente em HTTP 429, Vault Auto-Sync resiliente e NexusVaultSync Fase 1 (18/18 E2E). (23/12/2026)',
   });
   console.log('-> Agente ITAM V3 atualizado.');
 
