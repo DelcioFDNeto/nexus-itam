@@ -316,7 +316,9 @@ export async function buildApiGateway(opts = {}) {
   const app = Fastify({
     logger: opts.logger ?? false,
     bodyLimit: 110 * 1024 * 1024,
-    trustProxy: true,
+    // Confia apenas no último hop (Traefik em host mode), impedindo forjamento de
+    // X-Forwarded-For para driblar o rate limit por IP.
+    trustProxy: opts.trustProxy ?? (Number(process.env.NEXUS_TRUST_PROXY_HOPS) || 1),
     keepAliveTimeout: 65_000,
     forceCloseConnections: 'idle',
   });

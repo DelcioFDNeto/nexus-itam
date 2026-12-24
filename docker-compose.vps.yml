@@ -1,6 +1,10 @@
 # =============================================================================
-# Nexus ITAM v3.0 — Overlay Hardened de Produção para VPS (Caddy TLS 1.3 + Limites)
+# Nexus ITAM v3.0 — Overlay Hardened de Produção para VPS (Traefik Edge + Limites)
 # =============================================================================
+# Pré-requisito na VPS (rede overlay isolada compartilhada apenas com easypanel-traefik):
+#   docker network create --driver overlay --attachable nexus-proxy
+#   sudo docker service update --network-add nexus-proxy easypanel-traefik
+#
 # Uso na VPS:
 #   docker compose --env-file .env.vps -f docker-compose.yml -f docker-compose.vps.yml up -d --build
 # =============================================================================
@@ -70,6 +74,34 @@ services:
       VITE_API_GATEWAY_URL: ${VITE_API_GATEWAY_URL:-}
       VITE_FIREBASE_PROJECT_ID: ${VITE_FIREBASE_PROJECT_ID:-itam-nexus}
       VITE_FIREBASE_API_KEY: ${VITE_FIREBASE_API_KEY:-}
+    networks:
+      - nexus-edge
+      - nexus-mesh
+      - nexus-proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=nexus-proxy"
+      - "traefik.http.routers.nexus-itam-http.rule=Host(`${API_DOMAIN}`)"
+      - "traefik.http.routers.nexus-itam-http.entrypoints=http"
+      - "traefik.http.routers.nexus-itam-http.middlewares=nexus-itam-https-redirect"
+      - "traefik.http.middlewares.nexus-itam-https-redirect.redirectscheme.scheme=https"
+      - "traefik.http.middlewares.nexus-itam-https-redirect.redirectscheme.permanent=true"
+      - "traefik.http.routers.nexus-itam-https.rule=Host(`${API_DOMAIN}`)"
+      - "traefik.http.routers.nexus-itam-https.entrypoints=https"
+      - "traefik.http.routers.nexus-itam-https.tls=true"
+      - "traefik.http.routers.nexus-itam-https.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.nexus-itam-https.service=nexus-itam-api"
+      - "traefik.http.routers.nexus-itam-https.middlewares=nexus-itam-sec-headers,nexus-itam-compress"
+      - "traefik.http.middlewares.nexus-itam-sec-headers.headers.stsSeconds=63072000"
+      - "traefik.http.middlewares.nexus-itam-sec-headers.headers.stsIncludeSubdomains=true"
+      - "traefik.http.middlewares.nexus-itam-sec-headers.headers.stsPreload=true"
+      - "traefik.http.middlewares.nexus-itam-sec-headers.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.nexus-itam-sec-headers.headers.frameDeny=true"
+      - "traefik.http.middlewares.nexus-itam-sec-headers.headers.referrerPolicy=strict-origin-when-cross-origin"
+      # Exclui downloads binários/ZIP/PDF/mídia da recompressão para preservar Content-Length e CPU do Traefik.
+      - "traefik.http.middlewares.nexus-itam-compress.compress.excludedcontenttypes=text/event-stream,application/zip,application/octet-stream,application/pdf,application/x-msdownload,image/png,image/jpeg,image/webp,video/mp4,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      - "traefik.http.services.nexus-itam-api.loadbalancer.server.port=8000"
+      - "traefik.http.services.nexus-itam-api.loadbalancer.responseforwarding.flushinterval=-1ms"
 
   console-react:
     profiles: ["frontend"]
@@ -81,30 +113,6 @@ services:
     mem_limit: 128m
     logging: *default-logging
 
-  # ---------------------------------------------------------------------------
-  # Reverse Proxy Edge — Caddy 2 (Let's Encrypt TLS 1.3 Automático + WSS)
-  # ---------------------------------------------------------------------------
-  caddy:
-    image: caddy:2.8-alpine
-    restart: unless-stopped
-    mem_limit: 192m
-    logging: *default-logging
-    environment:
-      ACME_EMAIL: ${ACME_EMAIL:?Defina ACME_EMAIL no .env.vps para certificados TLS}
-      API_DOMAIN: ${API_DOMAIN:?Defina API_DOMAIN no .env.vps}
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    depends_on:
-      - api-gateway
-    networks:
-      - nexus-edge
-
-volumes:
-  caddy_data:
-  caddy_config:
+networks:
+  nexus-proxy:
+    external: true

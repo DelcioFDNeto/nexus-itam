@@ -58,7 +58,13 @@ fi
 
 COMPOSE_FILES="-f docker-compose.yml"
 if [ "${HAS_REAL_DOMAINS}" -eq 1 ]; then
-  echo "[MODO] Domínios de produção detectados. Ativando Caddy TLS 1.3..."
+  echo "[MODO] Domínios de produção detectados. Ativando overlay Traefik Edge (rede nexus-proxy)..."
+  if ! docker network inspect nexus-proxy >/dev/null 2>&1; then
+    echo "[ERRO] Rede externa 'nexus-proxy' não encontrada. Crie-a e anexe ao easypanel-traefik:"
+    echo "  docker network create --driver overlay --attachable nexus-proxy"
+    echo "  sudo docker service update --network-add nexus-proxy easypanel-traefik"
+    exit 1
+  fi
   COMPOSE_FILES="-f docker-compose.yml -f docker-compose.vps.yml"
 else
   echo "[MODO] Modo IP Direto (portas 3002 Console, 3001 Portal, 8000 Gateway)..."
