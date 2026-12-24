@@ -316,9 +316,12 @@ export async function buildApiGateway(opts = {}) {
   const app = Fastify({
     logger: opts.logger ?? false,
     bodyLimit: 110 * 1024 * 1024,
-    // Confia apenas no último hop (Traefik em host mode), impedindo forjamento de
-    // X-Forwarded-For para driblar o rate limit por IP.
-    trustProxy: opts.trustProxy ?? (Number(process.env.NEXUS_TRUST_PROXY_HOPS) || 1),
+    // Confia apenas nos proxies reversos nas redes privadas do Docker/loopback
+    // (ex.: Traefik em nexus-proxy 10.0.3.0/24), obtendo o IP real do cliente e
+    // ignorando qualquer X-Forwarded-For forjado antes do primeiro IP público.
+    trustProxy:
+      opts.trustProxy ??
+      (process.env.NEXUS_TRUST_PROXY || '10.0.0.0/8,172.16.0.0/12,127.0.0.1/8,::1/128'),
     keepAliveTimeout: 65_000,
     forceCloseConnections: 'idle',
   });
