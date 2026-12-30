@@ -2,9 +2,13 @@
 // -----------------------------------------------------------------------------
 // Gera o distribuivel do agente Windows em public/downloads:
 //   NexusAgent.exe            compilado de src/agent/windows/NexusAgent.cs
-//   NexusAgent.zip            NexusAgent.exe + coletor NexusAgent.ps1 (sem token) + LEIA-ME
-//   NexusAgent.manifest.json  versao + SHA-256 do exe e do coletor (o agente 3.6+
-//                             so aplica atualizacao remota com o hash conferido)
+//   NexusAgent.zip            NexusAgent.exe + NexusVaultSync.exe (pasta do Nexus Vault no
+//                             Explorer) + coletor NexusAgent.ps1 (sem token) + LEIA-ME
+//   NexusAgent.manifest.json  versao + SHA-256 de cada um (o agente 3.6+ so aplica
+//                             atualizacao remota com o hash conferido)
+// O SHA-256 do NexusVaultSync.exe vai gravado DENTRO do NexusAgent.exe: o agente so
+// roda exatamente aquele arquivo. Por isso ele e compilado e assinado primeiro. O hash
+// tambem vai para src/agent/windows/vault-sync.json (instalador .ps1 do painel).
 // O projeto e a chave de API do Firebase vem do .env (VITE_FIREBASE_*); a chave
 // de API web e publica (ja vai no bundle do site). O token da empresa nunca
 // entra no pacote: ele vem no config.json baixado pelo admin no painel.
@@ -18,7 +22,9 @@
 // Opcionais: NEXUS_SIGNTOOL (caminho do signtool.exe), NEXUS_SIGN_TIMESTAMP_URL,
 //   NEXUS_REQUIRE_SIGNING=1 (falha o build se nao houver assinatura).
 //
-//   npm run build:agent        (Windows: usa o csc.exe do .NET Framework 4.x)
+//   npm run build:agent        (Windows: csc.exe do .NET Framework 4.x para o agente e
+//                              SDK do .NET 8+ para o NexusVaultSync; NEXUS_DOTNET aponta
+//                              outro dotnet.exe. Nada e baixado durante a compilacao)
 // -----------------------------------------------------------------------------
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -67,6 +73,16 @@ const csc = [
 ].find(existsSync);
 if (!csc) throw new Error('csc.exe do .NET Framework 4.x nao encontrado (o build do agente roda no Windows).');
 
+const dotnet = [
+  env.NEXUS_DOTNET,
+  join(process.env.LOCALAPPDATA || '', 'Microsoft', 'dotnet', 'dotnet.exe'),
+  join(process.env.ProgramFiles || 'C:\\Program Files', 'dotnet', 'dotnet.exe'),
+].find((file) => file && existsSync(file) && /^([89]|\d{2})\./m.test(execFileSync(file, ['--list-sdks'], { encoding: 'utf8' })));
+if (!dotnet) throw new Error('SDK do .NET 8 ou mais novo nao encontrado (compila o NexusVaultSync.exe): instale por https://dot.net ou defina NEXUS_DOTNET.');
+
+const vaultSyncProject = join(root, 'src/agent/windows/NexusVaultSync/NexusVaultSync/NexusVaultSync.csproj');
+const vaultSyncVersion = readFileSync(vaultSyncProject, 'utf8').match(/<Version>([^<]+)<\/Version>/)?.[1];
+
 // --- Assinatura Authenticode ---------------------------------------------------
 const findSigntool = () => {
   if (env.NEXUS_SIGNTOOL && existsSync(env.NEXUS_SIGNTOOL)) return env.NEXUS_SIGNTOOL;
@@ -105,11 +121,11 @@ if (!signing && env.NEXUS_REQUIRE_SIGNING === '1') {
   throw new Error('NEXUS_REQUIRE_SIGNING=1 mas nenhuma assinatura configurada (NEXUS_SIGN_PFX, NEXUS_SIGN_CERT_SHA1 ou NEXUS_SIGN_DLIB).');
 }
 
-const sign = (file) => {
+const sign = (file, description = 'Nexus ITAM Agent') => {
   if (!signing) return false;
   execFileSync(signtool, [
     'sign', '/fd', 'SHA256', '/tr', signing.timestamp, '/td', 'SHA256',
-    '/d', 'Nexus ITAM Agent', ...signing.args, file,
+    '/d', description, ...signing.args, file,
   ], { stdio: 'inherit' });
   execFileSync(signtool, ['verify', '/pa', file], { stdio: 'inherit' });
   return true;
@@ -117,8 +133,17 @@ const sign = (file) => {
 
 const work = mkdtempSync(join(tmpdir(), 'nexus-agent-'));
 try {
+  // RestoreSources numa pasta vazia: o projeto nao usa pacotes e nada vem da internet
+  execFileSync(dotnet, ['build', vaultSyncProject, '-c', 'Release', '-o', join(work, 'sync'), '--nologo', '-v', 'q', `-p:RestoreSources=${work}`],
+    { stdio: 'inherit', env: { ...process.env, DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_NOLOGO: '1' } });
+  const vaultSync = join(work, 'sync', 'NexusVaultSync.exe');
+  sign(vaultSync, 'Nexus Vault');
+  const vaultSyncBytes = readFileSync(vaultSync);
+
   const source = join(work, 'NexusAgent.cs');
-  writeFileSync(source, fill(readFileSync(join(root, 'src/agent/windows/NexusAgent.cs'), 'utf8'), { PROJECT_ID: projectId, API_KEY: apiKey, RELAY_BASE: relayBase }));
+  writeFileSync(source, fill(readFileSync(join(root, 'src/agent/windows/NexusAgent.cs'), 'utf8'), {
+    PROJECT_ID: projectId, API_KEY: apiKey, RELAY_BASE: relayBase, VAULT_ENGINE_SHA256: sha256(vaultSyncBytes),
+  }));
 
   mkdirSync(out, { recursive: true });
   const exe = join(out, 'NexusAgent.exe');
@@ -133,6 +158,7 @@ try {
   mkdirSync(sharedAssetsDir, { recursive: true });
   const exeBytes = readFileSync(exe);
   writeFileSync(join(sharedAssetsDir, 'NexusAgent.exe'), exeBytes);
+  writeFileSync(join(sharedAssetsDir, 'NexusVaultSync.exe'), vaultSyncBytes);
 
   const collector = fill(readFileSync(join(root, 'src/agent/windows/nexus-agent.ps1'), 'utf8'), {
     AGENT_VERSION: agentVersion,
@@ -148,22 +174,26 @@ try {
   writeFileSync(join(sharedAssetsDir, 'NexusAgent.ps1'), readFileSync(collectorPath));
   writeFileSync(join(work, 'LEIA-ME.txt'), crlf(`Nexus ITAM - Agente Windows ${agentVersion}
 
-1. Extraia esta pasta e coloque nela o config.json baixado no painel
+1. Extraia esta pasta inteira (o NexusVaultSync.exe fica ao lado do
+   NexusAgent.exe) e coloque nela o config.json baixado no painel
    (Agente ITAM > Instalar > "Baixar NexusAgent (.ZIP) + config.json").
-   (Para usar apenas a edicao sincronizada do Nexus Vault no Excel/PC,
-    basta extrair e abrir o NexusAgent.exe uma vez.)
+   (Para usar apenas o Nexus Vault no PC, basta extrair e abrir o
+    NexusAgent.exe uma vez.)
 2. Abra o NexusAgent.exe e clique em "Conectar este computador".
    O Windows pede permissao de administrador.
-3. Pronto: o servico "Nexus ITAM Agent" fica rodando, o protocolo nexusvault://
-   fica ativo para salvar planilhas Excel direto na VPS a cada Ctrl+S e o
-   icone aparece ao lado do relogio.
+3. Pronto: o servico "Nexus ITAM Agent" fica rodando e o icone aparece ao lado
+   do relogio.
+
+Nexus Vault no Explorer: no portal, em Nexus Vault, clique em "Conectar este
+computador". Os arquivos do cofre aparecem numa pasta comum do Windows, so
+ocupam espaco depois de abertos, e o que for salvo nela vai para o cofre.
 
 Seguranca: cada comando, acesso remoto e atualizacao fica registrado no
 Visualizador de Eventos (Logs do Windows > Aplicativo, origem "Nexus ITAM Agent").
 A TI pode travar recursos localmente por GPO em
 HKLM\\SOFTWARE\\Policies\\NexusITAM (DisableRemoteCommands, DisableRemoteShell,
 DisableRemoteAccess, RequireConsent, DisableAgentUpdate, DisableKeepAwake,
-DisableAccessControl).
+DisableAccessControl, DisableVaultSync).
 
 Para remover: NexusAgent.exe --uninstall (como administrador) ou o script
 "Desinstalar" do painel.
@@ -173,13 +203,17 @@ Para remover: NexusAgent.exe --uninstall (como administrador) ou o script
   rmSync(zip, { force: true });
   execFileSync('powershell.exe', [
     '-NoProfile', '-Command',
-    `Compress-Archive -Path '${exe}','${collectorPath}','${join(work, 'LEIA-ME.txt')}' -DestinationPath '${zip}' -CompressionLevel Optimal`,
+    `Compress-Archive -Path '${exe}','${vaultSync}','${collectorPath}','${join(work, 'LEIA-ME.txt')}' -DestinationPath '${zip}' -CompressionLevel Optimal`,
   ], { stdio: 'inherit' });
+
+  const vaultSyncInfo = { version: vaultSyncVersion, sha256: sha256(vaultSyncBytes), size: vaultSyncBytes.length };
+  writeFileSync(join(root, 'src/agent/windows/vault-sync.json'), `${JSON.stringify(vaultSyncInfo, null, 2)}\n`);
 
   const manifest = {
     version: agentVersion,
     sha256: sha256(exeBytes),
     ps1Sha256: sha256(readFileSync(collectorPath)),
+    vaultSync: vaultSyncInfo,
     signed: exeSigned,
     builtAt: new Date().toISOString(),
   };
@@ -187,6 +221,7 @@ Para remover: NexusAgent.exe --uninstall (como administrador) ou o script
   writeFileSync(join(sharedAssetsDir, 'NexusAgent.manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 
   console.log(`NexusAgent ${agentVersion} (${projectId}) -> ${zip}`);
+  console.log(`  NexusVaultSync ${vaultSyncVersion}: ${vaultSyncBytes.length} bytes, SHA-256 ${manifest.vaultSync.sha256}`);
   console.log(`  SHA-256 ${manifest.sha256} | assinatura: ${exeSigned ? `sim (${signing.mode})` : 'NAO - o Smart App Control/SmartScreen vai bloquear'}`);
 } finally {
   rmSync(work, { recursive: true, force: true });

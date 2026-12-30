@@ -3,10 +3,16 @@
 // Validação E2E — Pacote ZIP Pré-Configurado do Agente (Tenant + Patrimônio Ativo)
 // =============================================================================
 
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startAllMicroservices } from '../orchestrator.js';
 import { resetMemoryStoreWithSeed } from '../shared/db.js';
 import { signJwt } from '../shared/security.js';
+
+// Os binários e o manifesto saem juntos do "npm run build:agent"
+const manifest = JSON.parse(fs.readFileSync(new URL('../shared/assets/NexusAgent.manifest.json', import.meta.url), 'utf8'));
+const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
 function extractZipTextEntry(zipBuf, fileName) {
   // Parser simples de entradas PKZIP store (method 0) geradas por buildZipArchive
@@ -80,7 +86,7 @@ describe('Pacote Pré-Configurado do Agente (/api/v1/agent/package)', () => {
     expect(okRes.status).toBe(200);
     const saved = await okRes.json();
     expect(saved.configured).toBe(true);
-    expect(saved.agentVersion).toBe('3.10.0');
+    expect(saved.agentVersion).toBe(manifest.version);
 
     const statusRes = await fetch(`${cluster.gatewayUrl}/api/v1/auth/agent-config/status`, {
       headers: { authorization: `Bearer ${colabToken}` },
@@ -105,7 +111,12 @@ describe('Pacote Pré-Configurado do Agente (/api/v1/agent/package)', () => {
 
     const exeBuf = extractZipTextEntry(zipBuf, 'NexusAgent.exe');
     expect(exeBuf).not.toBeNull();
-    expect(exeBuf.length).toBeGreaterThan(30_000);
+    expect(sha256(exeBuf)).toBe(manifest.sha256);
+
+    // O agente só roda o NexusVaultSync.exe cujo hash veio gravado nele
+    const vaultSyncBuf = extractZipTextEntry(zipBuf, 'NexusVaultSync.exe');
+    expect(sha256(vaultSyncBuf)).toBe(manifest.vaultSync.sha256);
+    expect(exeBuf.includes(Buffer.from(manifest.vaultSync.sha256, 'utf16le'))).toBe(true);
 
     const ps1Buf = extractZipTextEntry(zipBuf, 'NexusAgent.ps1');
     expect(ps1Buf).not.toBeNull();

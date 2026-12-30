@@ -508,12 +508,12 @@ service cloud.firestore {
     function remoteCommandTypes() {
       return ['powershell', 'kill_process', 'msgbox', 'lock_screen', 'restart', 'shutdown',
         'force_inventory', 'install_winget', 'uninstall_software', 'update_agent',
-        'wake_lan', 'wake_display'];
+        'wake_lan', 'wake_display', 'optimize_device'];
     }
 
     // Executam codigo arbitrario como SYSTEM: so owner/admin enviam.
     function highRiskCommandTypes() {
-      return ['powershell', 'update_agent', 'install_winget', 'uninstall_software'];
+      return ['powershell', 'update_agent', 'install_winget', 'uninstall_software', 'optimize_device'];
     }
 
     // Politica de execucao lida pelas maquinas: acesso remoto (desligado,
@@ -550,7 +550,7 @@ service cloud.firestore {
         request.resource.data.get('keepAwakeOnAc', false) is bool &&
         validAccessRestrictions(request.resource.data) &&
         request.resource.data.get('allowedCommands', []) is list &&
-        request.resource.data.get('allowedCommands', []).size() <= 12 &&
+        request.resource.data.get('allowedCommands', []).size() <= 13 &&
         request.resource.data.get('allowedCommands', []).hasOnly(remoteCommandTypes()) &&
         request.resource.data.heartbeatSeconds is int &&
         request.resource.data.heartbeatSeconds >= 30 &&
@@ -566,7 +566,7 @@ service cloud.firestore {
       allow create: if canManage(request.resource.data.tenantId) &&
         request.resource.data.keys().hasOnly(['tenantId', 'deviceKey', 'hostname', 'action', 'detail', 'mode', 'byUid', 'byName', 'at']) &&
         validDeviceKey(request.resource.data.deviceKey) &&
-        request.resource.data.action in ['remote_request', 'remote_end', 'command', 'revoke', 'update_agent'] &&
+        request.resource.data.action in ['remote_request', 'remote_end', 'command', 'revoke', 'update_agent', 'vault_auth'] &&
         request.resource.data.byUid == request.auth.uid &&
         request.resource.data.at == request.time &&
         request.resource.data.get('detail', '') is string &&
@@ -654,8 +654,22 @@ service cloud.firestore {
           'tenantId', 'deviceKey', 'accessId', 'hostname', 'serialNumber', 'deviceId', 'internalId',
           'assetId', 'ipAddress', 'macAddress', 'osCaption', 'loggedUser', 'agentVersion', 'status',
           'lastSeenAt', 'updatedAt', 'heartbeatSeconds', 'capabilities', 'metrics', 'topProcesses',
-          'remoteState', 'screenFrame', 'lastCommandResult', 'supportRequest', 'consoleWakeAt'
+          'remoteState', 'screenFrame', 'lastCommandResult', 'supportRequest', 'consoleWakeAt',
+          'vaultAccess'
         ];
+      }
+
+      function validVaultAccess(v) {
+        return v is map &&
+          v.keys().hasOnly(['enabled', 'updatedAt', 'updatedBy', 'updatedByUid']) &&
+          v.enabled is bool &&
+          v.updatedByUid == request.auth.uid &&
+          v.get('updatedBy', '') is string &&
+          v.get('updatedBy', '').size() <= 200;
+      }
+
+      function vaultAccessChanged() {
+        return request.resource.data.get('vaultAccess', null) != resource.data.get('vaultAccess', null);
       }
 
       function agentDeviceWrite() {
@@ -667,12 +681,17 @@ service cloud.firestore {
       }
 
       allow read: if canManage(resource.data.tenantId);
-      allow create: if agentDeviceWrite();
+      allow create: if agentDeviceWrite() && !('vaultAccess' in request.resource.data);
       allow update: if (
           canManage(resource.data.tenantId) &&
           request.resource.data.tenantId == resource.data.tenantId &&
-          request.resource.data.deviceKey == resource.data.deviceKey
-        ) || (agentDeviceWrite() && resource.data.tenantId == request.resource.data.tenantId);
+          request.resource.data.deviceKey == resource.data.deviceKey &&
+          (!vaultAccessChanged() || (isTenantAdmin(resource.data.tenantId) && validVaultAccess(request.resource.data.vaultAccess)))
+        ) || (
+          agentDeviceWrite() &&
+          resource.data.tenantId == request.resource.data.tenantId &&
+          !vaultAccessChanged()
+        );
       allow delete: if canManage(resource.data.tenantId);
     }
 

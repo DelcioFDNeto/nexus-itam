@@ -191,6 +191,25 @@ describe('F-38: Sync Fase 0 — mudanças e concorrência', () => {
     expect((await changes(ownerToken, latest.data.cursor)).status).toBe(200);
   });
 
+  it('cursor à frente do servidor (backup restaurado) pede o retrato e avisa que voltou no tempo', async () => {
+    const latest = await changes(ownerToken, 'latest');
+    const ahead = await changes(ownerToken, String(Number(latest.data.cursor) + 50));
+    expect(ahead.status).toBe(410);
+    expect(ahead.data).toMatchObject({ error: 'CURSOR_EXPIRED', resync: true, rolledBack: true });
+  });
+
+  it('diz se a pessoa pode excluir cada item, inclusive o que ela mesma criou', async () => {
+    const mine = await upload(collabToken, finId, 'meu-relatorio.txt', 'meu');
+    expect(mine.status).toBe(201);
+    const theirs = await upload(ownerToken, finId, 'do-gestor.txt', 'dele');
+    expect(theirs.status).toBe(201);
+    const items = (await changes(collabToken)).data.items;
+    const find = (name) => items.find((i) => i.name === name);
+    expect(find('meu-relatorio.txt').canDelete).toBe(true);
+    expect(find('do-gestor.txt').canDelete).toBe(false);
+    expect((await changes(ownerToken)).data.items.every((i) => i.canDelete === true)).toBe(true);
+  });
+
   it('If-Match: upload, renomear e excluir recusam com 412 quando o item mudou', async () => {
     const first = await upload(ownerToken, corpPublicId, 'concorrente.txt', 'A');
     const node = first.data.node || first.data;

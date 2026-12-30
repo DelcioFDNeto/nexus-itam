@@ -40,6 +40,7 @@ const COMMAND_LABELS = {
   install_winget: 'Instalar programa (winget)',
   uninstall_software: 'Desinstalar programa (winget)',
   update_agent: 'Atualizar o agente remotamente',
+  optimize_device: 'Otimização & Auditoria Blue Team (Suite V6)',
 };
 
 // Intervalo do sinal de vida = tempo maximo para a maquina atender o console.

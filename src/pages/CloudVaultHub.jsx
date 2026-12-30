@@ -15,6 +15,7 @@ import {
   HardDrive,
   History,
   KeyRound,
+  Laptop,
   Link2,
   Lock,
   Plus,
@@ -49,6 +50,7 @@ import VpsOnboardingTutorial from '../components/cloud/VpsOnboardingTutorial';
 import WindowsFileExplorer from '../components/cloud/WindowsFileExplorer';
 import FolderPermissionsPanel from '../components/cloud/FolderPermissionsPanel';
 import { DesktopSyncGuideModal, DesktopSyncStatusModal } from '../components/cloud/DesktopSyncModal';
+import VaultComputersPanel from '../components/cloud/VaultComputersPanel';
 
 function triggerBrowserDownload(blob, fileName) {
   if (!blob || typeof window === 'undefined' || typeof URL?.createObjectURL !== 'function') return;
@@ -1548,11 +1550,12 @@ const CloudVaultHub = () => {
 
       {quotaAlertBanner}
 
-      {/* 4 Navigation Tabs */}
+      {/* Navigation Tabs */}
       <div aria-label="Abas do Cloud Vault" className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-zinc-800 pb-3">
         {[
           { id: 'connection', label: 'Conexão & Telemetria VPS', icon: Server },
           { id: 'explorer', label: 'Explorer VFS (Pastas & Arquivos)', icon: Folder },
+          { id: 'computers', label: 'Computadores', icon: Laptop },
           { id: 'acl', label: 'Permissões (ACL) & Auditoria', icon: ShieldCheck },
           { id: 'sheets', label: 'Nexus Sheets Live', icon: FileSpreadsheet },
         ].map((tab) => {
@@ -2128,6 +2131,16 @@ const CloudVaultHub = () => {
           onEditOnDesktop={handleEditOnDesktop}
           onOpenDesktopGuide={() => setShowDesktopGuide(true)}
           uploadingCount={uploadingCount}
+        />
+      )}
+
+      {/* COMPUTADORES COM A PASTA DO NEXUS VAULT NO EXPLORER */}
+      {activeTab === 'computers' && (
+        <VaultComputersPanel
+          canManageAll={canManageAcl}
+          canAuthorizeNotebooks={can(currentUser, 'agent:manage')}
+          tenantId={currentUser?.tenantId || ''}
+          currentUser={currentUser}
         />
       )}
 

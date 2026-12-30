@@ -1,89 +1,124 @@
-# NexusVaultSync — cliente de sincronização do Nexus Vault para Windows
+# NexusVaultSync: a pasta do Nexus Vault no Windows
 
-Pasta do cofre no Explorer com **arquivos sob demanda**, no modelo do OneDrive:
-os itens aparecem na hora como placeholders, o conteúdo só é baixado quando
-alguém abre o arquivo, e o que é criado, editado, renomeado ou excluído na
-pasta vai para o servidor. Usa a Cloud Files API do Windows (10 1809+).
+O motor que deixa o cofre dentro do Explorer com **arquivos sob demanda**, no
+modelo do OneDrive: tudo aparece na hora, o conteúdo só é baixado quando alguém
+abre, e o que é criado, editado, renomeado ou excluído na pasta vai para a nuvem.
+Usa a Cloud Files API do Windows (10 1809 ou mais novo).
 
-O contrato com o servidor está em
+No dia a dia quem liga e desliga este programa é o **Nexus Agent** (ícone na
+bandeja). O contrato com o servidor está em
 [`services/service-storage/SYNC_PROTOCOL.md`](../../../../services/service-storage/SYNC_PROTOCOL.md).
 
 ## Projetos
 
 | Projeto | O que é |
 | --- | --- |
-| `NexusVaultSync.Core` | Motor sem dependência de Windows: cliente HTTP (`VaultApiClient`), estado local (`SyncStateStore`), planejador do delta (`DeltaPlanner`) e `SyncEngine`. Testado com fakes. |
-| `NexusVaultSync` | Executável Windows: placeholders e callbacks da Cloud Files (`CloudFiles/`), registro no Explorer, serviço de sincronização (WebSocket, observador de arquivos, fixar/liberar espaço) e a linha de comando. |
-| `NexusVaultSync.Tests` | Testes xUnit do motor (`FakeVaultApi` + `FakeLocalFs`). |
-| `e2e/run-e2e.mjs` | Teste ponta a ponta no Windows real, contra a malha local. |
+| `NexusVaultSync.Core` | Motor sem dependência de Windows (`net8.0` e `net472`): cliente HTTP, estado local, planejador do delta e `SyncEngine`. É a base para outras plataformas: falta só um `ILocalFileSystem`. |
+| `NexusVaultSync` | Executável do Windows: placeholders e callbacks da Cloud Files (`CloudFiles/`), serviço (`App/`) e linha de comando. |
+| `NexusVaultSync.Tests` | Testes xUnit do motor, com servidor e disco simulados. |
+| `e2e/` | Cenários no Windows real contra a malha local. `AgentDriver.cs` abre o Nexus Agent sem janela para o grupo `agente`. |
+
+**Sem instalar nada:** o executável usa o .NET Framework 4.8 que já vem no
+Windows e não leva nenhuma DLL junto (cerca de 345 KB). Por isso o app compila os
+fontes do Core dentro dele e as chamadas nativas são escritas à mão (`Native.cs`).
 
 ## Build e testes
 
-Requer o **.NET 8 SDK** (o build usa CsWin32 para gerar as chamadas nativas).
+Requer o .NET 8 SDK para compilar.
 
 ```powershell
 dotnet build src/agent/windows/NexusVaultSync/NexusVaultSync.sln
 dotnet test  src/agent/windows/NexusVaultSync/NexusVaultSync.Tests
-# Ponta a ponta (registra uma raiz TEMPORÁRIA em %TEMP% e remove tudo no fim):
+
+# Windows real: pastas temporárias em %TEMP%, nada fica registrado no fim (cerca de 1 min)
 node src/agent/windows/NexusVaultSync/e2e/run-e2e.mjs
+node src/agent/windows/NexusVaultSync/e2e/run-e2e.mjs --office   # inclui Word e Excel de verdade
+node src/agent/windows/NexusVaultSync/e2e/run-e2e.mjs vida       # um grupo só
 ```
 
-O E2E sobe gateway + serviços com banco em memória e um nó de armazenamento
-simulado no próprio processo Node. Por isso ele só mexe na pasta sincronizada
-com `fs.promises` ou com processos filhos: uma chamada síncrona (`readFileSync`,
-`unlinkSync`…) trava o event loop enquanto o Windows espera o cliente, e o
-cliente espera o servidor que está nesse event loop.
-
-## Uso
+Grupos: `basico`, `vida`, `programas`, `conta`, `agente` e `office`. Rodam três ao
+mesmo tempo; com pouca memória livre, use `--jobs 2`. Sem outra indicação testam o
+build Debug. Para testar o executável que vai no pacote:
 
 ```powershell
-# 1. Gere o token do computador (portal → POST /api/v1/auth/sync-devices) e conecte:
+$env:NVS_EXE = "$PWD\services\shared\assets\NexusVaultSync.exe"
+node src/agent/windows/NexusVaultSync/e2e/run-e2e.mjs --office
+```
+
+O grupo `agente` compila o `NexusAgent.cs` com outra pasta de dados e outro menu do
+Explorer: o agente instalado no computador não é tocado.
+
+Os serviços rodam no mesmo processo Node dos cenários. Abra arquivos da pasta só
+com `fs.promises` ou em processo filho: uma leitura síncrona trava o servidor que
+o próprio Windows está esperando responder.
+
+## Com o Nexus Agent
+
+- **Conectar**: o portal ou o console gera um código e abre
+  `nexusvault://connect?api=…&code=…`. O agente mostra a conta e a pasta, espera a
+  confirmação, troca o código pelo token deste computador e abre a pasta.
+- **Supervisão**: a bandeja roda `run --events` na sessão do usuário, liga de novo
+  se o motor cair e mostra situação, atividade recente e pausa.
+- **Menu do Explorer** (só dentro da pasta): Ver no portal, Copiar link e Histórico
+  de versões. O agente descobre o item com `info --path`.
+- **Versão**: `npm run build:agent` compila o motor em Release, grava o SHA-256 dele
+  dentro do agente e em `vault-sync.json` e põe os dois no pacote. **Mudou algo aqui,
+  rode esse build de novo**: o agente recusa qualquer outro executável.
+- **Desinstalar o agente** transforma a pasta em arquivos comuns antes de sair.
+
+Proteções, política local e eventos: [`SEGURANCA.md`](../SEGURANCA.md).
+
+## Linha de comando
+
+```powershell
+# Token do computador: POST /api/v1/auth/sync-devices (ou o botão "Conectar" do portal, pelo agente)
 $env:NEXUS_SYNC_REFRESH_TOKEN = 'nsd_...'
 NexusVaultSync connect --server https://cofre.exemplo.com.br --root "$env:USERPROFILE\Nexus Vault"
-
-# 2. Mantenha rodando (Ctrl+C ou a linha "stop" na entrada encerram):
-NexusVaultSync run
-
+NexusVaultSync run          # Ctrl+C encerra
 NexusVaultSync status
-NexusVaultSync disconnect              # o que já foi baixado vira arquivo comum
+NexusVaultSync info --path "C:\...\contrato.docx"   # a que item do cofre corresponde
+NexusVaultSync disconnect                            # o que já foi baixado vira arquivo comum
 NexusVaultSync disconnect --delete-local
 ```
 
-`--account <nome>` permite mais de uma conta; `--data-dir` troca a pasta de dados
-(padrão `%LOCALAPPDATA%\NexusVaultSync\accounts\<conta>`). O token fica gravado
-com DPAPI (só o mesmo usuário do Windows abre). `http://` só é aceito para
-`localhost`.
+`--account <nome>` permite mais de uma conta. Dados em
+`%LOCALAPPDATA%\NexusVaultSync\accounts\<conta>` (ou `--data-dir`), com o token
+cifrado por DPAPI. `http://` só é aceito para `localhost`.
+
+**Para quem supervisiona** (o Nexus Agent): `run --events` escreve uma linha JSON
+por evento (`state`, `notify`, `activity`, `wiped`) e aceita ordens pela entrada:
+`sync`, `pause <min>`, `resume`, `recreate`, `status`, `stop`. Fechar a entrada
+encerra. Códigos de saída: 0 ok, 1 erro, 2 uso incorreto, 3 acesso encerrado,
+4 acesso encerrado e cópia local apagada.
 
 ## Comportamento
 
-- **Abrir** um placeholder: o Windows chama `FETCH_DATA` e o cliente baixa por
-  ticket de download, entregando em blocos de 4 MiB. Se o tamanho na nuvem
-  mudou, recusa e pede uma sincronização.
-- **Excluir/renomear/mover no Explorer**: o Windows espera o servidor confirmar
-  (`NOTIFY_DELETE`/`NOTIFY_RENAME`). Sem permissão ou com o item alterado na
-  nuvem, a operação é recusada. Mover para fora da pasta (Lixeira) = excluir.
-- **Arquivo novo/alterado**: sobe depois de 2 s sem gravações (upload retomável
-  em partes de 8 MiB, `If-Match` com o cTag). Se o arquivo muda durante o envio,
-  não é marcado como sincronizado e sobe de novo.
-- **Conflito** (os dois lados mudaram, ou nome já usado na nuvem): a versão local
-  é renomeada para `nome (conflito de PC aaaa-mm-dd hhmm).ext` e sobe como arquivo
-  novo; o original recebe a versão da nuvem. Nada local não enviado é apagado.
-- **Resposta perdida** (o servidor gravou, o cliente não soube): na leitura do
-  delta, item local com o mesmo conteúdo (tamanho + SHA-256) é vinculado em vez
-  de duplicado.
-- **Sempre manter neste dispositivo / Liberar espaço**: baixa ou descarta o
-  conteúdo local (só o que já está na nuvem).
-- **Tempo real**: WebSocket `storage.changes`, mais uma passada a cada 5 min e
-  outra após qualquer mudança local (3 s de espera).
+- **Abrir** baixa a versão exata que o arquivo descreve e confere o SHA-256 antes
+  de entregar o fim. Se alguém salvar outra versão nesse instante, quem abriu
+  recebe a anterior inteira, nunca uma mistura.
+- **Excluir, renomear e mover** respondem na hora, mesmo sem internet. A mudança
+  fica numa fila gravada em disco e sobe depois. Exclusões esperam 3 s, porque
+  muitos programas apagam e regravam ao salvar.
+- **Salvar no Word, Excel, AutoCAD** mantém o mesmo item: histórico e links
+  continuam valendo.
+- **Conflito** (os dois lados mudaram): a versão da nuvem fica no nome original e a
+  local vira `nome (conflito de PC aaaa-mm-dd hhmm).ext`. Nada é sobrescrito.
+- **Sumiço em massa** com o programa parado não vira exclusão em massa: os itens
+  voltam da nuvem e a pessoa é avisada.
+- **Pasta apagada, movida ou em disco desconectado**: a sincronização espera a
+  pessoa decidir. Nada é excluído da nuvem.
+- **Pausa sozinho** em rede limitada e com economia de bateria. "Sincronizar
+  agora" passa por cima até a situação mudar.
+- **Sempre manter neste dispositivo / Liberar espaço** funcionam pelo menu do
+  Explorer; o Sensor de Armazenamento do Windows também pode liberar espaço.
+- **Acesso encerrado no painel**: para em segundos. Com a opção de apagar, a pasta
+  sai do computador (inclusive o que ainda não subiu) e o painel recebe a
+  confirmação.
+- **O painel recebe** situação, versão e quantidades. Nomes de arquivos nunca.
 
-## Limitações conhecidas
+## Limites conhecidos
 
-- Ainda é um executável de console: falta empacotamento (MSIX ou instalador),
-  início automático com o Windows, ícone na bandeja e notificações do sistema
-  (os avisos de conflito/permissão vão para o log `sync.log`).
-- Cada passada percorre a pasta inteira para achar mudanças locais; para árvores
-  muito grandes, trocar por leitura do diário USN.
-- Ícones de estado no Explorer são os padrões do Windows; não há menu de contexto
-  próprio ("Ver no portal", "Compartilhar").
-- Testado no Windows 11 (build 26300). Windows 10 1809+ é suportado pela API, mas
-  não foi testado.
+- Links simbólicos e junções dentro da pasta são ignorados.
+- Arquivos temporários (`~$…`, `.tmp`, `Thumbs.db`) não sobem.
+- Um download recomeça do início se a conexão cair no meio (envios continuam de
+  onde pararam).

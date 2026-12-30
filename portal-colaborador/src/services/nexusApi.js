@@ -272,6 +272,12 @@ export const portalApi = {
     return request(`/api/v1/agent/package${qs ? `?${qs}` : ''}`);
   },
 
+  // Computadores com a pasta do Nexus Vault no Explorer
+  listSyncDevices: () => request('/api/v1/auth/sync-devices'),
+  createSyncPairing: () => request('/api/v1/auth/sync-devices/pairing', { method: 'POST', body: {} }),
+  disconnectSyncDevice: (deviceId, { wipe = false } = {}) =>
+    request(`/api/v1/auth/sync-devices/${encodeURIComponent(deviceId)}${wipe ? '?wipe=1' : ''}`, { method: 'DELETE' }),
+
   // API 2 (REST) — Chamados de Suporte
   listMyTickets: () => request('/api/v1/tickets'),
   getTicketDetail: (id) => request(`/api/v1/tickets/${id}`),
@@ -347,13 +353,21 @@ export const portalApi = {
   listMyStorageTrash: () => request('/api/v1/storage/my-trash'),
   restoreMyStorageTrash: (nodeId) =>
     request(`/api/v1/storage/my-trash/${encodeURIComponent(nodeId)}/restore`, { method: 'POST', body: {} }),
-  // Download nativo (arquivo ou pasta em ZIP) com ticket de uso único
-  prepareStorageDownload: ({ nodeIds = [], archiveName, forceZip = false } = {}) =>
+  listStorageVersions: (nodeId) =>
+    request(`/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/versions`),
+  restoreStorageVersion: (nodeId, version) =>
+    request(`/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/versions/${Number(version)}/restore`, {
+      method: 'POST',
+      body: {},
+    }),
+  // Download nativo (arquivo, uma versão dele ou pasta em ZIP) com ticket de uso único
+  prepareStorageDownload: ({ nodeIds = [], archiveName, forceZip = false, version } = {}) =>
     request('/api/v1/storage/downloads', {
       method: 'POST',
       body: {
         nodeIds,
         ...(archiveName ? { archiveName } : {}),
+        ...(version ? { version } : {}),
         forceZip: Boolean(forceZip),
         tzOffsetMinutes: new Date().getTimezoneOffset(),
       },

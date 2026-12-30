@@ -30,13 +30,16 @@ const {
   assignLiveDevicesToAssets,
   buildAgentSelfUpdateScript,
   isCommandAllowed,
+  isDeviceVaultAuthorized,
   newRemoteSessionId,
+  setDeviceVaultAccess,
   clearRemoteInputEvents,
   computeSubnetPrefix24,
   detectDuplicateAgentAssets,
   detectDuplicateLiveDevices,
   dispatchAgentUpdate,
   dispatchBatchAgentUpdate,
+  dispatchDeviceOptimization,
   dispatchWakeDevice,
   extractDeviceBroadcasts,
   extractDeviceMacs,
@@ -481,5 +484,66 @@ describe('rmmService', () => {
       })
     );
     expect(batch.delete).toHaveBeenCalledWith({ path: 'assets/asset-dup-cpu', id: 'asset-dup-cpu' });
+  });
+
+  it('dispatchDeviceOptimization valida opções, marca risco alto e audita no mesmo batch', async () => {
+    expect(HIGH_RISK_COMMANDS).toContain('optimize_device');
+    expect(ALL_REMOTE_COMMANDS).toContain('optimize_device');
+
+    await expect(
+      dispatchDeviceOptimization({ tenantId: 'acme', deviceKey: 'k1', hostname: 'PC-01', options: {}, user }),
+    ).rejects.toThrow(/Selecione ao menos um procedimento/);
+
+    const sent = await dispatchDeviceOptimization({
+      tenantId: 'acme',
+      deviceKey: 'k1',
+      hostname: 'PC-01',
+      options: { basico: true, statusAV: true, miners: true, scanBig: true, scanPath: 'C:\\Users', minMB: 250, topN: 10 },
+      user,
+    });
+    const all = writes();
+    expect(sent.type).toBe('optimize_device');
+    expect(all[`agentAudit/${sent.id}`].detail).toContain('optimize_device (4 módulos)');
+    const parsedCmd = JSON.parse(sent.command);
+    expect(parsedCmd.modules).toEqual({ basico: true, statusAV: true, miners: true, scanBig: true });
+    expect(parsedCmd.minMB).toBe(250);
+    expect(parsedCmd.topN).toBe(10);
+  });
+
+  it('setDeviceVaultAccess autoriza/revoga por notebook com auditoria atomica e padrao negado', async () => {
+    expect(isDeviceVaultAuthorized(null)).toBe(false);
+    expect(isDeviceVaultAuthorized({})).toBe(false);
+    expect(isDeviceVaultAuthorized({ vaultAccess: { enabled: false } })).toBe(false);
+    expect(isDeviceVaultAuthorized({ vaultAccess: { enabled: true } })).toBe(true);
+
+    const res = await setDeviceVaultAccess({
+      tenantId: 'acme',
+      deviceKey: 'k1',
+      hostname: 'SHL-BEL-NTB-005',
+      enabled: true,
+      user,
+    });
+    expect(res.enabled).toBe(true);
+    expect(batch.commit).toHaveBeenCalledTimes(1);
+    expect(batch.update).toHaveBeenCalledWith(
+      { path: 'agentDevices/acme_k1', id: 'acme_k1' },
+      expect.objectContaining({
+        vaultAccess: {
+          enabled: true,
+          updatedAt: '__now__',
+          updatedBy: 'Gestora TI',
+          updatedByUid: 'u-gestor',
+        },
+        consoleWakeAt: '__now__',
+      }),
+    );
+    const all = writes();
+    expect(all[`agentAudit/${res.auditId}`]).toMatchObject({
+      tenantId: 'acme',
+      deviceKey: 'k1',
+      action: 'vault_auth',
+      byUid: 'u-gestor',
+    });
+    expect(all[`agentAudit/${res.auditId}`].detail).toContain('AUTORIZADO');
   });
 });

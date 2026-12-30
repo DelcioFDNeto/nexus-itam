@@ -1,7 +1,12 @@
 {
-  "version": "3.11.0",
-  "sha256": "60723eb3dcb945b7a12d31a47b7b829e446c09a0ff4fd5b58796071551ad648d",
-  "ps1Sha256": "302e5510a3342a1013c15e0cd50a77171ae727a2dd2d5179012a45e1440add4a",
+  "version": "3.12.0",
+  "sha256": "28c5133f948e3b514122112c354aef16468b9bef1fc4124502b95771d40a2bc4",
+  "ps1Sha256": "25688ae9857c128c44bc1d61e5212d34ebfff5140fab961b11673208827e8e3f",
+  "vaultSync": {
+    "version": "2.0.0",
+    "sha256": "f62d6558aa819cfce6cf042ba91614cf3e6375f8dcd6a51b71562fc62193069c",
+    "size": 345088
+  },
   "signed": false,
-  "builtAt": "2026-12-22T19:36:13.215Z"
+  "builtAt": "2026-12-30T12:48:12.220Z"
 }

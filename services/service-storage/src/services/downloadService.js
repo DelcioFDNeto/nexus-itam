@@ -267,6 +267,40 @@ export function summarizeManifest(manifest) {
     folderCount: manifest.folderCount,
     totalBytes: manifest.totalBytes,
     omittedCount: manifest.omitted.length,
+    ...(manifest.version ? { version: manifest.version, sha256: manifest.sha256 } : {}),
+  };
+}
+
+/**
+ * Conteúdo exato de uma versão do arquivo. As cópias em /.nexus_versions nunca
+ * mudam: quem baixa por versão não recebe metade de uma e metade de outra se
+ * alguém salvar durante o download.
+ */
+export async function pinManifestVersion(manifest, rawVersion, getVersion) {
+  if (rawVersion === undefined || rawVersion === null) return manifest;
+  const version = Number(rawVersion);
+  if (!Number.isInteger(version) || version < 1) {
+    throw httpError(400, 'INVALID_VERSION', 'Informe o número da versão.');
+  }
+  if (manifest.mode !== 'file') {
+    throw httpError(400, 'VERSION_NEEDS_SINGLE_FILE', 'Só dá para escolher a versão ao baixar um arquivo de cada vez.');
+  }
+  const node = manifest.fileNode;
+  const isCurrent = version === Number(node.current_version ?? 1);
+  const stored = await getVersion(node.id, version);
+  if (!stored && !isCurrent) {
+    throw httpError(404, 'VERSION_NOT_FOUND', 'Esta versão não está mais guardada no cofre.');
+  }
+  const dot = node.name.lastIndexOf('.');
+  const [base, ext] = dot > 0 ? [node.name.slice(0, dot), node.name.slice(dot)] : [node.name, ''];
+  return {
+    ...manifest,
+    version,
+    sha256: stored?.sha256_hash || (isCurrent ? node.sha256_hash : null) || null,
+    totalBytes: stored ? nodeSize(stored) : manifest.totalBytes,
+    archiveName: isCurrent ? node.name : `${base} (versão ${version})${ext}`,
+    // Se a cópia da versão atual sumiu do disco, o arquivo principal tem o mesmo conteúdo
+    contentKeys: [stored?.storage_key, isCurrent ? node.storage_key || node.virtual_path : null].filter(Boolean),
   };
 }
 

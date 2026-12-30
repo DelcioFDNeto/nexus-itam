@@ -17,32 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { AGENT_VERSION } from '../../utils/agentInventory';
-import { microservicesApi } from '../../services/microservicesClient';
-
-const AGENT_DOWNLOAD_URL = '/downloads/NexusAgent.zip';
-
-async function downloadConfiguredAgentPackage() {
-  try {
-    const res = await microservicesApi.downloadAgentPackage();
-    if (res?.blob) {
-      const url = URL.createObjectURL(res.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `NexusAgent-Configurado-v${AGENT_VERSION}.zip`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      return;
-    }
-  } catch {
-    /* fallback para pacote estático */
-  }
-  const a = document.createElement('a');
-  a.href = AGENT_DOWNLOAD_URL;
-  a.download = 'NexusAgent.zip';
-  a.click();
-}
+import { downloadConfiguredAgentPackage } from '../../utils/agentPackage';
 
 function formatFriendlyTime(iso) {
   if (!iso) return '—';
@@ -276,7 +251,7 @@ export function DesktopSyncGuideModal({ open, onClose }) {
         <div className="p-5 overflow-y-auto space-y-4 text-xs">
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-emerald-900 dark:text-emerald-100 leading-relaxed">
             Em vez de usar um editor web limitado, basta clicar em <strong>&quot;Editar no PC&quot;</strong> em qualquer arquivo:
-            o <strong>Agente Nexus ITAM (v3.4+)</strong> abre direto no <strong>Microsoft Excel / Word / app padrão</strong>{' '}
+            o <strong>Agente Nexus ITAM</strong> abre direto no <strong>Microsoft Excel / Word / app padrão</strong>{' '}
             do Windows, trava o arquivo contra conflitos e envia automaticamente cada <strong>Ctrl+S</strong> como uma nova versão na VPS.
           </div>
 
@@ -285,7 +260,7 @@ export function DesktopSyncGuideModal({ open, onClose }) {
               <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-brand text-brand-fg font-black text-[11px]">
                 1
               </span>
-              <h5 className="font-bold text-slate-900 dark:text-white">Ativar ou atualizar o Agente v3.4+</h5>
+              <h5 className="font-bold text-slate-900 dark:text-white">Ativar ou atualizar o Agente</h5>
               <p className="text-[11px] text-slate-600 dark:text-zinc-400 leading-relaxed">
                 Em máquinas já cadastradas, basta ir em <strong>Agente ITAM → Instalar &amp; Atualizar</strong> e clicar em{' '}
                 <strong>Atualizar Frota (OTA)</strong>. Em PCs novos ou home office, extraia o <strong>NexusAgent.zip</strong> e abra o{' '}

@@ -336,7 +336,7 @@ describe('licencas e frota', () => {
   });
 
   it('compara versoes do agente e detecta desatualizados para atualizacao OTA', () => {
-    expect(AGENT_VERSION).toBe('3.11.0');
+    expect(AGENT_VERSION).toBe('3.12.0');
     expect(compareAgentVersion('3.1.0', '3.5.0')).toBe(-1);
     expect(compareAgentVersion('3.4.0', '3.5.0')).toBe(-1);
     expect(compareAgentVersion('3.5.0', '3.5.0')).toBe(0);
@@ -344,7 +344,7 @@ describe('licencas e frota', () => {
     expect(isAgentOutdated('3.1.0')).toBe(true);
     expect(isAgentOutdated('3.4.0')).toBe(true);
     expect(isAgentOutdated('3.10.0')).toBe(true);
-    expect(isAgentOutdated('3.11.0')).toBe(false);
+    expect(isAgentOutdated('3.12.0')).toBe(false);
     expect(isAgentOutdated('')).toBe(true);
   });
 });

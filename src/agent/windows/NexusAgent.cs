@@ -80,14 +80,14 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Nexus ITAM")]
 [assembly: AssemblyProduct("Nexus ITAM - NexusDesk & Vault Sync")]
 [assembly: AssemblyCopyright("Nexus ITAM")]
-[assembly: AssemblyVersion("3.11.0.0")]
-[assembly: AssemblyFileVersion("3.11.0.0")]
+[assembly: AssemblyVersion("3.12.0.0")]
+[assembly: AssemblyFileVersion("3.12.0.0")]
 
 namespace NexusITAM
 {
     internal static class AgentInfo
     {
-        public const string Version = "3.11.0";
+        public const string Version = "3.12.0";
         public const string DefaultRelayBase = "https://itam-api-164-152-195-199.sslip.io";
         public const string ServiceName = "NexusITAMAgent";
         public const string ServiceDisplayName = "Nexus ITAM Agent";
@@ -96,6 +96,7 @@ namespace NexusITAM
         public const string SyncEventName = @"Global\NexusITAMSyncNow";
         public const string VaultEventName = @"Local\NexusITAMVaultOpen";
         public const string VaultProtocol = "nexusvault";
+        public const string PortalUrl = "https://portal-itam-nexus.web.app";
         public const string ShortcutName = "Nexus ITAM - Suporte.lnk";
         public const string LegacyShortcutName = "Nexus ITAM - Suporte e Agente.lnk";
 
@@ -104,6 +105,8 @@ namespace NexusITAM
         public const string BuildProjectId = "__PROJECT_ID__";
         public const string BuildApiKey = "__API_KEY__";
         public const string BuildRelayBase = "__RELAY_BASE__";
+        // SHA-256 do NexusVaultSync.exe que acompanha ESTE agente (pasta do Nexus Vault).
+        public const string BuildVaultEngineSha256 = "__VAULT_ENGINE_SHA256__";
 
         public static string Filled(string value, string fallback)
         {
@@ -121,6 +124,12 @@ namespace NexusITAM
 
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern bool AllowSetForegroundWindow(int processId);
+
+        [DllImport("user32.dll")]
+        public static extern bool DestroyIcon(IntPtr icon);
 
         [DllImport("user32.dll")]
         public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extraInfo);
@@ -419,6 +428,10 @@ namespace NexusITAM
         public static string MachineScriptDir { get { return Path.Combine(MachineDir, "run"); } }
         public static string VaultInboxDir { get { return Path.Combine(UserDir, "vault-inbox"); } }
         public static string VaultSyncDir { get { return Path.Combine(UserDir, "VaultSync"); } }
+        public static string VaultEngineExe { get { return Path.Combine(MachineDir, "NexusVaultSync.exe"); } }
+        // Criado pela desinstalacao (so administradores gravam aqui): cada bandeja
+        // desconecta a pasta do Nexus Vault do seu usuario antes de o agente sair.
+        public static string UninstallFlag { get { return Path.Combine(MachineDir, "uninstalling"); } }
 
         // Estado de quem executa comandos: o servico grava na pasta da maquina
         // (so SYSTEM/Administradores alteram); a bandeja, no perfil do usuario.
@@ -485,7 +498,8 @@ namespace NexusITAM
     /// TI travou localmente continua travado. Valores DWORD (1 = ativo):
     ///  DisableRemoteCommands, DisableRemoteShell (PowerShell/winget),
     ///  DisableRemoteAccess, RequireConsent (bloqueia "sem supervisao"),
-    ///  DisableAgentUpdate. TrustedHosts (REG_MULTI_SZ): hosts extras da empresa.
+    ///  DisableAgentUpdate, DisableVaultSync (pasta do Nexus Vault no Explorer).
+    ///  TrustedHosts (REG_MULTI_SZ): hosts extras da empresa.
     /// </summary>
     internal static class LocalPolicy
     {
@@ -542,6 +556,7 @@ namespace NexusITAM
         public static bool DisableAgentUpdate { get { return Flag("DisableAgentUpdate"); } }
         public static bool DisableKeepAwake { get { return Flag("DisableKeepAwake"); } }
         public static bool DisableAccessControl { get { return Flag("DisableAccessControl"); } }
+        public static bool DisableVaultSync { get { return Flag("DisableVaultSync"); } }
 
         /// <summary>Resumo enviado no sinal de vida: o console mostra o que a maquina travou.</summary>
         public static Dictionary<string, object> Snapshot()
@@ -554,6 +569,7 @@ namespace NexusITAM
             s["disableAgentUpdate"] = DisableAgentUpdate;
             s["disableKeepAwake"] = DisableKeepAwake;
             s["disableAccessControl"] = DisableAccessControl;
+            s["disableVaultSync"] = DisableVaultSync;
             return s;
         }
     }
@@ -787,6 +803,9 @@ namespace NexusITAM
         public const int UpdateApplied = 1300;
         public const int UpdateRefused = 1301;
         public const int VaultRefused = 1400;
+        public const int VaultConnected = 1401;
+        public const int VaultDisconnected = 1402;
+        public const int VaultWiped = 1403;
         public const int AccessPolicyApplied = 1500;
         public const int AccessPolicyRemoved = 1501;
         public const int ProcessBlocked = 1502;
@@ -1218,6 +1237,7 @@ namespace NexusITAM
         public string remoteAccess = "consent";
         public bool keepAwakeOnAc;
         public bool accessControlActive;
+        public bool vaultAuthorized;
         public int blockedDomainsCount;
         public string powerSource = "unknown";
         public string ipAddress = "";
@@ -1238,6 +1258,7 @@ namespace NexusITAM
             c.remoteAccess = remoteAccess;
             c.keepAwakeOnAc = keepAwakeOnAc;
             c.accessControlActive = accessControlActive;
+            c.vaultAuthorized = vaultAuthorized;
             c.blockedDomainsCount = blockedDomainsCount;
             c.powerSource = powerSource;
             c.ipAddress = ipAddress;
@@ -4709,7 +4730,7 @@ namespace NexusITAM
         /// <summary>Executa codigo arbitrario como SYSTEM (bloqueavel por GPO: DisableRemoteShell).</summary>
         public static bool IsShell(string type)
         {
-            return type == "powershell" || type == "install_winget" || type == "uninstall_software";
+            return type == "powershell" || type == "install_winget" || type == "uninstall_software" || type == "optimize_device";
         }
 
         // winget nao esta no PATH do SYSTEM: resolve o executavel do App Installer.
@@ -4774,10 +4795,639 @@ namespace NexusITAM
                     return AgentUpdater.Stage(command, cfg, out exitCode);
                 case "wake_lan":
                     return WakeOnLan.Send(command, out exitCode);
+                case "optimize_device":
+                    return DeviceOptimizer.Execute(command, out exitCode);
                 default:
                     exitCode = 1;
                     return "Tipo de comando desconhecido: " + type;
             }
+        }
+    }
+
+    /// <summary>
+    /// Suite remota de Otimizacao, Higiene e Auditoria Blue Team (25 modulos - V6).
+    /// Passa as opcoes ao script via arquivo JSON numa pasta restrita (SYSTEM/Admins),
+    /// sem interpolacao de strings do usuario, iterando perfis reais em C:\Users\* e
+    /// hives carregados em HKU quando executado como servico SYSTEM.
+    /// </summary>
+    internal static class DeviceOptimizer
+    {
+        private static readonly string[] ValidModuleIds = new string[]
+        {
+            "restorePoint", "statusAV", "defender", "threatHist", "attackSurface",
+            "miners", "persist", "netstat", "rdp", "firewall", "telemetria",
+            "basico", "browsers", "store", "directx", "eventos", "profundo",
+            "fraco", "energia", "hardware", "componentClean", "scanBig",
+            "rede", "wuFix", "reparo"
+        };
+
+        private static readonly Regex SafeWindowsPath = new Regex(@"^[A-Za-z]:\\[^<>|""?*\r\n]*$");
+
+        public static string Execute(string commandJson, out int exitCode)
+        {
+            exitCode = 0;
+            Dictionary<string, object> req = Json.ParseObject((commandJson ?? "").Trim());
+            if (req == null)
+            {
+                exitCode = 2;
+                return "Parametros invalidos para optimize_device (JSON esperado).";
+            }
+
+            Dictionary<string, object> rawModules = Json.Map(req, "modules");
+            Dictionary<string, object> modules = new Dictionary<string, object>();
+            int selectedCount = 0;
+            foreach (string id in ValidModuleIds)
+            {
+                bool on = rawModules != null ? Json.Bool(rawModules, id, false) : Json.Bool(req, id, false);
+                if (on)
+                {
+                    modules[id] = true;
+                    selectedCount++;
+                }
+            }
+
+            if (selectedCount == 0)
+            {
+                exitCode = 2;
+                return "Nenhum modulo de otimizacao ou auditoria selecionado.";
+            }
+
+            bool closeBrowsers = Json.Bool(req, "closeBrowsers", false);
+            string scanType = string.Equals(Json.Str(req, "scanType"), "full", StringComparison.OrdinalIgnoreCase) ? "full" : "quick";
+            string scanPath = Json.Str(req, "scanPath").Trim().Replace('/', '\\');
+            if (string.IsNullOrEmpty(scanPath) || scanPath.Length > 200 || !SafeWindowsPath.IsMatch(scanPath))
+            {
+                scanPath = @"C:\";
+            }
+            long minMb = Math.Max(10L, Math.Min(100000L, Json.Long(req, "minMB", 500)));
+            long topN = Math.Max(1L, Math.Min(100L, Json.Long(req, "topN", 15)));
+
+            bool heavy = modules.ContainsKey("defender")
+                || modules.ContainsKey("reparo")
+                || modules.ContainsKey("componentClean")
+                || modules.ContainsKey("profundo")
+                || modules.ContainsKey("scanBig");
+            int timeoutMs = heavy ? 900000 : 300000;
+
+            Dictionary<string, object> safeConfig = new Dictionary<string, object>();
+            safeConfig["modules"] = modules;
+            safeConfig["closeBrowsers"] = closeBrowsers;
+            safeConfig["scanType"] = scanType;
+            safeConfig["scanPath"] = scanPath;
+            safeConfig["minMB"] = minMb;
+            safeConfig["topN"] = topN;
+
+            string dir;
+            try
+            {
+                dir = WindowsIdentity.GetCurrent().IsSystem
+                    ? TrustedFile.EnsurePrivateDir(AgentPaths.MachineScriptDir)
+                    : Path.Combine(Path.GetTempPath(), "NexusITAM");
+                Directory.CreateDirectory(dir);
+            }
+            catch (Exception ex)
+            {
+                exitCode = 1;
+                return "Nao foi possivel preparar pasta segura para otimizacao: " + ex.Message;
+            }
+
+            string cfgFile = Path.Combine(dir, "opt-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                File.WriteAllText(cfgFile, Json.Serializer.Serialize(safeConfig), new UTF8Encoding(false));
+                string script = BuildPowerShellScript(cfgFile);
+                string output = PowerShell.Run(script, timeoutMs, out exitCode);
+                return string.IsNullOrEmpty(output) ? "(Otimizacao finalizada sem saida no console)" : output;
+            }
+            finally
+            {
+                try { File.Delete(cfgFile); } catch { }
+            }
+        }
+
+        private static string BuildPowerShellScript(string cfgFilePath)
+        {
+            string quotedCfg = PowerShell.Quote(cfgFilePath);
+            StringBuilder sb = new StringBuilder(16384);
+            sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
+            sb.AppendLine("$cfgRaw = Get-Content -LiteralPath " + quotedCfg + " -Raw -Encoding UTF8");
+            sb.AppendLine("$cfg = $cfgRaw | ConvertFrom-Json");
+            sb.AppendLine("$m = $cfg.modules");
+            sb.AppendLine("$sw = [System.Diagnostics.Stopwatch]::StartNew()");
+            sb.AppendLine("$logs = New-Object System.Collections.Generic.List[string]");
+            sb.AppendLine("$okCount = 0; $warnCount = 0; $errCount = 0; [double]$freedMb = 0.0; $stepDone = 0");
+            sb.AppendLine("$threats = New-Object System.Collections.Generic.List[object]");
+            sb.AppendLine("$suspicious = New-Object System.Collections.Generic.List[object]");
+            sb.AppendLine("$bigItems = New-Object System.Collections.Generic.List[object]");
+            sb.AppendLine("$taskKeys = @('restorePoint','statusAV','defender','threatHist','attackSurface','miners','persist','netstat','rdp','firewall','telemetria','basico','browsers','store','directx','eventos','profundo','fraco','energia','hardware','componentClean','scanBig','rede','wuFix','reparo')");
+            sb.AppendLine("function Has-Mod([string]$k) { return ($null -ne $m -and $m.PSObject.Properties.Name -contains $k -and [bool]$m.$k) }");
+            sb.AppendLine("$stepTotal = (@($taskKeys | Where-Object { Has-Mod $_ })).Count");
+            sb.AppendLine("function Add-Log([string]$lvl, [string]$msg) {");
+            sb.AppendLine("  $ts = (Get-Date).ToString('HH:mm:ss')");
+            sb.AppendLine("  $prefix = switch ($lvl) { 'HEAD' { '>>>' } 'OK' { '[ OK ]' } 'WARN' { '[AVISO]' } 'ERR' { '[ERRO]' } 'FIND' { '[ACHADO]' } default { '[INFO]' } }");
+            sb.AppendLine("  if ($lvl -eq 'HEAD') { $logs.Add(\"[$ts] $msg\") } else { $logs.Add(\"[$ts] $prefix $msg\") }");
+            sb.AppendLine("}");
+            sb.AppendLine("function Get-UserProfileDirs {");
+            sb.AppendLine("  $skip = @('Public','Default','Default User','All Users','defaultuser0')");
+            sb.AppendLine("  $root = Join-Path $env:SystemDrive 'Users'");
+            sb.AppendLine("  if (-not (Test-Path $root)) { return @() }");
+            sb.AppendLine("  return @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Where-Object { $skip -notcontains $_.Name } | Select-Object -ExpandProperty FullName)");
+            sb.AppendLine("}");
+            sb.AppendLine("$userProfiles = Get-UserProfileDirs");
+            sb.AppendLine("function Get-DirBytes([string[]]$paths) {");
+            sb.AppendLine("  [double]$sum = 0.0");
+            sb.AppendLine("  foreach ($p in $paths) {");
+            sb.AppendLine("    if (-not $p) { continue }");
+            sb.AppendLine("    $base = ($p -replace '\\*$', '')");
+            sb.AppendLine("    if (Test-Path $base) {");
+            sb.AppendLine("      try {");
+            sb.AppendLine("        $mSum = (Get-ChildItem -Path $base -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum");
+            sb.AppendLine("        if ($mSum) { $sum += [double]$mSum }");
+            sb.AppendLine("      } catch {}");
+            sb.AppendLine("    }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  return $sum");
+            sb.AppendLine("}");
+            sb.AppendLine("function Clear-Measured([string[]]$paths, [string]$label) {");
+            sb.AppendLine("  $targets = New-Object System.Collections.Generic.List[string]");
+            sb.AppendLine("  foreach ($p in $paths) {");
+            sb.AppendLine("    if (-not $p) { continue }");
+            sb.AppendLine("    $dirPart = ($p -replace '\\\\\\*$', '')");
+            sb.AppendLine("    if ($dirPart.Contains('*')) {");
+            sb.AppendLine("      foreach ($rp in @(Resolve-Path -Path $dirPart -ErrorAction SilentlyContinue)) { $targets.Add((Join-Path $rp.Path '*')) }");
+            sb.AppendLine("    } elseif (Test-Path -LiteralPath $dirPart) {");
+            sb.AppendLine("      $targets.Add($p)");
+            sb.AppendLine("    }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $arr = $targets.ToArray()");
+            sb.AppendLine("  $before = Get-DirBytes $arr");
+            sb.AppendLine("  foreach ($p in $arr) { Remove-Item -Path $p -Recurse -Force -ErrorAction SilentlyContinue }");
+            sb.AppendLine("  $after = Get-DirBytes $arr");
+            sb.AppendLine("  $freed = [math]::Max(0.0, ($before - $after)) / 1MB");
+            sb.AppendLine("  $script:freedMb += $freed");
+            sb.AppendLine("  Add-Log 'OK' (\"{0}: {1} MB liberados.\" -f $label, [math]::Round($freed, 2))");
+            sb.AppendLine("  return $freed");
+            sb.AppendLine("}");
+            sb.AppendLine("Add-Log 'HEAD' '=== INICIANDO SUITE DE OTIMIZACAO & BLUE TEAM (NEXUS ITAM V6) ==='");
+            sb.AppendLine("Add-Log 'INFO' (\"Perfis de usuario detectados: {0} | Modulos selecionados: {1}\" -f $userProfiles.Count, $stepTotal)");
+
+            // 1. Ponto de Restauracao
+            sb.AppendLine("if (Has-Mod 'restorePoint') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[SISTEMA] Ponto de Restauracao Preventivo'");
+            sb.AppendLine("  try {");
+            sb.AppendLine("    Enable-ComputerRestore -Drive \"$env:SystemDrive\\\" -ErrorAction SilentlyContinue");
+            sb.AppendLine("    Checkpoint-Computer -Description 'Nexus ITAM V6 - Preventivo' -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop");
+            sb.AppendLine("    Add-Log 'OK' 'Ponto de restauracao criado com sucesso.'; $okCount++");
+            sb.AppendLine("  } catch {");
+            sb.AppendLine("    Add-Log 'WARN' 'Nao foi possivel criar ponto de restauracao (limite de 24h do Windows ou VSS inativo).'; $warnCount++");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 2. Saude Windows Defender
+            sb.AppendLine("if (Has-Mod 'statusAV') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[DEFENDER] Auditoria de Saude e Assinaturas'");
+            sb.AppendLine("  $st = Get-MpComputerStatus -ErrorAction SilentlyContinue");
+            sb.AppendLine("  if ($st) {");
+            sb.AppendLine("    Add-Log 'INFO' (\"Protecao em Tempo Real: {0} | Antivirus Ativo: {1} | Tamper Protection: {2}\" -f $st.RealTimeProtectionEnabled, $st.AntivirusEnabled, $st.IsTamperProtected)");
+            sb.AppendLine("    Add-Log 'INFO' (\"Idade das Assinaturas: {0} dia(s) (Versao: {1})\" -f $st.AntivirusSignatureAge, $st.AntivirusSignatureVersion)");
+            sb.AppendLine("    if (-not $st.RealTimeProtectionEnabled) { Add-Log 'WARN' 'Protecao em tempo real esta DESATIVADA!'; $warnCount++ }");
+            sb.AppendLine("    elseif ($st.AntivirusSignatureAge -gt 5) { Add-Log 'WARN' 'Assinaturas com mais de 5 dias. Atualizando via Update-MpSignature...'; Update-MpSignature -ErrorAction SilentlyContinue; $warnCount++ }");
+            sb.AppendLine("    else { Add-Log 'OK' 'Windows Defender ativo e atualizado.'; $okCount++ }");
+            sb.AppendLine("  } else { Add-Log 'ERR' 'Falha ao consultar o servico do Windows Defender.'; $errCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 3. Varredura Defender
+            sb.AppendLine("if (Has-Mod 'defender') {");
+            sb.AppendLine("  $scanTipo = if ($cfg.scanType -eq 'full') { 'FullScan' } else { 'QuickScan' }");
+            sb.AppendLine("  Add-Log 'HEAD' \"[DEFENDER] Varredura Antimalware ($scanTipo)\"");
+            sb.AppendLine("  try {");
+            sb.AppendLine("    Start-MpScan -ScanType $scanTipo -ErrorAction Stop");
+            sb.AppendLine("    Add-Log 'OK' \"Varredura ($scanTipo) finalizada.\"; $okCount++");
+            sb.AppendLine("  } catch { Add-Log 'ERR' \"Falha durante varredura do Defender: $($_.Exception.Message)\"; $errCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 4. Historico de Ameacas
+            sb.AppendLine("if (Has-Mod 'threatHist') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[DEFENDER] Historico de Deteccoes'");
+            sb.AppendLine("  $hist = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Sort-Object InitialDetectionTime -Descending | Select-Object -First 20)");
+            sb.AppendLine("  if ($hist.Count -gt 0) {");
+            sb.AppendLine("    Add-Log 'FIND' \"Foram encontradas $($hist.Count) deteccao(oes) registradas:\"");
+            sb.AppendLine("    foreach ($h in $hist) {");
+            sb.AppendLine("      $nome = (Get-MpThreat -ThreatID $h.ThreatID -ErrorAction SilentlyContinue | Select-Object -First 1).ThreatName");
+            sb.AppendLine("      if (-not $nome) { $nome = \"ThreatID $($h.ThreatID)\" }");
+            sb.AppendLine("      $rec = ($h.Resources -join ', ')");
+            sb.AppendLine("      $dtStr = if ($h.InitialDetectionTime) { $h.InitialDetectionTime.ToString('yyyy-MM-dd HH:mm:ss') } else { '' }");
+            sb.AppendLine("      Add-Log 'FIND' (\"Data: {0} | Ameaca: {1} | Alvo: {2}\" -f $dtStr, $nome, $rec)");
+            sb.AppendLine("      $threats.Add([ordered]@{ nome=$nome; recurso=$rec; data=$dtStr })");
+            sb.AppendLine("    }");
+            sb.AppendLine("    $warnCount++");
+            sb.AppendLine("  } else { Add-Log 'OK' 'Nenhuma deteccao previa registrada no Defender.'; $okCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 5. Superficie de Ataque (UAC, SMBv1, HOSTS, Admins Locais)
+            sb.AppendLine("if (Has-Mod 'attackSurface') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[BLUE TEAM] Auditoria de Superficie de Ataque'");
+            sb.AppendLine("  $surfaceWarnings = 0");
+            sb.AppendLine("  $uac = (Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name EnableLUA -ErrorAction SilentlyContinue).EnableLUA");
+            sb.AppendLine("  if ($uac -eq 0) { Add-Log 'FIND' 'UAC (Controle de Conta de Usuario) esta DESATIVADO!'; $surfaceWarnings++ } else { Add-Log 'OK' 'UAC habilitado.' }");
+            sb.AppendLine("  $smb1 = Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -ErrorAction SilentlyContinue");
+            sb.AppendLine("  if ($smb1 -and $smb1.State -eq 'Enabled') { Add-Log 'FIND' 'Protocolo SMBv1 vulneravel esta ATIVO!'; $surfaceWarnings++ } else { Add-Log 'OK' 'Protocolo SMBv1 desativado.' }");
+            sb.AppendLine("  $hostsPath = \"$env:SystemRoot\\System32\\drivers\\etc\\hosts\"");
+            sb.AppendLine("  if (Test-Path $hostsPath) {");
+            sb.AppendLine("    $inNexus = $false; $customHosts = New-Object System.Collections.Generic.List[string]; $nexusHostsCount = 0");
+            sb.AppendLine("    foreach ($rawLine in (Get-Content -LiteralPath $hostsPath -ErrorAction SilentlyContinue)) {");
+            sb.AppendLine("      if ($rawLine -match 'NEXUS ITAM') { if ($rawLine -match 'BEGIN') { $inNexus = $true } elseif ($rawLine -match 'END') { $inNexus = $false }; continue }");
+            sb.AppendLine("      if ($rawLine -match '^\\s*[^#]' -and $rawLine.Trim() -ne '') {");
+            sb.AppendLine("        if ($inNexus) { $nexusHostsCount++ } else { $customHosts.Add($rawLine.Trim()) }");
+            sb.AppendLine("      }");
+            sb.AppendLine("    }");
+            sb.AppendLine("    if ($nexusHostsCount -gt 0) { Add-Log 'INFO' \"Arquivo HOSTS contem $nexusHostsCount regra(s) gerenciada(s) pela Politica Nexus ITAM.\" }");
+            sb.AppendLine("    if ($customHosts.Count -gt 0) {");
+            sb.AppendLine("      Add-Log 'WARN' \"Arquivo HOSTS possui $($customHosts.Count) entrada(s) externa(s) customizada(s):\"");
+            sb.AppendLine("      foreach ($hl in ($customHosts | Select-Object -First 10)) { Add-Log 'FIND' \"  HOSTS -> $hl\" }");
+            sb.AppendLine("      $surfaceWarnings++");
+            sb.AppendLine("    } else { Add-Log 'OK' 'Arquivo HOSTS sem entradas externas suspeitas.' }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $admins = @(Get-LocalGroupMember -Group 'Administradores' -ErrorAction SilentlyContinue)");
+            sb.AppendLine("  if ($admins.Count -eq 0) { $admins = @(Get-LocalGroupMember -Group 'Administrators' -ErrorAction SilentlyContinue) }");
+            sb.AppendLine("  if ($admins.Count -gt 0) { Add-Log 'INFO' (\"Contas no grupo Administradores ({0}): {1}\" -f $admins.Count, (($admins | Select-Object -ExpandProperty Name) -join ', ')) }");
+            sb.AppendLine("  if ($surfaceWarnings -gt 0) { $warnCount++ } else { $okCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 6. Caca a Mineradores e Processos Suspeitos
+            sb.AppendLine("if (Has-Mod 'miners') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[HEURISTICA] Triagem de Mineradores e Processos Anomalos'");
+            sb.AppendLine("  $minerNames = @('xmrig','xmr-stak','cpuminer','minerd','nbminer','phoenixminer','lolminer','t-rex','trex','nanominer','gminer','ethminer','cgminer','bfgminer','nicehash','excavator','teamredminer','srbminer','wildrig')");
+            sb.AppendLine("  $suspDirs = New-Object System.Collections.Generic.List[string]");
+            sb.AppendLine("  foreach ($sd in @(\"$env:SystemRoot\\Temp\", $env:ProgramData, $env:PUBLIC)) { if ($sd) { $suspDirs.Add($sd.ToLower()) } }");
+            sb.AppendLine("  foreach ($up in $userProfiles) {");
+            sb.AppendLine("    foreach ($sub in @('AppData\\Local\\Temp','AppData\\Roaming','Downloads')) { $suspDirs.Add((Join-Path $up $sub).ToLower()) }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $poolPorts = @(3333,3334,4444,5555,6666,7777,8888,9999,14433,14444,45560,45700)");
+            sb.AppendLine("  $cores = [Environment]::ProcessorCount");
+            sb.AppendLine("  $achados = New-Object System.Collections.Generic.List[object]");
+            sb.AppendLine("  $snap1 = @{}; Get-Process | ForEach-Object { $snap1[$_.Id] = $_.CPU }");
+            sb.AppendLine("  Start-Sleep -Seconds 2");
+            sb.AppendLine("  $procs = Get-Process | Where-Object { $_.Id -gt 4 }");
+            sb.AppendLine("  $ownDir = 'c:\\programdata\\nexusitam\\'");
+            sb.AppendLine("  foreach ($p in $procs) {");
+            sb.AppendLine("    $razoes = @(); $sev = 'baixa'");
+            sb.AppendLine("    $pPath = $null; try { $pPath = $p.Path } catch {}");
+            sb.AppendLine("    $pLow = if ($pPath) { $pPath.ToLower() } else { '' }");
+            sb.AppendLine("    if ($pLow.StartsWith($ownDir)) { continue }");
+            sb.AppendLine("    $nlow = $p.ProcessName.ToLower()");
+            sb.AppendLine("    if ($minerNames | Where-Object { $nlow -like \"*$_*\" }) { $razoes += 'nome associado a minerador'; $sev = 'alta' }");
+            sb.AppendLine("    if ($pLow -and ($suspDirs | Where-Object { $pLow.StartsWith($_) })) { $razoes += 'executando de pasta temporaria/usuario'; if ($sev -ne 'alta') { $sev = 'media' } }");
+            sb.AppendLine("    if ($pPath -and (Test-Path -LiteralPath $pPath)) {");
+            sb.AppendLine("      $sig = Get-AuthenticodeSignature -FilePath $pPath -ErrorAction SilentlyContinue");
+            sb.AppendLine("      if ($sig -and $sig.Status -ne 'Valid') { $razoes += \"assinatura digital invalida ($($sig.Status))\"; if ($sev -eq 'baixa') { $sev = 'media' } }");
+            sb.AppendLine("    }");
+            sb.AppendLine("    if ($snap1.ContainsKey($p.Id) -and $p.CPU) {");
+            sb.AppendLine("      $delta = $p.CPU - $snap1[$p.Id]");
+            sb.AppendLine("      $pct = [math]::Round(($delta / (2 * [math]::Max(1, $cores))) * 100, 1)");
+            sb.AppendLine("      if ($pct -ge 30) { $razoes += \"consumo elevado de CPU (~$pct%)\"; if ($sev -ne 'alta') { $sev = 'media' } }");
+            sb.AppendLine("    }");
+            sb.AppendLine("    if ($razoes.Count -gt 0) { $achados.Add([pscustomobject]@{ Proc=$p.ProcessName; PID=$p.Id; Sev=$sev; Path=($pPath -as [string]); Razoes=($razoes -join '; ') }) }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $conns = Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $poolPorts -contains $_.RemotePort }");
+            sb.AppendLine("  foreach ($c in $conns) {");
+            sb.AppendLine("    $pn = (Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue).ProcessName");
+            sb.AppendLine("    $achados.Add([pscustomobject]@{ Proc=($pn -as [string]); PID=$c.OwningProcess; Sev='alta'; Path=\"$($c.RemoteAddress):$($c.RemotePort)\"; Razoes=\"conexao ativa em porta de pool ($($c.RemotePort))\" })");
+            sb.AppendLine("  }");
+            sb.AppendLine("  if ($achados.Count -gt 0) {");
+            sb.AppendLine("    Add-Log 'FIND' \"Detectados $($achados.Count) processo(s) com indicios heuristicos:\"");
+            sb.AppendLine("    foreach ($a in ($achados | Sort-Object Sev | Select-Object -First 25)) {");
+            sb.AppendLine("      Add-Log 'FIND' (\"[{0}] {1} (PID {2}) -> {3} | Caminho: {4}\" -f $a.Sev.ToUpper(), $a.Proc, $a.PID, $a.Razoes, $a.Path)");
+            sb.AppendLine("      $suspicious.Add([ordered]@{ processo=$a.Proc; pid=$a.PID; severidade=$a.Sev; caminho=$a.Path; motivo=$a.Razoes })");
+            sb.AppendLine("    }");
+            sb.AppendLine("    $warnCount++");
+            sb.AppendLine("  } else { Add-Log 'OK' 'Nenhum processo com assinatura heuristica de minerador detectado.'; $okCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 7. Persistencia (HKLM + HKU carregados + Startup de perfis + Tarefas Agendadas)
+            sb.AppendLine("if (Has-Mod 'persist') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[HEURISTICA] Auditoria de Persistencia e Tarefas Agendadas'");
+            sb.AppendLine("  $found = 0");
+            sb.AppendLine("  $runKeys = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run','HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce')");
+            sb.AppendLine("  foreach ($k in $runKeys) {");
+            sb.AppendLine("    if (Test-Path $k) {");
+            sb.AppendLine("      $item = Get-Item -Path $k -ErrorAction SilentlyContinue");
+            sb.AppendLine("      $props = Get-ItemProperty -Path $k -ErrorAction SilentlyContinue");
+            sb.AppendLine("      foreach ($pn in $item.Property) { Add-Log 'INFO' (\"[HKLM Run] {0} = {1}\" -f $pn, $props.$pn); $found++ }");
+            sb.AppendLine("    }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $hkuHives = Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -notmatch '^(\\.DEFAULT|S-1-5-18|S-1-5-19|S-1-5-20)$' -and $_.PSChildName -notlike '*_Classes' }");
+            sb.AppendLine("  foreach ($hv in $hkuHives) {");
+            sb.AppendLine("    foreach ($sub in @('Software\\Microsoft\\Windows\\CurrentVersion\\Run','Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce')) {");
+            sb.AppendLine("      $rk = Join-Path $hv.PSPath $sub");
+            sb.AppendLine("      if (Test-Path $rk) {");
+            sb.AppendLine("        $item = Get-Item -Path $rk -ErrorAction SilentlyContinue");
+            sb.AppendLine("        $props = Get-ItemProperty -Path $rk -ErrorAction SilentlyContinue");
+            sb.AppendLine("        foreach ($pn in $item.Property) { Add-Log 'INFO' (\"[HKU Run] {0} = {1}\" -f $pn, $props.$pn); $found++ }");
+            sb.AppendLine("      }");
+            sb.AppendLine("    }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  foreach ($up in $userProfiles) {");
+            sb.AppendLine("    $stDir = Join-Path $up 'AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup'");
+            sb.AppendLine("    if (Test-Path $stDir) {");
+            sb.AppendLine("      Get-ChildItem -LiteralPath $stDir -File -ErrorAction SilentlyContinue | ForEach-Object { Add-Log 'INFO' (\"[Pasta Startup] {0}\" -f $_.FullName); $found++ }");
+            sb.AppendLine("    }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $tasks = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notlike '\\Microsoft*' -and $_.State -ne 'Disabled' }");
+            sb.AppendLine("  foreach ($t in $tasks) {");
+            sb.AppendLine("    if ($t.TaskName -like 'NexusITAM*') { continue }");
+            sb.AppendLine("    foreach ($act in $t.Actions) {");
+            sb.AppendLine("      if ($act.Execute) {");
+            sb.AppendLine("        $cmdStr = \"$($act.Execute) $($act.Arguments)\".Trim()");
+            sb.AppendLine("        if ($cmdStr -match '(?i)(powershell.*-enc|cmd\\.exe.*\\/c|wscript|cscript|mshta|AppData|Temp|Users\\\\Public)') {");
+            sb.AppendLine("          Add-Log 'FIND' (\"[Tarefa Suspeita] {0} -> {1}\" -f $t.TaskName, $cmdStr)");
+            sb.AppendLine("          $suspicious.Add([ordered]@{ processo=\"ScheduledTask: $($t.TaskName)\"; pid=0; severidade='media'; caminho=$cmdStr; motivo='Tarefa agendada apontando para script/pasta temporaria' })");
+            sb.AppendLine("          $found++");
+            sb.AppendLine("        }");
+            sb.AppendLine("      }");
+            sb.AppendLine("    }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  if ($found -eq 0) { Add-Log 'OK' 'Nenhuma persistencia incomum encontrada.'; $okCount++ }");
+            sb.AppendLine("  else { Add-Log 'WARN' \"$found entrada(s) de persistencia listadas no console para revisao.\"; $warnCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 8. Conexoes Externas
+            sb.AppendLine("if (Has-Mod 'netstat') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[REDE] Conexoes Externas Estabelecidas'");
+            sb.AppendLine("  $con = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemoteAddress -notin @('127.0.0.1','::1','0.0.0.0','::') })");
+            sb.AppendLine("  Add-Log 'INFO' \"Total de conexoes remotas estabelecidas: $($con.Count)\"");
+            sb.AppendLine("  foreach ($c in ($con | Select-Object -First 15)) {");
+            sb.AppendLine("    $pName = (Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue).ProcessName");
+            sb.AppendLine("    Add-Log 'INFO' (\"  PID {0,-6} ({1,-18}) -> {2}:{3}\" -f $c.OwningProcess, $pName, $c.RemoteAddress, $c.RemotePort)");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 9. Sessoes RDP
+            sb.AppendLine("if (Has-Mod 'rdp') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[REDE] Auditoria de Acesso Remoto RDP'");
+            sb.AppendLine("  $rdp = @(Get-NetTCPConnection -LocalPort 3389 -State Established -ErrorAction SilentlyContinue)");
+            sb.AppendLine("  if ($rdp.Count -gt 0) {");
+            sb.AppendLine("    foreach ($x in $rdp) { Add-Log 'FIND' \"Sessao RDP ATIVA originada de: $($x.RemoteAddress):$($x.RemotePort)\" }");
+            sb.AppendLine("    $warnCount++");
+            sb.AppendLine("  } else { Add-Log 'OK' 'Nenhuma sessao RDP ativa no momento.'; $okCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 10. Firewall
+            sb.AppendLine("if (Has-Mod 'firewall') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[SEGURANCA] Reset do Firewall do Windows'");
+            sb.AppendLine("  netsh advfirewall reset | Out-Null");
+            sb.AppendLine("  Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -ErrorAction SilentlyContinue");
+            sb.AppendLine("  Add-Log 'OK' 'Politicas de Firewall restauradas e perfis ativados.'; $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 11. Telemetria
+            sb.AppendLine("if (Has-Mod 'telemetria') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[PRIVACIDADE] Bloqueio de Telemetria'");
+            sb.AppendLine("  @('DiagTrack','dmwappushservice') | ForEach-Object {");
+            sb.AppendLine("    Stop-Service $_ -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("    Set-Service $_ -StartupType Disabled -ErrorAction SilentlyContinue");
+            sb.AppendLine("  }");
+            sb.AppendLine("  Add-Log 'OK' 'Servicos DiagTrack e dmwappushservice desativados.'; $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 12. Limpeza Basica (todos os perfis reais + Windows\Temp + Prefetch + Lixeira)
+            sb.AppendLine("if (Has-Mod 'basico') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[HIGIENE] Limpeza de Temporarios e Cache do Sistema'");
+            sb.AppendLine("  $basicPaths = New-Object System.Collections.Generic.List[string]");
+            sb.AppendLine("  $basicPaths.Add(\"$env:SystemRoot\\Temp\\*\")");
+            sb.AppendLine("  $basicPaths.Add(\"$env:SystemRoot\\Prefetch\\*\")");
+            sb.AppendLine("  foreach ($up in $userProfiles) {");
+            sb.AppendLine("    $basicPaths.Add((Join-Path $up 'AppData\\Local\\Temp\\*'))");
+            sb.AppendLine("    $basicPaths.Add((Join-Path $up 'AppData\\Local\\FontCache\\*'))");
+            sb.AppendLine("  }");
+            sb.AppendLine("  Clear-Measured $basicPaths.ToArray() 'Temporarios/Prefetch/FontCache' | Out-Null");
+            sb.AppendLine("  try { Clear-RecycleBin -Force -ErrorAction SilentlyContinue; Add-Log 'OK' 'Lixeira esvaziada.' } catch {}");
+            sb.AppendLine("  $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 13. Cache de Navegadores (todos os perfis reais)
+            sb.AppendLine("if (Has-Mod 'browsers') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[HIGIENE] Cache de Navegadores'");
+            sb.AppendLine("  if ([bool]$cfg.closeBrowsers) {");
+            sb.AppendLine("    Stop-Process -Name 'chrome','msedge','brave','firefox' -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("    Start-Sleep -Milliseconds 600");
+            sb.AppendLine("    Add-Log 'INFO' 'Navegadores encerrados antes da limpeza conforme solicitado.'");
+            sb.AppendLine("  } else { Add-Log 'INFO' 'Modo seguro: mantendo abas abertas e limpando arquivos de cache livres.' }");
+            sb.AppendLine("  $browserPaths = New-Object System.Collections.Generic.List[string]");
+            sb.AppendLine("  foreach ($up in $userProfiles) {");
+            sb.AppendLine("    foreach ($rel in @(");
+            sb.AppendLine("      'AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\*',");
+            sb.AppendLine("      'AppData\\Local\\Google\\Chrome\\User Data\\Default\\Code Cache\\*',");
+            sb.AppendLine("      'AppData\\Local\\Google\\Chrome\\User Data\\Default\\GPUCache\\*',");
+            sb.AppendLine("      'AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Cache\\*',");
+            sb.AppendLine("      'AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Code Cache\\*',");
+            sb.AppendLine("      'AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\GPUCache\\*',");
+            sb.AppendLine("      'AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Cache\\*',");
+            sb.AppendLine("      'AppData\\Local\\Mozilla\\Firefox\\Profiles\\*\\cache2\\*'");
+            sb.AppendLine("    )) { $browserPaths.Add((Join-Path $up $rel)) }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  Clear-Measured $browserPaths.ToArray() 'Cache de Navegadores' | Out-Null");
+            sb.AppendLine("  $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 14. Windows Store e WU Download Cache
+            sb.AppendLine("if (Has-Mod 'store') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[HIGIENE] Windows Store & Delivery Optimization'");
+            sb.AppendLine("  $storePaths = New-Object System.Collections.Generic.List[string]");
+            sb.AppendLine("  $storePaths.Add(\"$env:SystemRoot\\SoftwareDistribution\\DeliveryOptimization\\*\")");
+            sb.AppendLine("  $storePaths.Add(\"$env:SystemRoot\\SoftwareDistribution\\Download\\*\")");
+            sb.AppendLine("  foreach ($up in $userProfiles) { $storePaths.Add((Join-Path $up 'AppData\\Local\\Packages\\Microsoft.WindowsStore_8wekyb3d8bbwe\\LocalCache\\*')) }");
+            sb.AppendLine("  Clear-Measured $storePaths.ToArray() 'Store e WU Downloads' | Out-Null");
+            sb.AppendLine("  $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 15. Shaders DirectX / NVIDIA / AMD
+            sb.AppendLine("if (Has-Mod 'directx') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[HIGIENE] Shaders DirectX e GPU'");
+            sb.AppendLine("  $gpuPaths = New-Object System.Collections.Generic.List[string]");
+            sb.AppendLine("  foreach ($up in $userProfiles) {");
+            sb.AppendLine("    foreach ($rel in @('AppData\\Local\\D3DSCache\\*','AppData\\Local\\NVIDIA\\DXCache\\*','AppData\\Local\\NVIDIA\\GLCache\\*','AppData\\Local\\AMD\\DxCache\\*')) {");
+            sb.AppendLine("      $gpuPaths.Add((Join-Path $up $rel))");
+            sb.AppendLine("    }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  Clear-Measured $gpuPaths.ToArray() 'Shaders GPU' | Out-Null");
+            sb.AppendLine("  $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 16. Visualizador de Eventos
+            sb.AppendLine("if (Has-Mod 'eventos') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[HIGIENE] Visualizador de Eventos'");
+            sb.AppendLine("  $evCount = 0");
+            sb.AppendLine("  wevtutil el | ForEach-Object { wevtutil cl \"$_\" 2>$null; $evCount++ }");
+            sb.AppendLine("  Add-Log 'OK' \"$evCount categorias de logs de eventos expurgadas.\"; $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 17. CleanMgr Sagerun
+            sb.AppendLine("if (Has-Mod 'profundo') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[HIGIENE] CleanMgr Sagerun'");
+            sb.AppendLine("  $vcKey = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VolumeCaches'");
+            sb.AppendLine("  Get-ChildItem $vcKey -ErrorAction SilentlyContinue | ForEach-Object {");
+            sb.AppendLine("    New-ItemProperty -Path $_.PSPath -Name StateFlags0001 -Value 2 -PropertyType DWord -Force | Out-Null");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $cm = Start-Process -FilePath 'cleanmgr.exe' -ArgumentList '/sagerun:1' -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue");
+            sb.AppendLine("  if ($cm) {");
+            sb.AppendLine("    if (-not $cm.WaitForExit(240000)) { try { $cm.Kill() } catch {}; Add-Log 'WARN' 'CleanMgr atingiu tempo limite (4 min) e foi encerrado.'; $warnCount++ }");
+            sb.AppendLine("    else { Add-Log 'OK' 'CleanMgr finalizado.'; $okCount++ }");
+            sb.AppendLine("  } else { Add-Log 'WARN' 'cleanmgr.exe nao disponivel neste sistema.'; $warnCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 18. Responsividade (Win32PrioritySeparation + EnableTransparency em hives carregados)
+            sb.AppendLine("if (Has-Mod 'fraco') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[PERFORMANCE] Responsividade do Sistema'");
+            sb.AppendLine("  Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\PriorityControl' -Name Win32PrioritySeparation -Value 38 -Type DWord -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("  $hkuP = Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -notmatch '^(\\.DEFAULT|S-1-5-18|S-1-5-19|S-1-5-20)$' -and $_.PSChildName -notlike '*_Classes' }");
+            sb.AppendLine("  foreach ($hv in $hkuP) {");
+            sb.AppendLine("    $tp = Join-Path $hv.PSPath 'Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'");
+            sb.AppendLine("    if (Test-Path $tp) { Set-ItemProperty -Path $tp -Name EnableTransparency -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  Add-Log 'OK' 'Win32PrioritySeparation=38 e transparencia desativada nos perfis ativos.'; $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 19. Energia (Desempenho Maximo / Alto Desempenho)
+            sb.AppendLine("if (Has-Mod 'energia') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[PERFORMANCE] Esquema de Energia'");
+            sb.AppendLine("  $ultimate = 'e9a42b02-d5df-448d-aa00-03f14749eb61'");
+            sb.AppendLine("  $high = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'");
+            sb.AppendLine("  $dupOut = powercfg -duplicatescheme $ultimate 2>&1 | Out-String");
+            sb.AppendLine("  if ($LASTEXITCODE -eq 0 -and $dupOut -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {");
+            sb.AppendLine("    powercfg /setactive $Matches[1] | Out-Null");
+            sb.AppendLine("    Add-Log 'OK' 'Plano Desempenho Maximo ativado.'");
+            sb.AppendLine("  } else {");
+            sb.AppendLine("    powercfg /setactive $high | Out-Null");
+            sb.AppendLine("    Add-Log 'OK' 'Plano Alto Desempenho ativado.'");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 20. Hardware (SSD TRIM / HDD SysMain)
+            sb.AppendLine("if (Has-Mod 'hardware') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[HARDWARE] Otimizacao de Discos'");
+            sb.AppendLine("  $ssd = Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.MediaType -match 'SSD' }");
+            sb.AppendLine("  if ($ssd) {");
+            sb.AppendLine("    Optimize-Volume -DriveLetter C -ReTrim -ErrorAction SilentlyContinue | Out-Null");
+            sb.AppendLine("    Add-Log 'OK' 'Comando ReTrim enviado para o SSD principal.'");
+            sb.AppendLine("  } else {");
+            sb.AppendLine("    Stop-Service SysMain -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("    Set-Service SysMain -StartupType Disabled -ErrorAction SilentlyContinue");
+            sb.AppendLine("    Add-Log 'OK' 'HDD detectado: servico SysMain desativado para reduzir uso de disco.'");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 21. DISM Component Cleanup (WinSxS)
+            sb.AppendLine("if (Has-Mod 'componentClean') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[SISTEMA] DISM StartComponentCleanup'");
+            sb.AppendLine("  DISM /Online /Cleanup-Image /StartComponentCleanup /ResetBase | Out-Null");
+            sb.AppendLine("  if ($LASTEXITCODE -eq 0) { Add-Log 'OK' 'Limpeza de componentes WinSxS concluida.'; $okCount++ }");
+            sb.AppendLine("  else { Add-Log 'WARN' \"DISM retornou codigo $LASTEXITCODE.\"; $warnCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 22. Analise de Disco (Arquivos Grandes)
+            sb.AppendLine("if (Has-Mod 'scanBig') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[DISCO] Rastreador de Arquivos Volumosos'");
+            sb.AppendLine("  $scanRoot = [string]$cfg.scanPath");
+            sb.AppendLine("  if (-not (Test-Path -LiteralPath $scanRoot)) { $scanRoot = \"$env:SystemDrive\\\" }");
+            sb.AppendLine("  [double]$minM = [double]$cfg.minMB; if ($minM -lt 10) { $minM = 500 }");
+            sb.AppendLine("  [int]$tN = [int]$cfg.topN; if ($tN -le 0) { $tN = 15 }");
+            sb.AppendLine("  $minBytes = $minM * 1MB");
+            sb.AppendLine("  Add-Log 'INFO' \"Varrendo '$scanRoot' (Minimo: $minM MB | Top $tN)...\"");
+            sb.AppendLine("  try {");
+            sb.AppendLine("    $topFiles = @(Get-ChildItem -LiteralPath $scanRoot -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge $minBytes } | Sort-Object Length -Descending | Select-Object -First $tN)");
+            sb.AppendLine("    if ($topFiles.Count -gt 0) {");
+            sb.AppendLine("      Add-Log 'FIND' \"Encontrados $($topFiles.Count) arquivo(s) grandes:\"");
+            sb.AppendLine("      foreach ($f in $topFiles) {");
+            sb.AppendLine("        $mb = [math]::Round($f.Length / 1MB, 1)");
+            sb.AppendLine("        Add-Log 'FIND' (\"  {0,10} MB | {1}\" -f $mb, $f.FullName)");
+            sb.AppendLine("        $bigItems.Add([ordered]@{ tipo='arquivo'; tamanho_mb=$mb; caminho=$f.FullName })");
+            sb.AppendLine("      }");
+            sb.AppendLine("    } else { Add-Log 'OK' \"Nenhum arquivo acima de $minM MB encontrado.\" }");
+            sb.AppendLine("    $okCount++");
+            sb.AppendLine("  } catch { Add-Log 'ERR' \"Falha na analise de disco: $($_.Exception.Message)\"; $errCount++ }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // 23. Reset de Rede
+            sb.AppendLine("if (Has-Mod 'rede') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[REDE] Reconstrucao da Pilha TCP/IP, Winsock e DNS'");
+            sb.AppendLine("  ipconfig /flushdns | Out-Null");
+            sb.AppendLine("  netsh winsock reset | Out-Null");
+            sb.AppendLine("  netsh int ip reset | Out-Null");
+            sb.AppendLine("  arp -d * 2>$null");
+            sb.AppendLine("  Add-Log 'OK' 'Pilha de rede redefinida (reinicializacao recomendada).'; $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 24. Windows Update Fix
+            sb.AppendLine("if (Has-Mod 'wuFix') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[REPARO] Reconstrucao do Windows Update'");
+            sb.AppendLine("  Stop-Service wuauserv,bits,cryptsvc -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("  Rename-Item \"$env:SystemRoot\\SoftwareDistribution\" \"SoftwareDistribution.OLD-$((Get-Date).Ticks)\" -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("  Start-Service wuauserv,bits,cryptsvc -ErrorAction SilentlyContinue");
+            sb.AppendLine("  Add-Log 'OK' 'Servicos reiniciados e pasta SoftwareDistribution recriada.'; $okCount++; $stepDone++");
+            sb.AppendLine("}");
+
+            // 25. SFC + DISM RestoreHealth
+            sb.AppendLine("if (Has-Mod 'reparo') {");
+            sb.AppendLine("  Add-Log 'HEAD' '[REPARO] SFC /scannow & DISM RestoreHealth'");
+            sb.AppendLine("  $sfc = (sfc /scannow) 2>&1 | Out-String");
+            sb.AppendLine("  if ($sfc -match 'did not find any integrity violations|nao encontrou nenhuma violacao|não encontrou nenhuma violação') {");
+            sb.AppendLine("    Add-Log 'OK' 'SFC: Nenhuma violacao de integridade encontrada.'; $okCount++");
+            sb.AppendLine("  } elseif ($sfc -match 'repaired them|reparou|successfully repaired') {");
+            sb.AppendLine("    Add-Log 'WARN' 'SFC: Arquivos corrompidos foram encontrados e reparados.'; $warnCount++");
+            sb.AppendLine("  } else { Add-Log 'WARN' 'SFC finalizado. Prosseguindo com DISM RestoreHealth...'; $warnCount++ }");
+            sb.AppendLine("  DISM /Online /Cleanup-Image /RestoreHealth | Out-Null");
+            sb.AppendLine("  if ($LASTEXITCODE -eq 0) { Add-Log 'OK' 'DISM RestoreHealth concluido com sucesso.' }");
+            sb.AppendLine("  else { Add-Log 'WARN' \"DISM RestoreHealth retornou codigo $LASTEXITCODE.\" }");
+            sb.AppendLine("  $stepDone++");
+            sb.AppendLine("}");
+
+            // Resumo hardware + encapsulamento JSON estruturado no topo da saida
+            sb.AppendLine("$sw.Stop()");
+            sb.AppendLine("Add-Log 'HEAD' '=== ROTINAS FINALIZADAS | NEXUS ITAM V6 ==='");
+            sb.AppendLine("Add-Log 'OK' (\"Total de Espaco Liberado: {0} MB\" -f [math]::Round($freedMb, 2))");
+            sb.AppendLine("Add-Log 'INFO' (\"Resumo Final: {0} OK | {1} Avisos/Indicios | {2} Erros | {3}s\" -f $okCount, $warnCount, $errCount, [int]$sw.Elapsed.TotalSeconds)");
+            sb.AppendLine("$osObj = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue");
+            sb.AppendLine("$cpuObj = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1");
+            sb.AppendLine("$rams = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)");
+            sb.AppendLine("$ramGb = if ($rams.Count -gt 0) { [math]::Round(($rams | Measure-Object Capacity -Sum).Sum / 1GB, 2) } else { 0 }");
+            sb.AppendLine("$netObj = Get-CimInstance Win32_NetworkAdapterConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.IPEnabled -eq $true } | Select-Object -First 1");
+            sb.AppendLine("$summary = [ordered]@{");
+            sb.AppendLine("  ok = $okCount; warn = $warnCount; err = $errCount");
+            sb.AppendLine("  freedMb = [math]::Round($freedMb, 2)");
+            sb.AppendLine("  durationSec = [int]$sw.Elapsed.TotalSeconds");
+            sb.AppendLine("  stepTotal = $stepTotal; stepDone = $stepDone");
+            sb.AppendLine("  threats = $threats.ToArray()");
+            sb.AppendLine("  suspicious = $suspicious.ToArray()");
+            sb.AppendLine("  bigItems = $bigItems.ToArray()");
+            sb.AppendLine("  hardware = [ordered]@{");
+            sb.AppendLine("    hostname = $env:COMPUTERNAME");
+            sb.AppendLine("    os = if ($osObj) { \"$($osObj.Caption) (Build $($osObj.BuildNumber))\" } else { '' }");
+            sb.AppendLine("    cpu = if ($cpuObj) { $cpuObj.Name } else { '' }");
+            sb.AppendLine("    ramGb = $ramGb");
+            sb.AppendLine("    ipAddress = if ($netObj -and $netObj.IPAddress) { $netObj.IPAddress[0] } else { '' }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  completedAt = (Get-Date).ToUniversalTime().ToString('o')");
+            sb.AppendLine("}");
+            sb.AppendLine("Write-Output '<<<NEXUS_OPT_JSON>>>'");
+            sb.AppendLine("Write-Output ($summary | ConvertTo-Json -Depth 5 -Compress)");
+            sb.AppendLine("Write-Output '<<<END_NEXUS_OPT_JSON>>>'");
+            sb.AppendLine("foreach ($ln in $logs) { Write-Output $ln }");
+            return sb.ToString();
         }
     }
 
@@ -4808,7 +5458,7 @@ namespace NexusITAM
             return Uri.TryCreate(url ?? "", UriKind.Absolute, out u) ? u.Scheme + "://" + u.Authority : "(url invalida)";
         }
 
-        private static byte[] ReadRootEntry(ZipArchive zip, string name, long maxBytes)
+        internal static byte[] ReadRootEntry(ZipArchive zip, string name, long maxBytes)
         {
             foreach (ZipArchiveEntry entry in zip.Entries)
             {
@@ -4852,6 +5502,7 @@ namespace NexusITAM
 
             byte[] exe = null;
             byte[] ps1 = null;
+            byte[] vaultEngine = null;
             try
             {
                 if (payload.Length > 4 && payload[0] == 'P' && payload[1] == 'K')
@@ -4861,6 +5512,7 @@ namespace NexusITAM
                     {
                         exe = ReadRootEntry(zip, "NexusAgent.exe", 64L * 1024 * 1024);
                         if (Sha256Pattern.IsMatch(ps1Sha)) ps1 = ReadRootEntry(zip, "NexusAgent.ps1", 4L * 1024 * 1024);
+                        vaultEngine = ReadRootEntry(zip, VaultEngine.FileName, VaultEngine.MaxBytes);
                     }
                 }
                 else if (payload.Length > 2 && payload[0] == 'M' && payload[1] == 'Z')
@@ -4885,6 +5537,8 @@ namespace NexusITAM
             string newExe = Path.Combine(stage, "NexusAgent.exe");
             File.WriteAllBytes(newExe, exe);
             if (ps1 != null) File.WriteAllBytes(Path.Combine(stage, "NexusAgent.ps1"), ps1);
+            // Quem confere este e o agente NOVO, com o SHA-256 que ele carrega (Apply).
+            if (vaultEngine != null) File.WriteAllBytes(Path.Combine(stage, VaultEngine.FileName), vaultEngine);
 
             string current = Application.ExecutablePath;
             string currentSigner = Authenticode.SignerSubject(current);
@@ -4954,6 +5608,7 @@ namespace NexusITAM
                     return 5;
                 }
                 ProtocolRegistrar.RegisterMachine(target);
+                VaultEngine.InstallFrom(stage);
                 try { File.Delete(backup); } catch { }
                 AgentLog.Write("Atualizacao aplicada: NexusAgent {0}.", AgentInfo.Version);
                 EventAudit.Write(EventAudit.UpdateApplied, EventLogEntryType.Information, "NexusAgent atualizado para " + AgentInfo.Version + ".");
@@ -4974,6 +5629,188 @@ namespace NexusITAM
         }
     }
 
+    /// <summary>
+    /// NexusVaultSync.exe: mantem a pasta do Nexus Vault no Explorer, com os
+    /// direitos do colaborador (nunca SYSTEM). So vale o arquivo com o SHA-256
+    /// gravado NESTE agente pelo build: trocar o executavel no disco ou no
+    /// servidor de downloads nao adianta.
+    /// </summary>
+    internal static class VaultEngine
+    {
+        public const string FileName = "NexusVaultSync.exe";
+        public const long MaxBytes = 32L * 1024 * 1024;
+
+        private static readonly string Expected = AgentInfo.Filled(AgentInfo.BuildVaultEngineSha256, "").Trim().ToLowerInvariant();
+
+        /// <summary>Acrescentado a cada chamada: os testes usam outra conta e outra pasta de dados.</summary>
+        public static string ExtraArguments = "";
+
+        /// <summary>Esta compilacao do agente sabe qual motor pode rodar?</summary>
+        public static bool Known { get { return Regex.IsMatch(Expected, "^[a-f0-9]{64}$"); } }
+
+        private static byte[] ReadVerified(string path)
+        {
+            if (!Known) return null;
+            try
+            {
+                FileInfo info = new FileInfo(path);
+                if (!info.Exists || info.Length <= 0 || info.Length > MaxBytes) return null;
+                byte[] bytes = File.ReadAllBytes(path);
+                return Verified(bytes) ? bytes : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool Verified(byte[] bytes)
+        {
+            return bytes != null && Known && string.Equals(Crypto.Sha256HexBytes(bytes), Expected, StringComparison.Ordinal);
+        }
+
+        /// <summary>O executavel conferido: instalado na pasta da maquina ou ao lado do agente portatil. Null se nao ha.</summary>
+        public static string Find()
+        {
+            string beside = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, FileName);
+            foreach (string path in new string[] { AgentPaths.VaultEngineExe, beside })
+            {
+                if (ReadVerified(path) != null) return path;
+            }
+            return null;
+        }
+
+        /// <summary>Copia para a pasta da maquina o motor que veio junto do pacote.</summary>
+        public static bool InstallFrom(string dir)
+        {
+            string source = Path.Combine(dir, FileName);
+            if (!File.Exists(source)) return false;
+            if (string.Equals(Path.GetFullPath(source), AgentPaths.VaultEngineExe, StringComparison.OrdinalIgnoreCase)) return true;
+            byte[] bytes = ReadVerified(source);
+            if (bytes == null)
+            {
+                AgentLog.Write("{0} do pacote nao e o desta versao do agente: ignorado.", FileName);
+                return false;
+            }
+            return Install(bytes);
+        }
+
+        // Grava os bytes conferidos, e nao o arquivo de origem: entre a conferencia e a
+        // copia ele poderia mudar.
+        private static bool Install(byte[] bytes)
+        {
+            string target = AgentPaths.VaultEngineExe;
+            try
+            {
+                foreach (string old in Directory.GetFiles(AgentPaths.MachineDir, FileName + ".*.old"))
+                {
+                    try { File.Delete(old); } catch { } // ainda em uso por outra sessao
+                }
+                string fresh = target + ".new";
+                File.WriteAllBytes(fresh, bytes);
+                // O Windows deixa renomear um programa aberto: quem esta usando termina com o antigo.
+                if (File.Exists(target)) File.Move(target, target + "." + Guid.NewGuid().ToString("N") + ".old");
+                File.Move(fresh, target);
+                AgentLog.Write("Componente da pasta do Nexus Vault instalado (SHA-256 {0}...).", Expected.Substring(0, 16));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Componente da pasta do Nexus Vault nao instalado: {0}", ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Servico: traz o componente que falta, do pacote oficial da empresa. Cobre a
+        /// atualizacao a partir de um agente antigo, que ainda nao conhecia este arquivo.
+        /// </summary>
+        public static bool EnsureInstalled(AgentConfig cfg)
+        {
+            try
+            {
+                if (!Known || LocalPolicy.DisableVaultSync || LocalPolicy.DisableAgentUpdate) return false;
+                if (ReadVerified(AgentPaths.VaultEngineExe) != null) return true;
+                string url = (string.IsNullOrEmpty(cfg.serverUrl) ? "https://itam-nexus.web.app" : cfg.serverUrl.TrimEnd('/')) + "/downloads/NexusAgent.zip";
+                if (!TrustedHosts.IsTrustedUrl(cfg, url, false)) return false;
+                int status;
+                string err;
+                byte[] zipBytes = Http.DownloadBytes(url, 120000, out status, out err);
+                if (zipBytes == null)
+                {
+                    AgentLog.Write("Componente da pasta do Nexus Vault: download falhou ({0}) {1}", status, Http.Brief(err));
+                    return false;
+                }
+                byte[] exe;
+                using (MemoryStream ms = new MemoryStream(zipBytes))
+                using (ZipArchive zip = new ZipArchive(ms, ZipArchiveMode.Read))
+                {
+                    exe = AgentUpdater.ReadRootEntry(zip, FileName, MaxBytes);
+                }
+                if (!Verified(exe))
+                {
+                    AgentLog.Write("O pacote publicado e de outra versao do agente: o componente da pasta do Nexus Vault vem na proxima atualizacao.");
+                    return false;
+                }
+                return Install(exe);
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Componente da pasta do Nexus Vault: {0}", ex.Message);
+                return false;
+            }
+        }
+
+        private static bool AnyRunning()
+        {
+            Process[] all = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(FileName));
+            foreach (Process p in all) p.Dispose();
+            return all.Length > 0;
+        }
+
+        private static int ConnectedFolders()
+        {
+            using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (RegistryKey roots = hklm.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"))
+            {
+                int count = 0;
+                if (roots != null)
+                {
+                    foreach (string id in roots.GetSubKeyNames())
+                    {
+                        if (id.StartsWith("NexusVault!", StringComparison.OrdinalIgnoreCase)) count++;
+                    }
+                }
+                return count;
+            }
+        }
+
+        /// <summary>
+        /// Desinstalacao: sem o motor, os arquivos que estao so na nuvem nao abririam mais.
+        /// Cada bandeja aberta transforma a pasta do seu usuario em arquivos comuns.
+        /// </summary>
+        public static void WaitForUsersToDisconnect()
+        {
+            try
+            {
+                if (ConnectedFolders() == 0) return;
+                File.WriteAllText(AgentPaths.UninstallFlag, DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
+                // Quem nao esta com a sessao aberta nao responde: 10 s sem nenhum motor ativo e segue.
+                DateTime limit = DateTime.UtcNow.AddSeconds(60);
+                int quiet = 0;
+                while (DateTime.UtcNow < limit && quiet < 10 && ConnectedFolders() > 0)
+                {
+                    Thread.Sleep(1000);
+                    quiet = AnyRunning() ? 0 : quiet + 1;
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Desconectar a pasta do Nexus Vault: {0}", ex.Message);
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Motor do agente (servico e bandeja)
     // -------------------------------------------------------------------------
@@ -4985,6 +5822,7 @@ namespace NexusITAM
         void ShowSession(bool active, string operatorName);
         void ShowMessage(string title, string text);
         void LockScreen();
+        void OnVaultAuthorizationChanged();
     }
 
     internal class RemoteSessionState
@@ -5073,6 +5911,7 @@ namespace NexusITAM
         private DateTime _wsBackoffUntil = DateTime.MinValue;
         private DateTime _lastTraySpawnAttempt = DateTime.MinValue;
         private DateTime _lastProcessEnforceAt = DateTime.MinValue;
+        private DateTime _vaultEngineDueAt = DateTime.MinValue;
         private DateTime _awakeUntil = DateTime.MinValue;
         private DateTime _localAwakeUntil = DateTime.MinValue;
         private DateTime _displayWakeUntil = DateTime.MinValue;
@@ -5085,6 +5924,7 @@ namespace NexusITAM
         private volatile bool _commandRunning;
         private volatile bool _firestoreFrameWriting;
         private volatile bool _revoked;
+        private volatile bool _vaultAuthorized;
         private bool _verified;
         private RelayWebSocket _relayWs;
         private readonly object _wsSync = new object();
@@ -5121,6 +5961,7 @@ namespace NexusITAM
 
         public bool Enrolled { get { return _cred != null; } }
         public bool Revoked { get { return _revoked; } }
+        public bool VaultAuthorized { get { return _vaultAuthorized && !LocalPolicy.DisableVaultSync; } }
         public string TenantId { get { return _cred != null ? _cred.tenantId : _cfg.tenantId; } }
         public bool SessionActive { get { return _session.Active; } }
         public string SessionOperator { get { return _session.Operator; } }
@@ -5161,6 +6002,7 @@ namespace NexusITAM
                     snap.remoteAccess = _policy.RemoteAccess;
                     snap.keepAwakeOnAc = _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake;
                     snap.accessControlActive = AccessPolicyEnforcer.IsEffectivelyActive(_policy.AccessRestrictions);
+                    snap.vaultAuthorized = _vaultAuthorized;
                     snap.blockedDomainsCount = AccessPolicyEnforcer.LastBlockedDomainsCount;
                     snap.powerSource = PowerManager.PowerSourceLabel();
                     snap.inventoryRunning = inventoryRunning;
@@ -5194,11 +6036,21 @@ namespace NexusITAM
             if (snap == null) return;
             lock (_sync) _serviceHealth = snap;
 
+            string trustReason;
+            bool inMachineDir = string.Equals(AgentPaths.DataDir, AgentPaths.MachineDir, StringComparison.OrdinalIgnoreCase);
+            bool trustStatusFile = !inMachineDir || TrustedFile.IsAdminControlled(AgentPaths.StatusFile, out trustReason);
+            bool nextVaultAuth = trustStatusFile && snap.vaultAuthorized;
+            if (nextVaultAuth != _vaultAuthorized)
+            {
+                _vaultAuthorized = nextVaultAuth;
+                if (_ui != null) _ui.OnVaultAuthorizationChanged();
+            }
+
             if (_ui != null)
             {
                 if (snap.inventoryRunning)
                 {
-                    _ui.SetSyncText("Coletando inventario...");
+                    _ui.SetSyncText("Coletando inventário...");
                 }
                 else
                 {
@@ -5209,7 +6061,7 @@ namespace NexusITAM
                         string when = local.Date == DateTime.Now.Date
                             ? "hoje as " + local.ToString("HH:mm", CultureInfo.InvariantCulture)
                             : local.ToString("dd/MM HH:mm", CultureInfo.InvariantCulture);
-                        _ui.SetSyncText("Inventario atualizado " + when);
+                        _ui.SetSyncText("Inventário atualizado " + when);
                     }
                 }
             }
@@ -5228,7 +6080,7 @@ namespace NexusITAM
                     string suffix = hb.HasValue
                         ? "Ultimo sinal as " + hb.Value.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "."
                         : "Servico ativo e conectado.";
-                    SetStatus("CONECTADO", Color.FromArgb(52, 211, 153), "Servico NexusITAMAgent online. " + suffix);
+                    SetStatus("CONECTADO", Color.FromArgb(52, 211, 153), "Serviço NexusITAMAgent online. " + suffix);
                 }
             }
         }
@@ -5241,7 +6093,7 @@ namespace NexusITAM
             _policyAt = DateTime.MinValue;
             _forceHeartbeat = true;
             _lastControlPoll = DateTime.MinValue;
-            SetStatus("RECONECTANDO", Color.FromArgb(251, 191, 36), "Verificando conexao com a nuvem...");
+            SetStatus("RECONECTANDO", Color.FromArgb(251, 191, 36), "Verificando a conexão com a nuvem...");
             _kick.Set();
         }
 
@@ -5547,7 +6399,7 @@ namespace NexusITAM
         {
             if (_cred == null)
             {
-                SetStatus("NAO CONECTADO", Color.FromArgb(251, 191, 36), "Computador ainda nao conectado a empresa.");
+                SetStatus("NÃO CONECTADO", Color.FromArgb(251, 191, 36), "Computador ainda não conectado à empresa.");
                 return 5000;
             }
             if (_revoked)
@@ -5577,6 +6429,12 @@ namespace NexusITAM
                         AgentLog.Write("Bandeja iniciada automaticamente na sessao interativa do colaborador.");
                     }
                 }
+            }
+
+            if (_isService && _vaultAuthorized && now >= _vaultEngineDueAt)
+            {
+                _vaultEngineDueAt = now.AddHours(6);
+                ThreadPool.QueueUserWorkItem(delegate { VaultEngine.EnsureInstalled(_cfg); });
             }
 
             if (!telemetry) ReadWakeFile();
@@ -5665,7 +6523,7 @@ namespace NexusITAM
             if (serviceOnline)
             {
                 SetStatus("CONECTADO", Color.FromArgb(52, 211, 153),
-                    "Servico online; sincronizando canal da bandeja em " + seconds + " s.");
+                    "Serviço online; sincronizando canal da bandeja em " + seconds + " s.");
             }
             else if (status == 429)
             {
@@ -5675,8 +6533,8 @@ namespace NexusITAM
             }
             else
             {
-                SetStatus("SEM CONEXAO", Color.FromArgb(248, 113, 113),
-                    "Sem comunicacao com a nuvem (" + (status == 0 ? "rede" : status.ToString(CultureInfo.InvariantCulture)) + "). Nova tentativa em " + seconds + " s.");
+                SetStatus("SEM CONEXÃO", Color.FromArgb(248, 113, 113),
+                    "Sem comunicação com a nuvem (" + (status == 0 ? "rede" : status.ToString(CultureInfo.InvariantCulture)) + "). Nova tentativa em " + seconds + " s.");
             }
             AgentLog.Write("Falha {0} ({1}); nova tentativa em {2} s. {3}", _failures, status, seconds, _cloud.LastError);
         }
@@ -5689,12 +6547,12 @@ namespace NexusITAM
             {
                 WriteHealthSnapshot(true, _inventoryRunning, "");
             }
-            if (_session.Active) SetStatus("EM ACESSO REMOTO", Color.FromArgb(216, 180, 254), "Sessao remota em andamento.");
+            if (_session.Active) SetStatus("EM ACESSO REMOTO", Color.FromArgb(216, 180, 254), "Sessão remota em andamento.");
             else
             {
                 string detail = DoesTelemetry()
-                    ? "Conectado a nuvem do Nexus ITAM (ultimo sinal " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ")."
-                    : "Conectado a nuvem do Nexus ITAM (servico e bandeja sincronizados).";
+                    ? "Conectado à nuvem do Nexus ITAM (último sinal " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ")."
+                    : "Conectado à nuvem do Nexus ITAM (serviço e bandeja sincronizados).";
                 SetStatus("CONECTADO", Color.FromArgb(52, 211, 153), detail);
             }
         }
@@ -5861,7 +6719,9 @@ namespace NexusITAM
             caps["service"] = _isService || ServiceRunning();
             caps["remoteAccess"] = _policy.RemoteAccess;
             caps["commands"] = _policy.CommandsEnabled;
-            caps["vaultDesktopSync"] = true;
+            caps["vaultAuthorized"] = _vaultAuthorized;
+            caps["vaultDesktopSync"] = _vaultAuthorized;
+            caps["vaultFolder"] = _vaultAuthorized && VaultEngine.Known && !LocalPolicy.DisableVaultSync;
             caps["multiMonitor"] = RemoteDesktop.MonitorCount;
             caps["clipboardPaste"] = true;
             caps["relayToken"] = true;
@@ -5870,6 +6730,7 @@ namespace NexusITAM
             caps["verifiedUpdate"] = true;
             caps["wakeOnLan"] = true;
             caps["wakeDisplay"] = true;
+            caps["deviceOptimizer"] = true;
             caps["keepAwakeOnAc"] = _policy.KeepAwakeOnAc && !LocalPolicy.DisableKeepAwake;
             caps["adaptiveHeartbeat"] = true;
             caps["economyMode"] = economyMode ?? "normal";
@@ -5892,7 +6753,7 @@ namespace NexusITAM
             f["topProcesses"] = _cachedTopProcesses;
 
             int status;
-            RemoteDoc doc = _cloud.Patch("agentDevices", DocId(), f, TelemetryFields, new string[] { "consoleWakeAt" }, 20000, out status);
+            RemoteDoc doc = _cloud.Patch("agentDevices", DocId(), f, TelemetryFields, new string[] { "consoleWakeAt", "vaultAccess" }, 20000, out status);
             _lastHeartbeat = DateTime.UtcNow;
             // Jitter +/- 10% para espalhar os envios da frota e evitar picos simultaneos no Firestore.
             _jitterFactor = 0.90 + (_rng.NextDouble() * 0.20);
@@ -5901,6 +6762,14 @@ namespace NexusITAM
                 if (status == 403) _verified = false;
                 NoteFailure(status);
                 return;
+            }
+            bool nextVaultAuth = Json.Bool(Json.Map(doc.Fields, "vaultAccess"), "enabled", false);
+            if (nextVaultAuth != _vaultAuthorized)
+            {
+                _vaultAuthorized = nextVaultAuth;
+                AgentLog.Write("Autorizacao do Nexus Vault atualizada pelo console: {0}.", _vaultAuthorized ? "AUTORIZADO" : "BLOQUEADO");
+                if (_vaultAuthorized) _vaultEngineDueAt = DateTime.MinValue;
+                if (_ui != null) _ui.OnVaultAuthorizationChanged();
             }
             NoteSuccess();
             ApplyWake(Json.Time(Json.Str(doc.Fields, "consoleWakeAt")));
@@ -6124,7 +6993,8 @@ namespace NexusITAM
 
         private void PublishResult(string id, string type, string command, string output, int exitCode)
         {
-            if (output != null && output.Length > 12000) output = output.Substring(0, 12000) + "\r\n... [saida truncada]";
+            int maxLen = type == "optimize_device" ? 42000 : 12000;
+            if (output != null && output.Length > maxLen) output = output.Substring(0, maxLen) + "\r\n... [saida truncada]";
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["commandId"] = id;
             res["type"] = type;
@@ -6949,7 +7819,7 @@ namespace NexusITAM
 
         private string RunInventory()
         {
-            if (_ui != null) _ui.SetSyncText("Coletando inventario...");
+            if (_ui != null) _ui.SetSyncText("Coletando inventário...");
             WriteHealthSnapshot(_failures == 0, true, "");
             Dictionary<string, object> payload = null;
             string source;
@@ -6994,7 +7864,7 @@ namespace NexusITAM
                 _inventoryDueAt = DateTime.UtcNow.AddHours(InventoryHours);
                 WriteHealthSnapshot(true, false, "");
                 AgentLog.Write("Inventario enviado ({0}).", source);
-                if (_ui != null) _ui.SetSyncText("Inventario enviado as " + DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture));
+                if (_ui != null) _ui.SetSyncText("Inventário enviado às " + DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture));
                 return string.Format(
                     CultureInfo.InvariantCulture,
                     "Coleta completa de inventario concluida e sincronizada com a nuvem!\r\nHost: {0} | Patrimonio: {1} | Serial: {2}\r\nIP: {3} | SO: {4} | Fonte: {5}",
@@ -7011,7 +7881,7 @@ namespace NexusITAM
                 _inventoryDueAt = DateTime.UtcNow.AddMinutes(30);
                 WriteHealthSnapshot(_failures == 0, false, _cloud != null ? _cloud.LastError : "Falha no inventario");
                 AgentLog.Write("Falha ao enviar inventario ({0}): {1}", status, _cloud.LastError);
-                if (_ui != null) _ui.SetSyncText("Falha ao enviar inventario; nova tentativa em 30 min.");
+                if (_ui != null) _ui.SetSyncText("Falha ao enviar inventário; nova tentativa em 30 min.");
                 return string.Format(CultureInfo.InvariantCulture, "Falha ao enviar inventario ({0}): {1}", status, _cloud.LastError);
             }
         }
@@ -7484,6 +8354,7 @@ namespace NexusITAM
     internal static class ProtocolRegistrar
     {
         private static readonly Regex TokenPattern = new Regex(@"^nxd_[A-Za-z0-9_-]{24,128}$", RegexOptions.Compiled);
+        private static readonly Regex PairingPattern = new Regex(@"^nsp_[A-Za-z0-9_-]{24,128}$", RegexOptions.Compiled);
 
         public static void RegisterUser(string exePath)
         {
@@ -7536,15 +8407,22 @@ namespace NexusITAM
             }
         }
 
-        public static bool ParseVaultUri(string rawUri, out string apiBase, out string token)
+        /// <summary>
+        /// nexusvault://edit?api=...&token=nxd_...     abre um arquivo no programa do PC
+        /// nexusvault://connect?api=...&code=nsp_...  conecta a pasta do Nexus Vault
+        /// </summary>
+        public static bool ParseVaultUri(string rawUri, out string kind, out string apiBase, out string secret)
         {
+            kind = "";
             apiBase = "";
-            token = "";
+            secret = "";
             if (string.IsNullOrEmpty(rawUri)) return false;
             try
             {
                 Uri uri = new Uri(rawUri.Trim().Trim('"'));
                 if (!string.Equals(uri.Scheme, AgentInfo.VaultProtocol, StringComparison.OrdinalIgnoreCase)) return false;
+                bool connect = string.Equals(uri.Host, "connect", StringComparison.OrdinalIgnoreCase);
+                kind = connect ? "connect" : "edit";
                 string q = uri.Query ?? "";
                 if (q.StartsWith("?", StringComparison.Ordinal)) q = q.Substring(1);
                 string[] pairs = q.Split('&');
@@ -7555,15 +8433,14 @@ namespace NexusITAM
                     string k = eq >= 0 ? Uri.UnescapeDataString(pair.Substring(0, eq)) : Uri.UnescapeDataString(pair);
                     string v = eq >= 0 ? Uri.UnescapeDataString(pair.Substring(eq + 1)) : "";
                     if (string.Equals(k, "api", StringComparison.OrdinalIgnoreCase)) apiBase = v.Trim().TrimEnd('/');
-                    else if (string.Equals(k, "token", StringComparison.OrdinalIgnoreCase)) token = v.Trim();
+                    else if (string.Equals(k, connect ? "code" : "token", StringComparison.OrdinalIgnoreCase)) secret = v.Trim();
                 }
                 if (string.IsNullOrEmpty(apiBase)) apiBase = AgentInfo.DefaultRelayBase;
                 // Qualquer site pode abrir um link nexusvault://. So a API da propria
                 // empresa (config.json/instalador) e aceita; antes, qualquer https servia
                 // e o "arquivo" baixado era aberto direto (inclusive .exe).
                 if (!TrustedHosts.IsTrustedUrl(AgentConfig.Load(null), apiBase, true)) return false;
-                if (!TokenPattern.IsMatch(token)) return false;
-                return true;
+                return (connect ? PairingPattern : TokenPattern).IsMatch(secret);
             }
             catch
             {
@@ -7574,23 +8451,33 @@ namespace NexusITAM
         public static bool EnqueueVaultRequest(string rawUri, out string error)
         {
             error = null;
-            string apiBase, token;
-            if (!ParseVaultUri(rawUri, out apiBase, out token))
+            string kind, apiBase, secret;
+            if (!ParseVaultUri(rawUri, out kind, out apiBase, out secret))
             {
-                error = "Link de edicao Nexus Vault invalido ou nao autorizado.";
+                error = "Este link do Nexus Vault e invalido ou nao e da sua empresa.";
                 return false;
             }
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["kind"] = kind;
+            payload["apiBase"] = apiBase;
+            payload["token"] = secret;
+            return Enqueue(payload, out error);
+        }
+
+        /// <summary>Entrega um pedido a bandeja (outro processo, mesmo usuario).</summary>
+        public static bool Enqueue(Dictionary<string, object> payload, out string error)
+        {
+            error = null;
             try
             {
                 Directory.CreateDirectory(AgentPaths.VaultInboxDir);
-                Dictionary<string, object> payload = new Dictionary<string, object>();
-                payload["apiBase"] = apiBase;
-                payload["token"] = token;
                 payload["queuedAt"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
                 string tmpFile = Path.Combine(AgentPaths.VaultInboxDir, "req-" + Guid.NewGuid().ToString("N") + ".json.tmp");
                 string finalFile = tmpFile.Substring(0, tmpFile.Length - 4);
                 File.WriteAllText(tmpFile, Json.Serializer.Serialize(payload), new UTF8Encoding(false));
                 File.Move(tmpFile, finalFile);
+                // O clique foi neste processo; quem mostra a janela e a bandeja.
+                NativeMethods.AllowSetForegroundWindow(-1);
                 try
                 {
                     using (EventWaitHandle ev = EventWaitHandle.OpenExisting(AgentInfo.VaultEventName, EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize))
@@ -7603,7 +8490,7 @@ namespace NexusITAM
             }
             catch (Exception ex)
             {
-                error = "Falha ao enfileirar abertura no Nexus Vault: " + ex.Message;
+                error = "Nao foi possivel falar com o Nexus ITAM na bandeja: " + ex.Message;
                 return false;
             }
         }
@@ -7647,11 +8534,13 @@ namespace NexusITAM
     {
         void OnVaultSyncChanged(int activeCount, string summaryLine);
         void ShowVaultBalloon(string title, string text, ToolTipIcon icon);
+        void OnVaultConnectRequested(string apiBase, string code);
     }
 
     internal class VaultSyncManager
     {
         private readonly IVaultSyncUi _ui;
+        private readonly Func<bool> _vaultAuthorized;
         private readonly object _lock = new object();
         private readonly List<VaultEditJob> _jobs = new List<VaultEditJob>();
         private EventWaitHandle _inboxEvent;
@@ -7659,9 +8548,10 @@ namespace NexusITAM
         private volatile bool _running;
         private string _lastStatusLine = "Pronto para sincronizar planilhas e documentos no Excel/PC";
 
-        public VaultSyncManager(IVaultSyncUi ui)
+        public VaultSyncManager(IVaultSyncUi ui, Func<bool> vaultAuthorized)
         {
             _ui = ui;
+            _vaultAuthorized = vaultAuthorized;
         }
 
         public void Start()
@@ -7813,9 +8703,20 @@ namespace NexusITAM
                     try { File.Delete(file); } catch { }
                     Dictionary<string, object> obj = Json.ParseObject(raw);
                     if (obj == null) continue;
+                    string kind = Json.Str(obj, "kind");
+                    if (kind == "notice")
+                    {
+                        if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault", Json.Str(obj, "text"), ToolTipIcon.Info);
+                        continue;
+                    }
                     string apiBase = Json.Str(obj, "apiBase");
                     string token = Json.Str(obj, "token");
                     if (string.IsNullOrEmpty(apiBase) || string.IsNullOrEmpty(token)) continue;
+                    if (kind == "connect")
+                    {
+                        if (_ui != null) _ui.OnVaultConnectRequested(apiBase, token);
+                        continue;
+                    }
                     StartEditJob(apiBase, token);
                 }
                 catch (Exception ex)
@@ -7852,6 +8753,18 @@ namespace NexusITAM
 
         private void StartEditJob(string apiBase, string token)
         {
+            if (_vaultAuthorized != null && !_vaultAuthorized())
+            {
+                AgentLog.Write("VaultSync recusado: notebook nao autorizado no console da TI.");
+                EventAudit.Write(EventAudit.VaultRefused, EventLogEntryType.Warning,
+                    "Abertura nexusvault://edit recusada: este computador nao esta autorizado no console da TI para acessar o Nexus Vault.");
+                if (_ui != null)
+                {
+                    _ui.ShowVaultBalloon("Nexus Vault bloqueado",
+                        "Este computador não está autorizado no console da TI para acessar o Nexus Vault.", ToolTipIcon.Warning);
+                }
+                return;
+            }
             lock (_lock)
             {
                 foreach (VaultEditJob existing in _jobs)
@@ -7875,9 +8788,9 @@ namespace NexusITAM
             HttpResult metaRes = Http.Send("GET", baseUrl + "/status", null, null, null, 20000);
             if (metaRes.Status != 200)
             {
-                string msg = "Nao foi possivel abrir o arquivo (HTTP " + metaRes.Status + "). Verifique se a sessao ainda esta ativa.";
+                string msg = "Não foi possível abrir o arquivo (HTTP " + metaRes.Status + "). Verifique se a sessão ainda esta ativa.";
                 AgentLog.Write("VaultSync meta falhou: {0} {1}", metaRes.Status, Http.Brief(metaRes.Body));
-                if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault Auto-Sync", msg, ToolTipIcon.Warning);
+                if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault", msg, ToolTipIcon.Warning);
                 return;
             }
 
@@ -7890,7 +8803,7 @@ namespace NexusITAM
                 EventAudit.Write(EventAudit.VaultRefused, EventLogEntryType.Warning, "Abertura nexusvault:// recusada: tipo de arquivo bloqueado (" + fileName + ").");
                 if (_ui != null)
                 {
-                    _ui.ShowVaultBalloon("Nexus Vault Auto-Sync", "Por seguranca, so documentos (Excel, Word, PDF...) abrem pela edicao sincronizada. '" + fileName + "' foi bloqueado.", ToolTipIcon.Warning);
+                    _ui.ShowVaultBalloon("Nexus Vault", "Por segurança, só documentos (Excel, Word, PDF...) abrem pela edição sincronizada. '" + fileName + "' foi bloqueado.", ToolTipIcon.Warning);
                 }
                 return;
             }
@@ -7901,7 +8814,7 @@ namespace NexusITAM
             if (dlStatus != 200 || fileBytes == null)
             {
                 AgentLog.Write("VaultSync download falhou ({0}): {1}", dlStatus, Http.Brief(dlErr));
-                if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault Auto-Sync", "Falha ao baixar '" + fileName + "' da VPS (" + dlStatus + ").", ToolTipIcon.Error);
+                if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault", "Falha ao baixar '" + fileName + "' do cofre (" + dlStatus + ").", ToolTipIcon.Error);
                 return;
             }
 
@@ -7967,19 +8880,19 @@ namespace NexusITAM
             catch (Exception ex)
             {
                 AgentLog.Write("Falha ao abrir programa padrao para {0}: {1}", fileName, ex.Message);
-                if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault Auto-Sync", "Arquivo baixado, mas nao ha programa padrao para abrir '" + fileName + "'.", ToolTipIcon.Warning);
+                if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault", "Arquivo baixado, mas não há programa padrão para abrir '" + fileName + "'.", ToolTipIcon.Warning);
             }
 
             lock (_lock)
             {
                 _jobs.Add(job);
-                _lastStatusLine = "Editando '" + fileName + "' (v" + currentVersion + ") - Ctrl+S sincroniza na VPS";
+                _lastStatusLine = "Editando '" + fileName + "' (v" + currentVersion + ") - Ctrl+S sincroniza no cofre";
             }
             AgentLog.Write("VaultSync aberto: {0} -> {1} (v{2}, {3} bytes)", fileName, localPath, currentVersion, fileBytes.Length);
             NotifyUi();
             if (_ui != null)
             {
-                _ui.ShowVaultBalloon("Nexus Vault Auto-Sync", "'" + fileName + "' aberto! Cada Ctrl+S salva automaticamente na VPS.", ToolTipIcon.Info);
+                _ui.ShowVaultBalloon("Nexus Vault", "'" + fileName + "' aberto! Cada Ctrl+S salva automaticamente no cofre.", ToolTipIcon.Info);
             }
         }
 
@@ -8013,7 +8926,7 @@ namespace NexusITAM
                             job.SessionLostNotified = true;
                             if (_ui != null)
                             {
-                                _ui.ShowVaultBalloon("Nexus Vault - Edicao encerrada", "A sessao de '" + job.FileName + "' expirou. Ao fechar o arquivo, suas alteracoes ficam guardadas em Documentos\\" + PendingFolderName + ".", ToolTipIcon.Warning);
+                                _ui.ShowVaultBalloon("Nexus Vault - Edição encerrada", "A sessão de '" + job.FileName + "' expirou. Ao fechar o arquivo, suas alterações ficam guardadas em Documentos\\" + PendingFolderName + ".", ToolTipIcon.Warning);
                             }
                         }
                         continue;
@@ -8191,11 +9104,11 @@ namespace NexusITAM
                     job.SyncCount++;
                     job.LastSyncedLocal = DateTime.Now;
                     WriteSessionMeta(job);
-                    string summary = "Salvo na VPS: '" + job.FileName + "' (v" + nextVer + " as " + job.LastSyncedLocal.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ")";
+                    string summary = "Salvo no cofre: '" + job.FileName + "' (v" + nextVer + " as " + job.LastSyncedLocal.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ")";
                     lock (_lock) _lastStatusLine = summary;
                     AgentLog.Write("VaultSync {0}", summary);
                     NotifyUi();
-                    if (_ui != null) _ui.ShowVaultBalloon("Salvo na VPS - Nexus Vault", "'" + job.FileName + "' sincronizado (versao " + nextVer + ").", ToolTipIcon.Info);
+                    if (_ui != null) _ui.ShowVaultBalloon("Salvo no Nexus Vault", "'" + job.FileName + "' sincronizado (versão " + nextVer + ").", ToolTipIcon.Info);
                     return VaultUploadOutcome.Uploaded;
                 }
                 if (res != null && (res.Status == 410 || res.Status == 404))
@@ -8211,7 +9124,7 @@ namespace NexusITAM
                 }
                 int st = res != null ? res.Status : 0;
                 AgentLog.Write("VaultSync upload falhou ({0}) para {1}: {2}", st, job.FileName, res != null ? Http.Brief(res.Body) : "");
-                if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault Auto-Sync", "Falha ao salvar '" + job.FileName + "' na VPS (" + st + "). Sera tentado novamente.", ToolTipIcon.Warning);
+                if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault", "Falha ao salvar '" + job.FileName + "' no cofre (" + st + "). Será tentado novamente.", ToolTipIcon.Warning);
                 job.Dirty = true;
                 job.LastChangeSignalUtc = DateTime.UtcNow.AddSeconds(5);
                 return VaultUploadOutcome.Failed;
@@ -8271,17 +9184,17 @@ namespace NexusITAM
                 if (kept == null)
                 {
                     AgentLog.Write("VaultSync: nao foi possivel guardar copia de {0}; pasta da sessao mantida em {1}.", job.FileName, job.SessionDir);
-                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Alteracoes nao salvas", "'" + job.FileName + "' nao foi salvo na nuvem. O arquivo continua em " + job.SessionDir + ".", ToolTipIcon.Error);
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Alterações não salvas", "'" + job.FileName + "' não foi salvo na nuvem. O arquivo continua em " + job.SessionDir + ".", ToolTipIcon.Error);
                     return;
                 }
                 if (outcome == VaultUploadOutcome.Failed)
                 {
                     EnqueuePendingUpload(job, kept);
-                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Envio pendente", "'" + job.FileName + "' ainda nao foi salvo na nuvem (sem conexao?). Vamos tentar de novo sozinhos; uma copia esta em Documentos\\" + PendingFolderName + ".", ToolTipIcon.Warning);
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Envio pendente", "'" + job.FileName + "' ainda não foi salvo na nuvem (sem conexão?). Vamos tentar de novo sozinhos; uma cópia está em Documentos\\" + PendingFolderName + ".", ToolTipIcon.Warning);
                 }
                 else
                 {
-                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Alteracoes nao salvas", "A sessao de '" + job.FileName + "' foi encerrada antes do envio. Suas alteracoes estao em Documentos\\" + PendingFolderName + ": envie pelo portal.", ToolTipIcon.Warning);
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Alterações não salvas", "A sessão de '" + job.FileName + "' foi encerrada antes do envio. Suas alterações estão em Documentos\\" + PendingFolderName + ": envie pelo portal.", ToolTipIcon.Warning);
                 }
             }
 
@@ -8295,12 +9208,12 @@ namespace NexusITAM
                 return;
             }
 
-            string doneLine = "Edicao finalizada: '" + job.FileName + "' (v" + job.CurrentVersion + ") desbloqueado na VPS";
+            string doneLine = "Edição finalizada: '" + job.FileName + "' (v" + job.CurrentVersion + ") desbloqueado no cofre";
             lock (_lock) _lastStatusLine = doneLine;
             AgentLog.Write("VaultSync finalizado: {0} (v{1}, {2} salvamento(s))", job.FileName, job.CurrentVersion, job.SyncCount);
             if (!silent && _ui != null)
             {
-                _ui.ShowVaultBalloon("Nexus Vault - Concluido", "'" + job.FileName + "' salvo e desbloqueado no servidor.", ToolTipIcon.Info);
+                _ui.ShowVaultBalloon("Nexus Vault - Concluído", "'" + job.FileName + "' salvo e desbloqueado no servidor.", ToolTipIcon.Info);
             }
         }
 
@@ -8534,13 +9447,13 @@ namespace NexusITAM
                     try { File.Delete(p.KeptPath); } catch { }
                     done.Add(p);
                     AgentLog.Write("VaultSync pendente enviado: {0}", p.FileName);
-                    if (_ui != null) _ui.ShowVaultBalloon("Salvo na VPS - Nexus Vault", "'" + p.FileName + "' que estava pendente foi salvo na nuvem.", ToolTipIcon.Info);
+                    if (_ui != null) _ui.ShowVaultBalloon("Salvo no Nexus Vault", "'" + p.FileName + "' que estava pendente foi salvo na nuvem.", ToolTipIcon.Info);
                 }
                 else if (res != null && (res.Status == 410 || res.Status == 404 || res.Status == 423 || res.Status == 400))
                 {
                     done.Add(p);
                     AgentLog.Write("VaultSync pendente recusado ({0}) para {1}; copia mantida em {2}.", res.Status, p.FileName, p.KeptPath);
-                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Envio manual necessario", "Nao foi possivel enviar '" + p.FileName + "' automaticamente. A copia esta em " + p.KeptPath + ": envie pelo portal.", ToolTipIcon.Warning);
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Envio manual necessário", "Não foi possível enviar '" + p.FileName + "' automaticamente. A cópia está em " + p.KeptPath + ": envie pelo portal.", ToolTipIcon.Warning);
                 }
                 else
                 {
@@ -8549,7 +9462,7 @@ namespace NexusITAM
                     if (now - p.QueuedUtc > TimeSpan.FromHours(4))
                     {
                         done.Add(p);
-                        if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Envio manual necessario", "'" + p.FileName + "' continua sem conexao com a nuvem. A copia esta em " + p.KeptPath + ".", ToolTipIcon.Warning);
+                        if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Envio manual necessário", "'" + p.FileName + "' continua sem conexão com a nuvem. A cópia está em " + p.KeptPath + ".", ToolTipIcon.Warning);
                     }
                     else
                     {
@@ -8594,7 +9507,7 @@ namespace NexusITAM
                     if (kept == null) continue; // mantém a pasta intacta
                     EnqueuePendingUpload(job, kept);
                     AgentLog.Write("VaultSync recuperado apos reinicio: {0}", job.FileName);
-                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Edicao recuperada", "Alteracoes em '" + job.FileName + "' que nao tinham sido enviadas foram recuperadas e serao salvas na nuvem.", ToolTipIcon.Info);
+                    if (_ui != null) _ui.ShowVaultBalloon("Nexus Vault - Edição recuperada", "Alterações em '" + job.FileName + "' que não tinham sido enviadas foram recuperadas e serão salvas na nuvem.", ToolTipIcon.Info);
                 }
                 else if (TrustedHosts.IsTrustedUrl(AgentConfig.Load(null), job.ApiBase, true))
                 {
@@ -8650,6 +9563,835 @@ namespace NexusITAM
                 line = _lastStatusLine;
             }
             _ui.OnVaultSyncChanged(count, line);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pasta do Nexus Vault no Explorer (arquivos sob demanda, como o OneDrive)
+    //
+    // Quem sincroniza e o NexusVaultSync.exe. A bandeja so o supervisiona: liga
+    // escondido, le os eventos (uma linha JSON por evento) e manda ordens pela
+    // entrada padrao. Se a bandeja fechar, a entrada acaba e ele encerra sozinho.
+    // -------------------------------------------------------------------------
+
+    internal sealed class VaultFolderEntry
+    {
+        public string Kind = "";
+        public string Path = "";      // relativo a pasta
+        public string Message = "";
+        public DateTime At;           // hora local
+    }
+
+    /// <summary>Retrato da pasta para a tela. Depois de publicado nao muda.</summary>
+    internal sealed class VaultFolderStatus
+    {
+        // disconnected, unavailable, blocked, busy ou o que o motor informa: starting,
+        // up_to_date, syncing, paused, offline, attention, revoked, folder_missing, stopped
+        public string State = "disconnected";
+        public string BusyText = "";
+        public string Error = "";
+        public string PauseReason = "";
+        public DateTime? PausedUntil;
+        public string Root = "";
+        public string Owner = "";
+        public string DisplayName = "";
+        public string Server = "";
+        public string LogPath = "";
+        public int Uploads;
+        public int Downloads;
+        public int Queued;
+        public int Pending;
+        public int Items;
+        public long BytesDone;
+        public long BytesTotal;
+        public string CurrentFile = "";
+        public int IssueCount;
+        public long UsedBytes;
+        public long QuotaBytes;
+        public DateTime? LastSync;
+        public VaultFolderEntry[] Issues = new VaultFolderEntry[0];
+        public VaultFolderEntry[] Activity = new VaultFolderEntry[0];
+
+        public bool Connected { get { return Root.Length > 0; } }
+
+        /// <summary>O motor esta rodando e aceita ordens (pausar, sincronizar)?</summary>
+        public bool Live
+        {
+            get
+            {
+                return State == "starting" || State == "up_to_date" || State == "syncing" || State == "paused" ||
+                    State == "offline" || State == "attention" || State == "folder_missing";
+            }
+        }
+
+        public VaultFolderStatus With(string state)
+        {
+            VaultFolderStatus s = (VaultFolderStatus)MemberwiseClone();
+            s.State = state;
+            return s;
+        }
+    }
+
+    internal interface IVaultFolderUi
+    {
+        void OnVaultFolderChanged(VaultFolderStatus status);
+        void ShowVaultBalloon(string title, string text, ToolTipIcon icon);
+        void ShowVaultMessage(string text, MessageBoxIcon icon);
+        void OpenInExplorer(string path, bool select);
+        /// <summary>Mostra de quem e a conta e onde fica a pasta. Null: a pessoa desistiu.</summary>
+        string ConfirmVaultConnect(string name, string email, string company);
+    }
+
+    internal sealed class VaultFolderManager
+    {
+        private const int ExitRevoked = 3;
+        private const int ExitWiped = 4;
+        private const int MaxActivity = 40;
+        private static readonly int[] RestartSeconds = { 5, 30, 120, 600 };
+
+        private readonly IVaultFolderUi _ui;
+        private readonly Func<string> _tenantId;
+        private readonly Func<bool> _vaultAuthorized;
+        private readonly object _sync = new object();
+        private readonly object _sendSync = new object();
+        private readonly object _lifecycle = new object(); // quem liga e desliga o motor
+        private readonly AutoResetEvent _wake = new AutoResetEvent(false);
+        private readonly List<VaultFolderEntry> _activity = new List<VaultFolderEntry>();
+        private VaultFolderStatus _status = new VaultFolderStatus();
+        private Thread _thread;
+        private Process _engine;
+        private DateTime _startedAt = DateTime.MinValue;
+        private DateTime _nextStartAt = DateTime.MinValue;
+        private DateTime _nextLoadAt = DateTime.MinValue;
+        private int _failures;
+        private int _busy;
+        private bool _loaded;
+        private bool _revokedNotified;
+        private volatile bool _muted;                      // eventos de um motor que esta saindo
+        private volatile bool _running;
+
+        public VaultFolderManager(IVaultFolderUi ui, Func<string> tenantId, Func<bool> vaultAuthorized)
+        {
+            _ui = ui;
+            _tenantId = tenantId;
+            _vaultAuthorized = vaultAuthorized;
+        }
+
+        public void NotifyAuthorizationChanged()
+        {
+            _nextLoadAt = DateTime.MinValue;
+            _wake.Set();
+        }
+
+        public VaultFolderStatus Status
+        {
+            get { lock (_sync) return _status; }
+        }
+
+        private bool Busy { get { return Interlocked.CompareExchange(ref _busy, 0, 0) != 0; } }
+
+        public void Start()
+        {
+            if (_running) return;
+            _running = true;
+            _thread = new Thread(Loop);
+            _thread.IsBackground = true;
+            _thread.Name = "VaultFolder";
+            _thread.Start();
+        }
+
+        public void Stop()
+        {
+            if (!_running) return;
+            _running = false;
+            _wake.Set();
+            if (_thread != null) _thread.Join(3000);
+            StopEngine();
+        }
+
+        // ---- ordens da tela -------------------------------------------------
+
+        public void SyncNow() { Send("sync"); }
+        public void Pause(int minutes) { Send("pause " + minutes.ToString(CultureInfo.InvariantCulture)); }
+        public void Resume() { Send("resume"); }
+        public void RecreateFolder() { Send("recreate"); }
+
+        public void OpenFolder()
+        {
+            Reveal("");
+        }
+
+        /// <summary>Abre a pasta do item no Explorer, com ele selecionado. Vazio: a propria pasta.</summary>
+        public void Reveal(string relativePath)
+        {
+            string root = Status.Root;
+            if (root.Length == 0) return;
+            string full = string.IsNullOrEmpty(relativePath) ? root : root.TrimEnd('\\') + "\\" + relativePath;
+            bool select = full.Length > root.Length && (File.Exists(full) || Directory.Exists(full));
+            _ui.OpenInExplorer(select ? full : Directory.Exists(root) ? root : Path.GetDirectoryName(root), select);
+        }
+
+        /// <summary>Link nexusvault://connect, depois do clique em "Conectar" no portal.</summary>
+        public void Connect(string apiBase, string code)
+        {
+            RunExclusive(delegate { ConnectCore(apiBase, code); });
+        }
+
+        public void Disconnect(bool deleteLocal)
+        {
+            RunExclusive(delegate { DisconnectCore(deleteLocal); });
+        }
+
+        // Conectar e desconectar mexem no motor por fora do laco: um de cada vez.
+        private void RunExclusive(MethodInvoker action)
+        {
+            if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+            {
+                _ui.ShowVaultBalloon("Nexus Vault", "Já há uma operação em andamento nesta pasta.", ToolTipIcon.Info);
+                return;
+            }
+            Thread t = new Thread((ThreadStart)delegate
+            {
+                try
+                {
+                    lock (_lifecycle) action();
+                }
+                catch (Exception ex)
+                {
+                    AgentLog.Write("Pasta do Nexus Vault: {0}", ex);
+                    _ui.ShowVaultMessage("Não foi possível concluir: " + ex.Message, MessageBoxIcon.Warning);
+                }
+                finally
+                {
+                    if (Status.State == "busy") _loaded = false; // nao terminou: pergunta de novo ao motor
+                    _nextLoadAt = DateTime.MinValue;
+                    Interlocked.Exchange(ref _busy, 0);
+                    _wake.Set();
+                }
+            });
+            t.IsBackground = true;
+            t.Name = "VaultFolderAction";
+            t.Start();
+        }
+
+        // ---- supervisao -----------------------------------------------------
+
+        private void Loop()
+        {
+            while (_running)
+            {
+                int waitMs = 5000;
+                try
+                {
+                    if (!Busy)
+                    {
+                        lock (_lifecycle)
+                        {
+                            if (!Busy) waitMs = Tick();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AgentLog.Write("Supervisao da pasta do Nexus Vault: {0}", ex.Message);
+                }
+                _wake.WaitOne(waitMs);
+            }
+        }
+
+        private int Tick()
+        {
+            DateTime now = DateTime.UtcNow;
+            if (LocalPolicy.DisableVaultSync)
+            {
+                if (_engine != null) StopEngine();
+                VaultExplorerMenu.Unregister();
+                Publish(new VaultFolderStatus().With("blocked"));
+                _loaded = false;
+                return 15000;
+            }
+            if (_vaultAuthorized != null && !_vaultAuthorized())
+            {
+                bool wasActive = _engine != null || Status.Connected;
+                if (_engine != null) StopEngine();
+                VaultExplorerMenu.Unregister();
+                if (wasActive && Status.State != "unauthorized")
+                {
+                    AgentLog.Write("Pasta do Nexus Vault bloqueada: computador nao autorizado no console da TI.");
+                    EventAudit.Write(EventAudit.VaultRefused, EventLogEntryType.Warning,
+                        "Sincronizacao da pasta do Nexus Vault bloqueada: computador nao autorizado no console da TI.");
+                }
+                Publish(new VaultFolderStatus().With("unauthorized"));
+                _loaded = false;
+                return 5000;
+            }
+            if (!_loaded)
+            {
+                if (now < _nextLoadAt) return 5000;
+                _nextLoadAt = now.AddSeconds(60); // o servico pode estar instalando o componente
+                if (!LoadAccount()) return 5000;
+            }
+            if (!Status.Connected) return 5000;
+            if (UninstallRequested())
+            {
+                AgentLog.Write("O agente esta sendo removido: a pasta do Nexus Vault vira arquivos comuns.");
+                DisconnectCore(false);
+                return 5000;
+            }
+            if (_engine != null)
+            {
+                if (!_engine.HasExited) return 1000;
+                OnEngineExit();
+            }
+            if (Status.Connected && now >= _nextStartAt) StartEngine();
+            return 1000;
+        }
+
+        private static bool UninstallRequested()
+        {
+            try
+            {
+                FileInfo flag = new FileInfo(AgentPaths.UninstallFlag);
+                return flag.Exists && (DateTime.UtcNow - flag.LastWriteTimeUtc).TotalMinutes < 10;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>Pergunta ao motor se este usuario tem a pasta conectada.</summary>
+        private bool LoadAccount()
+        {
+            string exe = VaultEngine.Find();
+            if (exe == null)
+            {
+                Publish(new VaultFolderStatus().With("unavailable"));
+                return false;
+            }
+            string output, error;
+            int code = RunTool(exe, "status", null, 30000, out output, out error);
+            Dictionary<string, object> info = code == 0 ? Json.ParseObject(output) : null;
+            if (info == null)
+            {
+                AgentLog.Write("Situacao da pasta do Nexus Vault nao lida ({0}): {1}", code, Http.Brief(error));
+                return false;
+            }
+            _loaded = true;
+            VaultFolderStatus s = new VaultFolderStatus();
+            if (Json.Bool(info, "connected", false))
+            {
+                s.State = "starting";
+                s.Root = Json.Str(info, "root");
+                s.Owner = Json.Str(info, "owner");
+                s.DisplayName = Json.Str(info, "displayName");
+                s.Server = Json.Str(info, "server");
+                s.LogPath = Json.Str(info, "logPath");
+                VaultExplorerMenu.Register();
+            }
+            else
+            {
+                VaultExplorerMenu.Unregister();
+            }
+            Publish(s);
+            return true;
+        }
+
+        private void StartEngine()
+        {
+            string exe = VaultEngine.Find();
+            if (exe == null)
+            {
+                _nextStartAt = DateTime.UtcNow.AddSeconds(60);
+                Publish(Status.With("unavailable"));
+                return;
+            }
+            ProcessStartInfo psi = Hidden(exe, "run --events");
+            psi.RedirectStandardInput = true;
+            Process p = new Process();
+            p.StartInfo = psi;
+            p.EnableRaisingEvents = true;
+            p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { OnEngineLine(e.Data); };
+            p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+            {
+                if (!string.IsNullOrEmpty(e.Data)) AgentLog.Write("NexusVaultSync: {0}", e.Data);
+            };
+            p.Exited += delegate { _wake.Set(); };
+            _startedAt = DateTime.UtcNow;
+            _muted = false;
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            _engine = p;
+            AgentLog.Write("Pasta do Nexus Vault iniciada (processo {0}).", p.Id);
+        }
+
+        private static ProcessStartInfo Hidden(string exe, string arguments)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(exe, (arguments + " " + VaultEngine.ExtraArguments).Trim());
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            // Fora da pasta sincronizada: um programa com ela aberta impede desconectar.
+            psi.WorkingDirectory = Environment.SystemDirectory;
+            return psi;
+        }
+
+        private void OnEngineExit()
+        {
+            Process p = _engine;
+            p.WaitForExit(); // ate o ultimo evento
+            int code = p.ExitCode;
+            p.Dispose();
+            _engine = null;
+            DateTime now = DateTime.UtcNow;
+            AgentLog.Write("Pasta do Nexus Vault encerrada (codigo {0}).", code);
+            if (code == ExitWiped)
+            {
+                EventAudit.Write(EventAudit.VaultWiped, EventLogEntryType.Warning,
+                    "Pasta do Nexus Vault de " + Status.Owner + " apagada deste computador a pedido da empresa.");
+                Forget();
+                return;
+            }
+            if (code == ExitRevoked)
+            {
+                // Volta a perguntar de tempos em tempos: a ordem de apagar pode vir depois.
+                _nextStartAt = now.AddHours(1);
+                Publish(Status.With("revoked"));
+                if (!_revokedNotified)
+                {
+                    _revokedNotified = true;
+                    _ui.ShowVaultBalloon("Acesso ao Nexus Vault encerrado",
+                        "Este computador foi desconectado do cofre. Os arquivos já baixados continuam na pasta. Para voltar a sincronizar, conecte de novo pelo portal.", ToolTipIcon.Warning);
+                }
+                return;
+            }
+            _failures = (now - _startedAt).TotalMinutes >= 10 ? 0 : _failures;
+            _nextStartAt = now.AddSeconds(RestartSeconds[Math.Min(_failures, RestartSeconds.Length - 1)]);
+            _failures++;
+            Publish(Status.With("stopped"));
+        }
+
+        private void StopEngine()
+        {
+            Process p = _engine;
+            if (p == null) return;
+            _muted = true;
+            Send("stop");
+            try
+            {
+                // A sincronizacao retoma de onde parou: encerrar a forca nao perde nada.
+                if (!p.WaitForExit(8000)) p.Kill();
+                p.Dispose();
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Encerrar a pasta do Nexus Vault: {0}", ex.Message);
+            }
+            _engine = null;
+        }
+
+        private void Send(string line)
+        {
+            Process p = _engine;
+            if (p == null) return;
+            lock (_sendSync)
+            {
+                try { p.StandardInput.WriteLine(line); }
+                catch (Exception ex) { AgentLog.Write("Ordem '{0}' nao entregue a pasta do Nexus Vault: {1}", line, ex.Message); }
+            }
+        }
+
+        // ---- eventos do motor -----------------------------------------------
+
+        private void OnEngineLine(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            try
+            {
+                Dictionary<string, object> e = Json.ParseObject(line);
+                switch (Json.Str(e, "event"))
+                {
+                    case "state":
+                        if (!_muted) OnState(e);
+                        break;
+                    case "activity":
+                        if (_muted) break;
+                        lock (_sync)
+                        {
+                            _activity.Insert(0, ReadEntry(e, "at"));
+                            if (_activity.Count > MaxActivity) _activity.RemoveRange(MaxActivity, _activity.Count - MaxActivity);
+                            _status = _status.With(_status.State);
+                            _status.Activity = _activity.ToArray();
+                        }
+                        _ui.OnVaultFolderChanged(Status);
+                        break;
+                    case "notify":
+                        _ui.ShowVaultBalloon(Json.Str(e, "title"), Json.Str(e, "message"), ToolTipIcon.Info);
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Evento da pasta do Nexus Vault ignorado: {0}", ex.Message);
+            }
+        }
+
+        private static DateTime? Local(Dictionary<string, object> e, string key)
+        {
+            DateTime? utc = Json.Time(Json.Str(e, key));
+            return utc.HasValue ? (DateTime?)utc.Value.ToLocalTime() : null;
+        }
+
+        private static VaultFolderEntry ReadEntry(Dictionary<string, object> e, string timeKey)
+        {
+            VaultFolderEntry entry = new VaultFolderEntry();
+            entry.Kind = Json.Str(e, "kind");
+            entry.Path = Json.Str(e, "path");
+            entry.Message = Json.Str(e, "message");
+            entry.At = Local(e, timeKey) ?? DateTime.Now;
+            return entry;
+        }
+
+        private void OnState(Dictionary<string, object> e)
+        {
+            VaultFolderStatus s = new VaultFolderStatus();
+            s.State = Json.Str(e, "state");
+            s.Error = Json.Str(e, "error");
+            s.PauseReason = Json.Str(e, "pauseReason");
+            s.PausedUntil = Local(e, "pausedUntil");
+            s.Root = Json.Str(e, "root");
+            s.Owner = Json.Str(e, "owner");
+            s.DisplayName = Json.Str(e, "displayName");
+            s.Server = Json.Str(e, "server");
+            s.Uploads = (int)Json.Long(e, "uploads", 0);
+            s.Downloads = (int)Json.Long(e, "downloads", 0);
+            s.Queued = (int)Json.Long(e, "queued", 0);
+            s.Pending = (int)Json.Long(e, "pending", 0);
+            s.Items = (int)Json.Long(e, "items", 0);
+            s.BytesDone = Json.Long(e, "bytesDone", 0);
+            s.BytesTotal = Json.Long(e, "bytesTotal", 0);
+            s.CurrentFile = Json.Str(e, "currentFile");
+            s.IssueCount = (int)Json.Long(e, "issueCount", 0);
+            s.UsedBytes = Json.Long(e, "usedBytes", 0);
+            s.QuotaBytes = Json.Long(e, "quotaBytes", 0);
+            s.LastSync = Local(e, "lastSyncAt");
+            object raw;
+            object[] issues = e.TryGetValue("issues", out raw) ? raw as object[] : null;
+            if (issues != null)
+            {
+                List<VaultFolderEntry> list = new List<VaultFolderEntry>();
+                foreach (object o in issues)
+                {
+                    Dictionary<string, object> issue = o as Dictionary<string, object>;
+                    if (issue != null) list.Add(ReadEntry(issue, "since"));
+                }
+                s.Issues = list.ToArray();
+            }
+            lock (_sync)
+            {
+                s.LogPath = _status.LogPath;
+                s.Activity = _activity.ToArray();
+                _status = s;
+            }
+            _ui.OnVaultFolderChanged(s);
+        }
+
+        private void Publish(VaultFolderStatus s)
+        {
+            lock (_sync)
+            {
+                if (s.State == _status.State && s.Root == _status.Root && s.BusyText == _status.BusyText) return;
+                s.Activity = _activity.ToArray();
+                _status = s;
+            }
+            _ui.OnVaultFolderChanged(s);
+        }
+
+        private void PublishBusy(string text)
+        {
+            VaultFolderStatus s = Status.With("busy");
+            s.BusyText = text;
+            Publish(s);
+        }
+
+        private void Forget()
+        {
+            lock (_sync) _activity.Clear();
+            _failures = 0;
+            _nextStartAt = DateTime.MinValue;
+            _revokedNotified = false;
+            VaultExplorerMenu.Unregister();
+            Publish(new VaultFolderStatus());
+        }
+
+        // ---- conectar e desconectar -----------------------------------------
+
+        private void ConnectCore(string apiBase, string code)
+        {
+            AgentConfig cfg = AgentConfig.Load(null);
+            if (LocalPolicy.DisableVaultSync)
+            {
+                _ui.ShowVaultMessage("A TI desativou a pasta do Nexus Vault neste computador.", MessageBoxIcon.Information);
+                return;
+            }
+            if (_vaultAuthorized != null && !_vaultAuthorized())
+            {
+                EventAudit.Write(EventAudit.VaultRefused, EventLogEntryType.Warning,
+                    "Conexao da pasta do Nexus Vault recusada: computador nao autorizado no console da TI.");
+                _ui.ShowVaultMessage(
+                    "Este computador não está autorizado no console da TI para acessar o Nexus Vault.\r\n\r\n" +
+                    "Solicite ao administrador a liberação deste equipamento no console (Frota ou Cloud Vault > Computadores).",
+                    MessageBoxIcon.Information);
+                return;
+            }
+            // A fila (vault-inbox) fica no perfil do usuario: confere de novo o host.
+            if (!TrustedHosts.IsTrustedUrl(cfg, apiBase, true))
+            {
+                EventAudit.Write(EventAudit.VaultRefused, EventLogEntryType.Warning, "Pasta do Nexus Vault recusada: API fora dos hosts da empresa (" + apiBase + ").");
+                return;
+            }
+            string exe = VaultEngine.Find();
+            if (exe == null)
+            {
+                _ui.ShowVaultMessage(VaultFolderText.UnavailableHint, MessageBoxIcon.Information);
+                return;
+            }
+            if (!_loaded) LoadAccount();
+            VaultFolderStatus before = Status;
+            if (before.Connected && before.State != "revoked")
+            {
+                _ui.ShowVaultMessage("Este computador já está conectado à conta " + before.Owner + ", na pasta\r\n" + before.Root +
+                    "\r\n\r\nPara usar outra conta, desconecte esta primeiro (aba Nexus Vault do agente).", MessageBoxIcon.Information);
+                return;
+            }
+
+            string api = apiBase.TrimEnd('/') + "/api/v1/auth/sync-devices";
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["code"] = code;
+            HttpResult res = Post(api + "/pair/preview", body);
+            Dictionary<string, object> account = Json.Map(Json.ParseObject(res.Body), "account");
+            if (res.Status != 200 || account == null)
+            {
+                _ui.ShowVaultMessage(PairingProblem(res), MessageBoxIcon.Warning);
+                return;
+            }
+            string email = Json.Str(account, "email");
+            string company = Json.Str(account, "company");
+            string tenant = _tenantId() ?? "";
+            if (tenant.Length > 0 && !string.Equals(tenant, Json.Str(account, "tenantId"), StringComparison.Ordinal))
+            {
+                EventAudit.Write(EventAudit.VaultRefused, EventLogEntryType.Warning, "Pasta do Nexus Vault recusada: conta de outra empresa (" + email + ").");
+                _ui.ShowVaultMessage("Esta conta é de outra empresa e não pode ser conectada a este computador.", MessageBoxIcon.Warning);
+                return;
+            }
+            string root = _ui.ConfirmVaultConnect(Json.Str(account, "name"), email, company);
+            if (root == null) return;
+
+            PublishBusy("Conectando…");
+            string output, error;
+            // Acesso encerrado antes: solta a conexao antiga (o que foi baixado fica na pasta).
+            if (before.Connected) RunTool(exe, "disconnect", null, 600000, out output, out error);
+
+            body["name"] = Environment.MachineName;
+            body["platform"] = "windows";
+            res = Post(api + "/pair", body);
+            string token = Json.Str(Json.ParseObject(res.Body), "refreshToken");
+            if (res.Status != 201 || token.Length == 0)
+            {
+                _ui.ShowVaultMessage(PairingProblem(res), MessageBoxIcon.Warning);
+                return;
+            }
+            string args = "connect --use-existing --server " + Quote(apiBase) + " --root " + Quote(root) +
+                " --name " + Quote(Path.GetFileName(root)) + " --owner " + Quote(email);
+            int exit = RunTool(exe, args, token, 120000, out output, out error);
+            if (exit != 0)
+            {
+                // Nao deixa no portal um computador que nunca existiu
+                Dictionary<string, object> undo = new Dictionary<string, object>();
+                undo["refreshToken"] = token;
+                Post(api + "/disconnect", undo);
+                AgentLog.Write("Conectar a pasta do Nexus Vault falhou ({0}): {1}", exit, Http.Brief(error));
+                _ui.ShowVaultMessage("Não foi possível conectar a pasta.\r\n\r\n" + error.Trim(), MessageBoxIcon.Warning);
+                return;
+            }
+            EventAudit.Write(EventAudit.VaultConnected, EventLogEntryType.Information, "Pasta do Nexus Vault conectada: " + email + " em " + root + ".");
+            lock (_sync) _activity.Clear();
+            _failures = 0;
+            _nextStartAt = DateTime.MinValue;
+            _revokedNotified = false;
+            LoadAccount();
+            Reveal("");
+            _ui.ShowVaultBalloon("Sua pasta do Nexus Vault está pronta",
+                "Tudo aparece no Explorer, e cada arquivo só é baixado quando você abre. O que você salvar na pasta vai para o cofre.", ToolTipIcon.Info);
+        }
+
+        private static string PairingProblem(HttpResult res)
+        {
+            if (res.Status == 404) return "O pedido de conexão venceu ou já foi usado. Volte ao portal e clique em \"Conectar este computador\" de novo.";
+            if (res.Status == 0) return "Não foi possível falar com o servidor do Nexus Vault. Verifique a internet e tente de novo.";
+            string message = Json.Str(Json.ParseObject(res.Body), "message");
+            return message.Length > 0 ? message : "O servidor recusou a conexão (código " + res.Status + ").";
+        }
+
+        private void DisconnectCore(bool deleteLocal)
+        {
+            VaultFolderStatus before = Status;
+            string exe = VaultEngine.Find();
+            if (!before.Connected || exe == null) return;
+            _muted = true;
+            PublishBusy(deleteLocal ? "Apagando a cópia deste computador…" : "Desconectando…");
+            StopEngine();
+            string output, error;
+            int code = RunTool(exe, "disconnect" + (deleteLocal ? " --delete-local" : ""), null, 1800000, out output, out error);
+            if (code != 0)
+            {
+                AgentLog.Write("Desconectar a pasta do Nexus Vault falhou ({0}): {1}", code, Http.Brief(error));
+                LoadAccount();
+                _ui.ShowVaultMessage("Não foi possível desconectar.\r\n\r\n" + error.Trim(), MessageBoxIcon.Warning);
+                return;
+            }
+            AgentLog.Write("Pasta do Nexus Vault desconectada: {0}", Http.Brief(output));
+            EventAudit.Write(EventAudit.VaultDisconnected, EventLogEntryType.Information,
+                "Pasta do Nexus Vault desconectada: " + before.Owner + " em " + before.Root + (deleteLocal ? " (copia local apagada)." : "."));
+            Forget();
+        }
+
+        private static HttpResult Post(string url, Dictionary<string, object> body)
+        {
+            return Http.Send("POST", url, Json.Serializer.Serialize(body), "application/json", null, 20000);
+        }
+
+        /// <summary>Aspas para a linha de comando do Windows (regras do CommandLineToArgvW).</summary>
+        public static string Quote(string value)
+        {
+            string clean = Regex.Replace(value ?? "", "[\"\\x00-\\x1f]", "");
+            Match tail = Regex.Match(clean, @"\\+$");
+            return "\"" + clean + tail.Value + "\"";
+        }
+
+        public static int RunTool(string exe, string arguments, string refreshToken, int timeoutMs, out string output, out string error)
+        {
+            ProcessStartInfo psi = Hidden(exe, arguments);
+            // O token do computador nao vai para a linha de comando, que outros programas leem.
+            if (refreshToken != null) psi.EnvironmentVariables["NEXUS_SYNC_REFRESH_TOKEN"] = refreshToken;
+            using (Process p = Process.Start(psi))
+            {
+                System.Threading.Tasks.Task<string> stdout = p.StandardOutput.ReadToEndAsync();
+                System.Threading.Tasks.Task<string> stderr = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    try { p.Kill(); } catch { }
+                    output = "";
+                    error = "O Windows não respondeu a tempo.";
+                    return -1;
+                }
+                output = stdout.Result;
+                error = stderr.Result;
+                return p.ExitCode;
+            }
+        }
+    }
+
+    /// <summary>
+    /// "Nexus Vault" no menu do botao direito, so dentro da pasta sincronizada. No
+    /// Windows 11 fica em "Mostrar mais opcoes" (o menu curto exige programa empacotado).
+    /// </summary>
+    internal static class VaultExplorerMenu
+    {
+        private const string KeyPath = @"Software\Classes\AllFilesystemObjects\shell\NexusVault";
+
+        public static void Register()
+        {
+            try
+            {
+                string exe = Path.GetFullPath(Application.ExecutablePath);
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(KeyPath))
+                {
+                    key.SetValue("MUIVerb", "Nexus Vault");
+                    key.SetValue("Icon", "\"" + (VaultEngine.Find() ?? exe) + "\",0");
+                    // Pelo provedor, e nao pelo caminho: o Windows traduz o caminho de exibicao
+                    // (C:\Usuarios\...) e um filtro por ele nunca casaria.
+                    key.SetValue("AppliesTo", "System.StorageProviderId:=\"NexusVault\"");
+                    key.SetValue("MultiSelectModel", "Single");
+                    key.SetValue("SubCommands", "");
+                    Verb(key, "1portal", "Ver no portal", exe, "view", null);
+                    Verb(key, "2link", "Copiar link", exe, "link", null);
+                    Verb(key, "3versoes", "Histórico de versões", exe, "history", "NOT System.ItemType:=\"Directory\"");
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Menu do Explorer: {0}", ex.Message);
+            }
+        }
+
+        private static void Verb(RegistryKey parent, string id, string text, string exe, string action, string appliesTo)
+        {
+            using (RegistryKey verb = parent.CreateSubKey(@"shell\" + id))
+            {
+                verb.SetValue("MUIVerb", text);
+                if (appliesTo != null) verb.SetValue("AppliesTo", appliesTo);
+                using (RegistryKey command = verb.CreateSubKey("command"))
+                {
+                    command.SetValue("", "\"" + exe + "\" --vault-item " + action + " \"%1\"");
+                }
+            }
+        }
+
+        public static void Unregister()
+        {
+            try { Registry.CurrentUser.DeleteSubKeyTree(KeyPath, false); }
+            catch (Exception ex) { AgentLog.Write("Menu do Explorer: {0}", ex.Message); }
+        }
+
+        /// <summary>Endereco do item no portal. Null: `problem` diz por que nao ha.</summary>
+        public static string PortalUrlFor(string action, string path, out string problem)
+        {
+            problem = "";
+            string exe = VaultEngine.Find();
+            if (exe == null)
+            {
+                problem = VaultFolderText.UnavailableHint;
+                return null;
+            }
+            string output, error;
+            int code = VaultFolderManager.RunTool(exe, "info --path " + VaultFolderManager.Quote(path), null, 30000, out output, out error);
+            Dictionary<string, object> info = code == 0 ? Json.ParseObject(output) : null;
+            string nodeId = Json.Str(info, "nodeId");
+            if (nodeId.Length > 0) return VaultFolderText.PortalItemUrl(nodeId, action == "history");
+            if (info != null && Json.Str(info, "relativePath").Length == 0) return AgentInfo.PortalUrl + "/?tab=cloud";
+            problem = code == 0
+                ? "\"" + Path.GetFileName(path) + "\" ainda não foi enviado ao cofre. Tente de novo em instantes."
+                : error.Trim();
+            return null;
+        }
+
+        /// <summary>Clique no menu: abre o item no portal ou copia o link dele.</summary>
+        public static int Run(string action, string path)
+        {
+            string problem;
+            string url = PortalUrlFor(action, path, out problem);
+            if (url == null)
+            {
+                MessageBox.Show(problem, "Nexus Vault", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 1;
+            }
+            if (action == "link")
+            {
+                Clipboard.SetDataObject(url, true, 5, 100);
+                Dictionary<string, object> notice = new Dictionary<string, object>();
+                notice["kind"] = "notice";
+                notice["text"] = "Link de \"" + Path.GetFileName(path) + "\" copiado. Abre para quem já tem acesso ao item no cofre.";
+                string ignored;
+                ProtocolRegistrar.Enqueue(notice, out ignored);
+                return 0;
+            }
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            return 0;
         }
     }
 
@@ -8787,7 +10529,9 @@ namespace NexusITAM
                     // internet" da copia (o coletor roda com RemoteSigned, sem "Bypass").
                     NativeMethods.DeleteFile(AgentPaths.CollectorScript + ":Zone.Identifier");
                 }
+                VaultEngine.InstallFrom(Path.GetDirectoryName(current));
             }
+            try { File.Delete(AgentPaths.UninstallFlag); } catch { }
 
             int enrolled = Enroll(cfg, out error);
             if (enrolled != 0) return enrolled;
@@ -8920,6 +10664,7 @@ namespace NexusITAM
         {
             if (!IsAdmin()) return 2;
             AgentPaths.DataDir = AgentPaths.MachineDir;
+            VaultEngine.WaitForUsersToDisconnect();
             DeviceCredential cred = DeviceCredential.Load(AgentPaths.CredentialFile);
             if (cred != null)
             {
@@ -9148,17 +10893,18 @@ namespace NexusITAM
 
         public const string PrivacyText =
             "O que o Agente Nexus ITAM coleta neste computador:\r\n\r\n" +
-            "- Inventario do equipamento: fabricante, modelo, numero de serie, processador, memoria, discos, " +
-            "monitores, rede, sistema operacional, programas instalados, antivirus, firewall e criptografia.\r\n" +
-            "- Uso de recursos: CPU, memoria, disco e os processos que mais consomem memoria.\r\n" +
-            "- O nome do usuario conectado, para vincular o equipamento ao responsavel.\r\n\r\n" +
-            "O que ele NAO faz:\r\n" +
-            "- Nao le seus arquivos pessoais, e-mails, conversas ou historico de navegacao.\r\n" +
-            "- Na edicao sincronizada do Nexus Vault (Excel/Word/apps), o agente acessa EXCLUSIVAMENTE o arquivo que voce clicou para abrir pelo portal corporativo.\r\n" +
-            "- Nao grava sua tela. A tela so e transmitida durante uma sessao de suporte remoto, " +
-            "com aviso fixo no topo da tela; voce pode encerrar a sessao a qualquer momento.\r\n\r\n" +
-            "Os dados pertencem a empresa onde voce trabalha, que define quem da equipe de TI pode acessa-los. " +
-            "Duvidas sobre seus dados: fale com a TI ou com o encarregado de dados (DPO) da empresa.";
+            "- Inventário do equipamento: fabricante, modelo, número de série, processador, memória, discos, " +
+            "monitores, rede, sistema operacional, programas instalados, antivírus, firewall e criptografia.\r\n" +
+            "- Uso de recursos: CPU, memória, disco e os processos que mais consomem memória.\r\n" +
+            "- O nome do usuário conectado, para vincular o equipamento ao responsável.\r\n\r\n" +
+            "O que ele NÃO faz:\r\n" +
+            "- Não lê seus arquivos pessoais, e-mails, conversas ou histórico de navegação.\r\n" +
+            "- Na edição sincronizada do Nexus Vault (Excel/Word/apps), o agente acessa EXCLUSIVAMENTE o arquivo que você clicou para abrir pelo portal corporativo.\r\n" +
+            "- Na pasta do Nexus Vault, se você a conectar, só o que está dentro dela vai para o cofre. A TI vê a situação e as quantidades, nunca os nomes dos arquivos.\r\n" +
+            "- Não grava sua tela. A tela só é transmitida durante uma sessão de suporte remoto, " +
+            "com aviso fixo no topo da tela; você pode encerrar a sessão a qualquer momento.\r\n\r\n" +
+            "Os dados pertencem à empresa onde você trabalha, que define quem da equipe de TI pode acessá-los. " +
+            "Dúvidas sobre seus dados: fale com a TI ou com o encarregado de dados (DPO) da empresa.";
     }
 
     public class ConsentDialog : Form
@@ -9182,11 +10928,11 @@ namespace NexusITAM
 
             Label title = Ui.Text("A equipe de TI pede acesso a esta tela", 13f, true, Color.FromArgb(56, 189, 248), 24, 18);
             Label body = Ui.BoxText(
-                string.Format("{0} quer ver e controlar sua tela para prestar suporte. Enquanto a sessao durar, " +
-                "um aviso fica no topo da tela e voce pode encerrar a qualquer momento.", operatorName),
+                string.Format("{0} quer ver e controlar sua tela para prestar suporte. Enquanto a sessão durar, " +
+                "um aviso fica no topo da tela e você pode encerrar a qualquer momento.", operatorName),
                 9.5f, false, Color.FromArgb(203, 213, 225), 24, 54, 432, 62, ContentAlignment.TopLeft);
 
-            _timer = Ui.Text("Recusa automatica em 30 s", 9f, true, Color.FromArgb(251, 191, 36), 24, 126);
+            _timer = Ui.Text("Recusa automática em 30 s", 9f, true, Color.FromArgb(251, 191, 36), 24, 126);
 
             Button allow = Ui.Flat("Permitir acesso", Ui.Green, Color.White, 24, 168, 210, 42, true);
             allow.Click += delegate { DialogResult = DialogResult.OK; Close(); };
@@ -9211,7 +10957,7 @@ namespace NexusITAM
                 }
                 else
                 {
-                    _timer.Text = string.Format("Recusa automatica em {0} s", _seconds);
+                    _timer.Text = string.Format("Recusa automática em {0} s", _seconds);
                 }
             };
             countdown.Start();
@@ -9257,7 +11003,7 @@ namespace NexusITAM
 
         public SupportDialog()
         {
-            Text = "Pedir suporte a TI - Nexus ITAM";
+            Text = "Pedir suporte à TI - Nexus ITAM";
             AutoScaleMode = AutoScaleMode.None;
             ClientSize = Ui.Sz(460, 294);
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -9267,11 +11013,11 @@ namespace NexusITAM
             BackColor = Color.White;
 
             Label title = Ui.Text("Como a TI pode ajudar?", 11.5f, true, Ui.Ink, 20, 18);
-            Label prioLabel = Ui.Text("Urgencia:", 9f, true, Ui.Ink, 20, 54);
+            Label prioLabel = Ui.Text("Urgência:", 9f, true, Ui.Ink, 20, 54);
             ComboBox prio = new ComboBox();
             prio.DropDownStyle = ComboBoxStyle.DropDownList;
             prio.Font = new Font("Segoe UI", 9.5f);
-            prio.Items.AddRange(new object[] { "Normal", "Alta - Trabalho impactado", "Critica - Computador parado" });
+            prio.Items.AddRange(new object[] { "Normal", "Alta - Trabalho impactado", "Crítica - Computador parado" });
             prio.SelectedIndex = 0;
             prio.Location = Ui.Pt(20, 76);
             prio.Size = Ui.Sz(420, 30);
@@ -9321,7 +11067,7 @@ namespace NexusITAM
 
             Label intro = Ui.BoxText(
                 "Copie o ID da empresa e o token em Agente ITAM > Instalar, no painel web. " +
-                "A instalacao pede permissao de administrador.",
+                "A instalação pede permissão de administrador.",
                 9f, false, Ui.Muted, 20, 14, 440, 38, ContentAlignment.TopLeft);
             Label l1 = Ui.Text("ID da empresa", 9f, true, Ui.Ink, 20, 60);
             TextBox tenant = new TextBox { Text = current.tenantId, Font = new Font("Consolas", 10f), Location = Ui.Pt(20, 82), Size = Ui.Sz(440, 28) };
@@ -9347,11 +11093,776 @@ namespace NexusITAM
         }
     }
 
-    public class MainAgentForm : Form, IAgentUi, IVaultSyncUi
+    // -------------------------------------------------------------------------
+    // Pasta do Nexus Vault: textos, icones e janelas
+    // -------------------------------------------------------------------------
+    internal static class VaultFolderText
+    {
+        public const string UnavailableHint =
+            "O componente da pasta do Nexus Vault ainda não está neste computador.\r\n\r\n" +
+            "Ele chega sozinho com a atualização do agente. Se continuar assim amanhã, fale com a TI.";
+
+        public static string PortalItemUrl(string nodeId, bool history)
+        {
+            return AgentInfo.PortalUrl + "/?tab=cloud&item=" + Uri.EscapeDataString(nodeId) + (history ? "&ver=versoes" : "");
+        }
+
+        public static string Headline(VaultFolderStatus s)
+        {
+            switch (s.State)
+            {
+                case "busy": return s.BusyText;
+                case "blocked": return "Desativado pela TI";
+                case "unauthorized": return "Não autorizado pela TI";
+                case "unavailable": return "Componente a caminho";
+                case "disconnected": return "Nenhuma pasta conectada";
+                case "starting": return "Preparando…";
+                case "up_to_date": return "Tudo em dia";
+                case "syncing":
+                    int n = Math.Max(s.Uploads + s.Downloads + s.Queued, 1);
+                    return n > 1 ? "Sincronizando " + n + " itens" : "Sincronizando";
+                case "paused":
+                    if (s.PauseReason == "metered") return "Pausado: rede limitada";
+                    if (s.PauseReason == "battery_saver") return "Pausado: economia de bateria";
+                    return s.PausedUntil.HasValue ? "Pausado até " + Clock(s.PausedUntil.Value) : "Pausado";
+                case "offline": return "Sem conexão";
+                case "attention":
+                    if (s.IssueCount == 0) return "Tentando de novo";
+                    return s.IssueCount == 1 ? "1 item precisa de atenção" : s.IssueCount + " itens precisam de atenção";
+                case "revoked": return "Acesso encerrado";
+                case "folder_missing": return "A pasta saiu do lugar";
+                default: return "Reiniciando…";
+            }
+        }
+
+        public static string Detail(VaultFolderStatus s)
+        {
+            switch (s.State)
+            {
+                case "busy": return "Isso pode levar alguns instantes.";
+                case "blocked": return "A política deste computador não permite a pasta do Nexus Vault.";
+                case "unauthorized": return "Somente notebooks autorizados no console podem acessar o Nexus Vault. Solicite liberação à TI.";
+                case "unavailable": return "Ele chega sozinho com a atualização do agente.";
+                case "disconnected": return "Conecte pelo portal para ver os arquivos da empresa no Explorer.";
+                case "starting": return "Conferindo a pasta com o cofre.";
+                case "up_to_date":
+                    return s.LastSync.HasValue ? "Última conferência: " + Ago(s.LastSync.Value) : "";
+                case "syncing":
+                    if (s.CurrentFile.Length == 0) return "Conferindo as mudanças.";
+                    string name = Path.GetFileName(s.CurrentFile);
+                    return (s.Uploads > 0 ? "Enviando " : "Baixando ") + name +
+                        (s.BytesTotal > 0 ? " · " + Bytes(s.BytesDone) + " de " + Bytes(s.BytesTotal) : "");
+                case "paused":
+                    if (s.PauseReason == "metered") return "Para não gastar seus dados. Retomar sincroniza mesmo assim.";
+                    if (s.PauseReason == "battery_saver") return "Volta quando a economia de bateria for desligada. Retomar sincroniza agora.";
+                    return "Os arquivos continuam abrindo. As mudanças sobem quando você retomar.";
+                case "offline": return "Pode continuar trabalhando: tudo sobe quando a conexão voltar.";
+                case "attention": return s.IssueCount > 0 ? "Veja abaixo o que falta em cada um." : s.Error;
+                case "revoked": return "Este computador foi desconectado do cofre. O que já estava baixado continua na pasta.";
+                case "folder_missing": return "Ela foi apagada, movida ou o disco está desconectado. Nada foi excluído do cofre.";
+                default: return "";
+            }
+        }
+
+        public static Color Tone(VaultFolderStatus s)
+        {
+            switch (s.State)
+            {
+                case "up_to_date": return Ui.Green;
+                case "busy":
+                case "starting":
+                case "syncing": return Ui.Brand;
+                case "attention": return Ui.Amber;
+                case "revoked":
+                case "folder_missing": return Ui.Red;
+                default: return Color.FromArgb(148, 163, 184);
+            }
+        }
+
+        public static string Activity(VaultFolderEntry e)
+        {
+            switch (e.Kind)
+            {
+                case "uploaded": return "Enviado";
+                case "updated": return "Nova versão enviada";
+                case "downloaded": return "Baixado";
+                case "deleted": return "Movido para a lixeira do cofre";
+                case "renamed": return "Renomeado ou movido";
+                case "received": return "Recebido do cofre";
+                case "removed": return "Saiu do cofre";
+                case "conflict": return "Editado nos dois lados: as duas versões foram mantidas";
+                default: return "Sincronizado";
+            }
+        }
+
+        public static string Ago(DateTime local)
+        {
+            double minutes = (DateTime.Now - local).TotalMinutes;
+            if (minutes < 1) return "agora mesmo";
+            if (minutes < 60) return "há " + (int)minutes + " min";
+            return Clock(local);
+        }
+
+        public static string Clock(DateTime local)
+        {
+            if (local.Date == DateTime.Now.Date) return local.ToString("HH:mm", CultureInfo.InvariantCulture);
+            return local.ToString("dd/MM 'às' HH:mm", CultureInfo.InvariantCulture);
+        }
+
+        public static string Bytes(long value)
+        {
+            string[] units = { "B", "KB", "MB", "GB", "TB" };
+            double v = value;
+            int u = 0;
+            while (v >= 1000 && u < units.Length - 1) { v /= 1024; u++; }
+            return v.ToString(u == 0 || v >= 100 ? "0" : "0.#", CultureInfo.GetCultureInfo("pt-BR")) + " " + units[u];
+        }
+
+        public static string Storage(VaultFolderStatus s)
+        {
+            return s.QuotaBytes > 0 ? Bytes(s.UsedBytes) + " de " + Bytes(s.QuotaBytes) + " usados no cofre" : "";
+        }
+    }
+
+    /// <summary>Desenhos da nuvem e dos sinais, em qualquer tamanho.</summary>
+    internal static class VaultGlyph
+    {
+        public static void Cloud(Graphics g, RectangleF box, Color color)
+        {
+            float w = box.Width, x = box.X, y = box.Y + (box.Height - 0.68f * w) / 2f;
+            using (GraphicsPath path = new GraphicsPath(FillMode.Winding))
+            using (SolidBrush brush = new SolidBrush(color))
+            {
+                path.AddEllipse(x, y + 0.27f * w, 0.41f * w, 0.41f * w);
+                path.AddEllipse(x + 0.19f * w, y, 0.53f * w, 0.53f * w);
+                path.AddEllipse(x + 0.55f * w, y + 0.23f * w, 0.45f * w, 0.45f * w);
+                path.AddRectangle(new RectangleF(x + 0.20f * w, y + 0.36f * w, 0.58f * w, 0.32f * w));
+                g.FillPath(brush, path);
+            }
+        }
+
+        /// <summary>check, sync, pause, alert, cross, minus, up, down ou move.</summary>
+        public static void Sign(Graphics g, RectangleF box, string sign, Color color)
+        {
+            float w = box.Width, x = box.X, y = box.Y;
+            using (Pen pen = new Pen(color, Math.Max(1.2f, w * 0.13f)))
+            using (SolidBrush brush = new SolidBrush(color))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                switch (sign)
+                {
+                    case "check":
+                        g.DrawLines(pen, new PointF[] { P(x, y, w, 0.24f, 0.53f), P(x, y, w, 0.43f, 0.71f), P(x, y, w, 0.77f, 0.32f) });
+                        break;
+                    case "sync":
+                        g.DrawArc(pen, x + 0.22f * w, y + 0.22f * w, 0.56f * w, 0.56f * w, 195, 130);
+                        g.DrawArc(pen, x + 0.22f * w, y + 0.22f * w, 0.56f * w, 0.56f * w, 15, 130);
+                        g.FillPolygon(brush, new PointF[] { P(x, y, w, 0.86f, 0.24f), P(x, y, w, 0.84f, 0.52f), P(x, y, w, 0.60f, 0.40f) });
+                        g.FillPolygon(brush, new PointF[] { P(x, y, w, 0.14f, 0.76f), P(x, y, w, 0.16f, 0.48f), P(x, y, w, 0.40f, 0.60f) });
+                        break;
+                    case "pause":
+                        g.DrawLine(pen, P(x, y, w, 0.38f, 0.30f), P(x, y, w, 0.38f, 0.70f));
+                        g.DrawLine(pen, P(x, y, w, 0.62f, 0.30f), P(x, y, w, 0.62f, 0.70f));
+                        break;
+                    case "alert":
+                        g.DrawLine(pen, P(x, y, w, 0.5f, 0.25f), P(x, y, w, 0.5f, 0.54f));
+                        g.FillEllipse(brush, x + 0.42f * w, y + 0.67f * w, 0.16f * w, 0.16f * w);
+                        break;
+                    case "cross":
+                        g.DrawLine(pen, P(x, y, w, 0.32f, 0.32f), P(x, y, w, 0.68f, 0.68f));
+                        g.DrawLine(pen, P(x, y, w, 0.68f, 0.32f), P(x, y, w, 0.32f, 0.68f));
+                        break;
+                    case "up":
+                    case "down":
+                        bool up = sign == "up";
+                        g.DrawLine(pen, P(x, y, w, 0.5f, 0.26f), P(x, y, w, 0.5f, 0.74f));
+                        g.DrawLines(pen, up
+                            ? new PointF[] { P(x, y, w, 0.30f, 0.46f), P(x, y, w, 0.5f, 0.26f), P(x, y, w, 0.70f, 0.46f) }
+                            : new PointF[] { P(x, y, w, 0.30f, 0.54f), P(x, y, w, 0.5f, 0.74f), P(x, y, w, 0.70f, 0.54f) });
+                        break;
+                    case "minus":
+                        g.DrawLine(pen, P(x, y, w, 0.28f, 0.5f), P(x, y, w, 0.72f, 0.5f));
+                        break;
+                    case "move":
+                        g.DrawLine(pen, P(x, y, w, 0.24f, 0.5f), P(x, y, w, 0.74f, 0.5f));
+                        g.DrawLines(pen, new PointF[] { P(x, y, w, 0.54f, 0.30f), P(x, y, w, 0.74f, 0.5f), P(x, y, w, 0.54f, 0.70f) });
+                        break;
+                }
+            }
+        }
+
+        private static PointF P(float x, float y, float w, float px, float py)
+        {
+            return new PointF(x + px * w, y + py * w);
+        }
+
+        public static void Badge(Graphics g, RectangleF box, Color back, string sign)
+        {
+            using (SolidBrush b = new SolidBrush(back)) g.FillEllipse(b, box);
+            Sign(g, box, sign, Color.White);
+        }
+
+        public static string SignFor(VaultFolderStatus s)
+        {
+            switch (s.State)
+            {
+                case "up_to_date": return "check";
+                case "busy":
+                case "starting":
+                case "syncing": return "sync";
+                case "paused": return "pause";
+                case "attention": return "alert";
+                case "revoked":
+                case "folder_missing":
+                case "offline":
+                case "unauthorized":
+                case "blocked": return "cross";
+                default: return "minus";
+            }
+        }
+
+        /// <summary>Icone da bandeja: nuvem azul quando ha conexao, cinza quando parado, com o sinal da situacao.</summary>
+        public static Bitmap Tray(VaultFolderStatus s, int size)
+        {
+            bool alive = s.State == "up_to_date" || s.State == "syncing" || s.State == "attention" || s.State == "starting" || s.State == "busy";
+            Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                bool plain = s.State == "up_to_date";
+                Cloud(g, plain ? new RectangleF(0, 0, size, size) : new RectangleF(0, 0, size * 0.88f, size * 0.70f), alive ? Color.FromArgb(59, 130, 246) : Color.FromArgb(148, 163, 184));
+                if (!plain)
+                {
+                    float d = size * 0.62f;
+                    RectangleF badge = new RectangleF(size - d, size - d, d, d);
+                    g.CompositingMode = CompositingMode.SourceCopy; // recorta a nuvem em volta do sinal
+                    using (SolidBrush clear = new SolidBrush(Color.Transparent))
+                    {
+                        float m = Math.Max(1f, size * 0.05f);
+                        g.FillEllipse(clear, badge.X - m, badge.Y - m, d + 2 * m, d + 2 * m);
+                    }
+                    g.CompositingMode = CompositingMode.SourceOver;
+                    Badge(g, badge, VaultFolderText.Tone(s), SignFor(s));
+                }
+            }
+            return bmp;
+        }
+    }
+
+    /// <summary>Janela pequena ao lado do relogio: situacao, itens com problema e atividade recente.</summary>
+    internal sealed class VaultFlyout : Form
+    {
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        private const int W = 372;
+        private const int H = 528;
+
+        private readonly VaultFolderManager _folder;
+        private readonly Panel _statusPanel;
+        private readonly Label _owner;
+        private readonly Label _headline;
+        private readonly Label _detail;
+        private readonly ListBox _list;
+        private readonly Label _empty;
+        private readonly Label _storage;
+        private readonly Panel _footer;
+        private readonly Button _open;
+        private readonly Button _online;
+        private readonly Button _action;
+        private readonly ToolTip _tips = new ToolTip();
+        private VaultFolderStatus _status = new VaultFolderStatus();
+        private string _listKey = "";
+
+        public DateTime HiddenAtUtc = DateTime.MinValue;
+
+        public VaultFlyout(VaultFolderManager folder, Action<Control, Point> showMenu, Action openPortal, Action<VaultFolderStatus, Control> primary)
+        {
+            _folder = folder;
+            Text = "Nexus Vault";
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            KeyPreview = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.White;
+            ClientSize = Ui.Sz(W, H);
+
+            Panel header = new Panel { Location = Point.Empty, Size = Ui.Sz(W, 64), BackColor = Ui.Ink };
+            header.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                VaultGlyph.Cloud(e.Graphics, new RectangleF(Ui.S(18), Ui.S(17), Ui.S(30), Ui.S(30)), Color.FromArgb(96, 165, 250));
+            };
+            Label title = Ui.BoxText("Nexus Vault", 10.5f, true, Color.White, 60, 11, 240, 22, ContentAlignment.MiddleLeft);
+            _owner = Ui.BoxText("", 8.5f, false, Color.FromArgb(148, 163, 184), 60, 33, 250, 18, ContentAlignment.MiddleLeft);
+            Button more = Ui.Flat("•••", Ui.Ink, Color.FromArgb(203, 213, 225), 322, 16, 36, 32, true);
+            more.AccessibleName = "Mais opções";
+            more.FlatAppearance.MouseOverBackColor = Color.FromArgb(30, 41, 59);
+            more.Click += delegate { showMenu(more, new Point(0, more.Height)); };
+            header.Controls.AddRange(new Control[] { title, _owner, more });
+
+            _statusPanel = new Panel { Location = Ui.Pt(0, 64), Size = Ui.Sz(W, 84), BackColor = Color.White };
+            _statusPanel.Paint += PaintStatus;
+            _headline = Ui.BoxText("", 11f, true, Ui.Ink, 66, 13, 290, 24, ContentAlignment.MiddleLeft);
+            _detail = Ui.BoxText("", 8.5f, false, Ui.Muted, 66, 37, 290, 36, ContentAlignment.TopLeft);
+            _statusPanel.Controls.AddRange(new Control[] { _headline, _detail });
+
+            _list = new ListBox
+            {
+                Location = Ui.Pt(8, 156),
+                Size = Ui.Sz(W - 16, 282),
+                BorderStyle = BorderStyle.None,
+                DrawMode = DrawMode.OwnerDrawVariable,
+                IntegralHeight = false,
+                BackColor = Color.White,
+                AccessibleName = "Atividade recente"
+            };
+            _list.MeasureItem += delegate(object sender, MeasureItemEventArgs e)
+            {
+                e.ItemHeight = Ui.S(((Row)_list.Items[e.Index]).Issue ? 62 : 47);
+            };
+            _list.DrawItem += PaintItem;
+            _list.MouseClick += delegate(object sender, MouseEventArgs e)
+            {
+                int i = _list.IndexFromPoint(e.Location);
+                if (e.Button == MouseButtons.Left && i >= 0 && _list.GetItemRectangle(i).Contains(e.Location)) RevealItem(i);
+            };
+            _list.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter && _list.SelectedIndex >= 0) RevealItem(_list.SelectedIndex);
+            };
+            _empty = Ui.BoxText("Nada por aqui ainda.\r\nO que você salvar na pasta aparece nesta lista.", 9f, false, Ui.Muted, 24, 262, W - 48, 48, ContentAlignment.MiddleCenter);
+
+            _storage = Ui.BoxText("", 8f, false, Ui.Muted, 20, 442, W - 40, 20, ContentAlignment.MiddleLeft);
+
+            _footer = new Panel { Location = Ui.Pt(0, 466), Size = Ui.Sz(W, 62), BackColor = Color.FromArgb(248, 250, 252) };
+            _footer.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (Pen p = new Pen(Ui.Border)) e.Graphics.DrawLine(p, 0, 0, _footer.Width, 0);
+            };
+            _open = Ui.Flat("Abrir pasta", Ui.Brand, Color.White, 16, 13, 110, 36, true);
+            _open.Click += delegate { HideNow(); _folder.OpenFolder(); };
+            _online = Ui.Flat("Ver no portal", Color.White, Ui.Ink, 134, 13, 110, 36, false);
+            _online.Click += delegate { HideNow(); openPortal(); };
+            _action = Ui.Flat("Pausar", Color.White, Ui.Ink, 252, 13, 104, 36, false);
+            _action.Click += delegate { primary(_status, _action); };
+            _footer.Controls.AddRange(new Control[] { _open, _online, _action });
+
+            Controls.AddRange(new Control[] { header, _statusPanel, _empty, _list, _storage, _footer });
+
+            System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer();
+            clock.Interval = 30000; // "ha 2 min"
+            clock.Tick += delegate { if (Visible) Render(); };
+            clock.Start();
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
+                cp.ExStyle |= 0x00000080;    // WS_EX_TOOLWINDOW: fora do Alt+Tab
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            int round = 2; // cantos arredondados no Windows 11; nos anteriores a chamada e ignorada
+            try { DwmSetWindowAttribute(Handle, 33, ref round, sizeof(int)); } catch { }
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            HideNow();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Escape) HideNow();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                HideNow();
+            }
+            base.OnFormClosing(e);
+        }
+
+        private void HideNow()
+        {
+            if (!Visible) return;
+            HiddenAtUtc = DateTime.UtcNow;
+            Hide();
+        }
+
+        /// <summary>Mostra no canto da barra de tarefas, na tela onde esta o ponteiro.</summary>
+        public void ShowNear(Point cursor)
+        {
+            Rectangle area = Screen.FromPoint(cursor).WorkingArea;
+            int margin = Ui.S(12);
+            int x = Math.Min(cursor.X - Width / 2, area.Right - Width - margin);
+            int y = cursor.Y < area.Top + area.Height / 2 ? area.Top + margin : area.Bottom - Height - margin;
+            Location = new Point(Math.Max(x, area.Left + margin), Math.Max(y, area.Top));
+            Render();
+            Show();
+            Activate();
+            _open.Focus();
+        }
+
+        public void Follow(VaultFolderStatus s)
+        {
+            _status = s;
+            if (Visible) Render();
+        }
+
+        private void Render()
+        {
+            VaultFolderStatus s = _status;
+            _owner.Text = s.Owner;
+            _headline.Text = VaultFolderText.Headline(s);
+            _detail.Text = VaultFolderText.Detail(s);
+            _tips.SetToolTip(_detail, _detail.Text);
+            _storage.Text = VaultFolderText.Storage(s);
+            _open.Enabled = s.Connected;
+            string action = s.State == "paused" ? "Retomar"
+                : s.State == "revoked" ? "Reconectar"
+                : s.State == "folder_missing" ? "Recriar"
+                : "Pausar";
+            _action.Text = action;
+            _action.Enabled = s.Live || s.State == "revoked";
+            _statusPanel.Invalidate();
+
+            // Problemas primeiro, depois o que aconteceu
+            StringBuilder key = new StringBuilder();
+            foreach (VaultFolderEntry i in s.Issues) key.Append('!').Append(i.Path).Append(i.Message);
+            foreach (VaultFolderEntry a in s.Activity) key.Append('|').Append(a.Path).Append(a.At.Ticks);
+            if (key.ToString() != _listKey)
+            {
+                _listKey = key.ToString();
+                _list.BeginUpdate();
+                _list.Items.Clear();
+                foreach (VaultFolderEntry i in s.Issues) _list.Items.Add(new Row(i, true));
+                foreach (VaultFolderEntry a in s.Activity) _list.Items.Add(new Row(a, false));
+                _list.EndUpdate();
+            }
+            else
+            {
+                _list.Invalidate(); // o "ha 2 min" envelhece
+            }
+            _list.Visible = _list.Items.Count > 0;
+            _empty.Visible = _list.Items.Count == 0;
+        }
+
+        /// <summary>Uma linha da lista. O ToString e o que o leitor de tela fala.</summary>
+        private sealed class Row
+        {
+            public readonly VaultFolderEntry Entry;
+            public readonly bool Issue;
+
+            public Row(VaultFolderEntry entry, bool issue)
+            {
+                Entry = entry;
+                Issue = issue;
+            }
+
+            public string Subtitle
+            {
+                get { return Issue ? Entry.Message : VaultFolderText.Activity(Entry) + " · " + VaultFolderText.Ago(Entry.At); }
+            }
+
+            public override string ToString()
+            {
+                return Path.GetFileName(Entry.Path) + ". " + Subtitle;
+            }
+        }
+
+        private void RevealItem(int index)
+        {
+            Row row = _list.Items[index] as Row;
+            if (row == null) return;
+            HideNow();
+            _folder.Reveal(row.Entry.Path);
+        }
+
+        private void PaintStatus(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            VaultGlyph.Badge(g, new RectangleF(Ui.S(20), Ui.S(20), Ui.S(32), Ui.S(32)), VaultFolderText.Tone(_status), VaultGlyph.SignFor(_status));
+            int y = _statusPanel.Height - Ui.S(3);
+            using (SolidBrush track = new SolidBrush(Ui.Border)) g.FillRectangle(track, 0, _statusPanel.Height - 1, _statusPanel.Width, 1);
+            if (_status.State == "syncing" && _status.BytesTotal > 0)
+            {
+                double part = Math.Max(0.02, Math.Min(1.0, (double)_status.BytesDone / _status.BytesTotal));
+                using (SolidBrush bar = new SolidBrush(Ui.Brand)) g.FillRectangle(bar, 0, y, (int)(_statusPanel.Width * part), Ui.S(3));
+            }
+        }
+
+        private static void Sign(VaultFolderEntry entry, bool issue, out string sign, out Color back, out Color fore)
+        {
+            if (issue || entry.Kind == "conflict")
+            {
+                sign = "alert"; back = Ui.AmberSoft; fore = Ui.AmberText;
+                return;
+            }
+            switch (entry.Kind)
+            {
+                case "uploaded":
+                case "updated": sign = "up"; back = Ui.BrandSoft; fore = Ui.BrandDark; return;
+                case "deleted":
+                case "removed": sign = "cross"; back = Ui.RedSoft; fore = Ui.RedText; return;
+                case "renamed": sign = "move"; back = Ui.Canvas; fore = Ui.Slate; return;
+                default: sign = "down"; back = Ui.GreenSoft; fore = Ui.GreenText; return;
+            }
+        }
+
+        private void PaintItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= _list.Items.Count) return;
+            Row row = (Row)_list.Items[e.Index];
+            bool focused = (e.State & DrawItemState.Selected) != 0 && _list.Focused;
+            using (SolidBrush bg = new SolidBrush(focused ? Ui.BrandSoft : Color.White)) e.Graphics.FillRectangle(bg, e.Bounds);
+            string sign;
+            Color back, fore;
+            Sign(row.Entry, row.Issue, out sign, out back, out fore);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF circle = new RectangleF(e.Bounds.X + Ui.S(12), e.Bounds.Y + Ui.S(9), Ui.S(28), Ui.S(28));
+            using (SolidBrush b = new SolidBrush(back)) e.Graphics.FillEllipse(b, circle);
+            RectangleF inner = circle;
+            inner.Inflate(-Ui.S(5), -Ui.S(5));
+            VaultGlyph.Sign(e.Graphics, inner, sign, fore);
+
+            int left = e.Bounds.X + Ui.S(52);
+            int width = e.Bounds.Right - left - Ui.S(10);
+            const TextFormatFlags flags = TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.Left;
+            using (Font name = new Font("Segoe UI", 9f, FontStyle.Bold))
+            using (Font sub = new Font("Segoe UI", 8.25f))
+            {
+                TextRenderer.DrawText(e.Graphics, Path.GetFileName(row.Entry.Path), name, new Rectangle(left, e.Bounds.Y + Ui.S(5), width, Ui.S(19)), Ui.Ink, flags);
+                TextRenderer.DrawText(e.Graphics, row.Subtitle, sub, new Rectangle(left, e.Bounds.Y + Ui.S(25), width, Ui.S(row.Issue ? 33 : 17)), row.Issue ? Ui.AmberText : Ui.Muted,
+                    row.Issue ? flags | TextFormatFlags.WordBreak : flags);
+            }
+        }
+    }
+
+    /// <summary>
+    /// De quem e a conta e onde fica a pasta, antes de conectar. O link pode ter sido
+    /// enviado por outra pessoa: sem esta tela, o computador se ligaria ao cofre dela.
+    /// </summary>
+    internal sealed class VaultConnectDialog : Form
+    {
+        private readonly string _folderName;
+        private readonly Label _path;
+        private readonly Label _note;
+        private string _parent;
+
+        public string Root { get { return Path.Combine(_parent, _folderName); } }
+
+        public VaultConnectDialog(string name, string email, string company)
+        {
+            _folderName = FolderName(company);
+            _parent = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            Text = "Nexus Vault";
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = Ui.Sz(500, 384);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterScreen;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            TopMost = true;
+            ShowInTaskbar = true;
+            BackColor = Color.White;
+
+            Label title = Ui.BoxText("Conectar este computador ao Nexus Vault?", 13f, true, Ui.Ink, 24, 18, 452, 28, ContentAlignment.MiddleLeft);
+
+            CardPanel who = Ui.Card(24, 58, 452, 74);
+            who.BackColor = Color.FromArgb(248, 250, 252);
+            who.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                VaultGlyph.Cloud(e.Graphics, new RectangleF(Ui.S(18), Ui.S(18), Ui.S(38), Ui.S(38)), Ui.Brand);
+            };
+            who.Controls.Add(Ui.BoxText(string.IsNullOrEmpty(name) ? email : name, 10.5f, true, Ui.Ink, 72, 14, 366, 22, ContentAlignment.MiddleLeft));
+            who.Controls.Add(Ui.BoxText(email + (string.IsNullOrEmpty(company) ? "" : " · " + company), 9f, false, Ui.Slate, 72, 38, 366, 20, ContentAlignment.MiddleLeft));
+
+            Label where = Ui.Text("Pasta neste computador", 9f, true, Ui.Ink, 24, 148);
+            _path = Ui.BoxText("", 9f, false, Ui.Slate, 24, 170, 330, 34, ContentAlignment.MiddleLeft);
+            Button change = Ui.Flat("Mudar local…", Color.White, Ui.Ink, 362, 170, 114, 34, false);
+            change.Click += delegate { ChooseParent(); };
+            _note = Ui.BoxText("", 8.5f, false, Ui.Muted, 24, 208, 452, 36, ContentAlignment.TopLeft);
+
+            Label warning = Ui.BoxText(
+                "Continue só se foi você quem clicou em \"Conectar este computador\" no portal e se a conta acima é a sua. " +
+                "O que for salvo nesta pasta vai para o cofre desta conta.",
+                9f, false, Ui.AmberText, 24, 248, 452, 66, ContentAlignment.MiddleLeft);
+            warning.BackColor = Ui.AmberSoft;
+            warning.Padding = new Padding(Ui.S(10), 0, Ui.S(10), 0);
+
+            Button cancel = Ui.Flat("Agora não", Color.White, Ui.Ink, 222, 330, 116, 38, false);
+            cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            Button ok = Ui.Flat("Conectar", Ui.Brand, Color.White, 348, 330, 128, 38, true);
+            ok.Click += delegate
+            {
+                string problem = LocationProblem(_parent);
+                if (problem != null)
+                {
+                    MessageBox.Show(this, problem, "Nexus Vault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+
+            Controls.AddRange(new Control[] { title, who, where, _path, change, _note, warning, cancel, ok });
+            AcceptButton = cancel; // Enter sem ler nao conecta
+            CancelButton = cancel;
+            ActiveControl = cancel;
+            Refresh(_parent);
+        }
+
+        internal static string FolderName(string company)
+        {
+            string clean = Regex.Replace(company ?? "", "[\\\\/:*?\"<>|%\\x00-\\x1f]", " ");
+            clean = Regex.Replace(clean, @"\s+", " ").Trim().TrimEnd('.', ' ');
+            if (clean.Length > 60) clean = clean.Substring(0, 60).TrimEnd('.', ' ');
+            return clean.Length == 0 ? "Nexus Vault" : "Nexus Vault - " + clean;
+        }
+
+        // Como no OneDrive, a pessoa escolhe ONDE fica; a pasta em si e sempre a nossa.
+        // Assim "Documentos" inteiro nunca vira a pasta sincronizada por engano.
+        private void ChooseParent()
+        {
+            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "Onde criar a pasta \"" + _folderName + "\"?";
+                dlg.SelectedPath = _parent;
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                string problem = LocationProblem(dlg.SelectedPath);
+                if (problem != null)
+                {
+                    MessageBox.Show(this, problem, "Nexus Vault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                Refresh(dlg.SelectedPath);
+            }
+        }
+
+        private void Refresh(string parent)
+        {
+            _parent = parent;
+            _path.Text = Root;
+            bool hasFiles = false;
+            try { hasFiles = Directory.Exists(Root) && Directory.GetFileSystemEntries(Root).Length > 0; } catch { }
+            _note.Text = hasFiles
+                ? "Esta pasta já existe e tem arquivos: o que for igual ao cofre é aproveitado, e o resto será enviado."
+                : "Os arquivos aparecem no Explorer e só ocupam espaço no disco depois que você abre.";
+            _note.ForeColor = hasFiles ? Ui.AmberText : Ui.Muted;
+        }
+
+        internal static string LocationProblem(string parent)
+        {
+            try
+            {
+                string full = Path.GetFullPath(parent);
+                if (full.StartsWith(@"\\", StringComparison.Ordinal)) return "A pasta precisa ficar num disco deste computador, e não na rede.";
+                DriveInfo drive = new DriveInfo(Path.GetPathRoot(full));
+                if (drive.DriveType != DriveType.Fixed) return "Escolha um disco interno: num pendrive ou disco de rede a pasta pararia de funcionar ao desconectar.";
+                if (!string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase)) return "O disco escolhido usa " + drive.DriveFormat + ". A pasta precisa de um disco NTFS.";
+                string oneDrive = Environment.GetEnvironmentVariable("OneDrive");
+                foreach (string cloud in new string[] { oneDrive, Environment.GetEnvironmentVariable("OneDriveCommercial"), Environment.GetEnvironmentVariable("OneDriveConsumer") })
+                {
+                    if (string.IsNullOrEmpty(cloud)) continue;
+                    if ((full.TrimEnd('\\') + "\\").StartsWith(cloud.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "Escolha um local fora do OneDrive: uma pasta não pode ser sincronizada por dois serviços.";
+                    }
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return "Este local não pode ser usado: " + ex.Message;
+            }
+        }
+    }
+
+    /// <summary>Desconectar: o que acontece com os arquivos fica claro antes.</summary>
+    internal sealed class VaultDisconnectDialog : Form
+    {
+        private readonly RadioButton _delete;
+
+        public bool DeleteLocal { get { return _delete.Checked; } }
+
+        public VaultDisconnectDialog(VaultFolderStatus s)
+        {
+            Text = "Desconectar o Nexus Vault";
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = Ui.Sz(480, 284);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterScreen;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            BackColor = Color.White;
+
+            Label title = Ui.BoxText("Desconectar este computador do cofre?", 12f, true, Ui.Ink, 24, 18, 432, 26, ContentAlignment.MiddleLeft);
+            Label body = Ui.BoxText("Nada é excluído do cofre: tudo continua no portal e nos seus outros computadores.", 9f, false, Ui.Slate, 24, 46, 432, 22, ContentAlignment.MiddleLeft);
+
+            RadioButton keep = Option("Manter os arquivos já baixados", "Viram arquivos comuns. Os que estão só na nuvem saem desta pasta.", 80);
+            _delete = Option("Apagar a cópia deste computador", "Use antes de devolver ou emprestar o equipamento.", 132);
+            keep.Checked = true;
+
+            bool unsent = s.Pending > 0 || s.IssueCount > 0;
+            Label pending = Ui.BoxText(unsent
+                ? "Há mudanças que ainda não subiram para o cofre. Se apagar a cópia, elas se perdem."
+                : "", 9f, true, Ui.AmberText, 24, 186, 432, 36, ContentAlignment.MiddleLeft);
+
+            Button cancel = Ui.Flat("Cancelar", Color.White, Ui.Ink, 206, 232, 116, 36, false);
+            cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            Button ok = Ui.Flat("Desconectar", Ui.Red, Color.White, 332, 232, 124, 36, true);
+            ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
+            Controls.AddRange(new Control[] { title, body, pending, cancel, ok });
+            AcceptButton = cancel;
+            CancelButton = cancel;
+            ActiveControl = cancel;
+        }
+
+        private RadioButton Option(string text, string hint, int y)
+        {
+            RadioButton r = new RadioButton
+            {
+                Text = text,
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                ForeColor = Ui.Ink,
+                Location = Ui.Pt(24, y),
+                Size = Ui.Sz(432, 24),
+                AccessibleDescription = hint
+            };
+            Controls.Add(r);
+            Controls.Add(Ui.BoxText(hint, 8.5f, false, Ui.Muted, 42, y + 24, 414, 18, ContentAlignment.MiddleLeft));
+            return r;
+        }
+    }
+
+    internal class MainAgentForm : Form, IAgentUi, IVaultSyncUi, IVaultFolderUi
     {
         private readonly AgentConfig _config;
         private readonly AgentEngine _engine;
         private readonly VaultSyncManager _vaultSync;
+        private readonly VaultFolderManager _vaultFolder;
         private readonly bool _startHidden;
         private NotifyIcon _tray;
 
@@ -9410,6 +11921,17 @@ namespace NexusITAM
         private Button _vaultCloseAllBtn;
         private ListBox _vaultFileList;
         private Label _vaultEmptyHint;
+        private Panel _folderGlyph;
+        private Label _folderHeadline;
+        private Label _folderDetail;
+        private Label _folderPath;
+        private Label _folderStorage;
+        private Panel _folderBar;
+        private Button _folderPrimary;
+        private Button _folderOnline;
+        private Button _folderSync;
+        private Button _folderPause;
+        private Button _folderDisconnect;
 
         // Aba Diagnostico
         private TextBox _diagBox;
@@ -9420,6 +11942,11 @@ namespace NexusITAM
         private MenuItem _endSessionItem;
         private MenuItem _vaultStatusItem;
         private MenuItem _vaultCloseItem;
+        private NotifyIcon _cloudTray;
+        private IntPtr _cloudIcon;
+        private string _cloudIconKey = "";
+        private VaultFlyout _flyout;
+        private int _folderRenderQueued;
         private bool _started;
         private DateTime _copyResetAt = DateTime.MinValue;
         private readonly DateTime _binaryWriteUtc;
@@ -9430,10 +11957,12 @@ namespace NexusITAM
             _startHidden = startHidden;
             try { _binaryWriteUtc = File.GetLastWriteTimeUtc(Application.ExecutablePath); } catch { _binaryWriteUtc = DateTime.MinValue; }
             _engine = new AgentEngine(false, config, this);
-            _vaultSync = new VaultSyncManager(this);
+            _vaultSync = new VaultSyncManager(this, delegate { return _engine.VaultAuthorized; });
+            _vaultFolder = new VaultFolderManager(this, delegate { return _engine.TenantId; }, delegate { return _engine.VaultAuthorized; });
             DoubleBuffered = true;
             BuildUi();
             BuildTray();
+            BuildCloudTray();
         }
 
         // O motor conversa com a tela via BeginInvoke: so depois que a janela existe.
@@ -9444,6 +11973,15 @@ namespace NexusITAM
             _started = true;
             _engine.Start();
             _vaultSync.Start();
+            _vaultFolder.Start();
+        }
+
+        private void StopBackground()
+        {
+            _vaultFolder.Stop();
+            _vaultSync.Stop();
+            _engine.Stop();
+            if (_cloudTray != null) _cloudTray.Visible = false;
         }
 
         protected override void SetVisibleCore(bool value)
@@ -9526,7 +12064,7 @@ namespace NexusITAM
             header.Controls.Add(logoBox);
             header.Controls.Add(Ui.Text("NEXUS ITAM", 13.5f, true, Color.White, 66, 12));
             _headerSubtitle = Ui.BoxText(
-                "Agente Corporativo · v" + AgentInfo.Version + " · " + (AgentEngine.ServiceRunning() ? "Servico Windows" : "Modo Portatil"),
+                "Agente Corporativo · v" + AgentInfo.Version + " · " + (AgentEngine.ServiceRunning() ? "Serviço Windows" : "Modo Portátil"),
                 8.5f, false, Color.FromArgb(148, 163, 184), 66, 37, 390, 20, ContentAlignment.MiddleLeft);
             header.Controls.Add(_headerSubtitle);
 
@@ -9559,7 +12097,7 @@ namespace NexusITAM
                     pe.Graphics.DrawLine(p, 0, tabBar.Height - 1, tabBar.Width, tabBar.Height - 1);
                 }
             };
-            string[] tabTitles = { "Inicio", "Desempenho", "Nexus Vault", "Diagnostico" };
+            string[] tabTitles = { "Início", "Desempenho", "Nexus Vault", "Diagnóstico" };
             _tabFontActive = new Font("Segoe UI", 9.5f, FontStyle.Bold);
             _tabFontNormal = new Font("Segoe UI", 9.5f, FontStyle.Regular);
             for (int t = 0; t < tabTitles.Length; t++)
@@ -9606,14 +12144,14 @@ namespace NexusITAM
                     pe.Graphics.DrawLine(p, 0, 0, footer.Width, 0);
                 }
             };
-            Button supportBtn = Ui.Flat("Pedir suporte a TI", Ui.Brand, Color.White, 18, 11, 210, 40, true);
+            Button supportBtn = Ui.Flat("Pedir suporte à TI", Ui.Brand, Color.White, 18, 11, 210, 40, true);
             supportBtn.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
             supportBtn.Click += delegate { OpenSupport(); };
 
             Button portalBtn = Ui.Flat("Abrir Portal", Ui.BrandSoft, Ui.BrandDark, 238, 11, 140, 40, true);
             portalBtn.Click += delegate { OpenPortal(); };
 
-            _footerSyncBtn = Ui.Flat("Sincronizar", Color.White, Ui.Slate, 514, 11, 134, 40, true);
+            _footerSyncBtn = Ui.Flat("Enviar inventário", Color.White, Ui.Slate, 514, 11, 134, 40, true);
             _footerSyncBtn.Click += delegate { TriggerInventorySync(); };
 
             Button hideBtn = Ui.Flat("Minimizar", Color.White, Ui.Muted, 658, 11, 124, 40, false);
@@ -9680,10 +12218,10 @@ namespace NexusITAM
             hero.Controls.Add(_policyPill);
 
             hero.Controls.Add(Ui.BoxText(
-                "Informe o ID a equipe de TI quando precisar de atendimento remoto. Durante o acesso, um aviso permanece fixo no topo da tela.",
+                "Informe o ID à equipe de TI quando precisar de atendimento remoto. Durante o acesso, um aviso permanece fixo no topo da tela.",
                 8.5f, false, Ui.Muted, 418, 46, 326, 56, ContentAlignment.TopLeft));
 
-            _connectBtn = Ui.Flat("Conectar este computador a empresa...", Ui.Green, Color.White, 20, 82, 372, 28, true);
+            _connectBtn = Ui.Flat("Conectar este computador à empresa...", Ui.Green, Color.White, 20, 82, 372, 28, true);
             _connectBtn.Visible = !_engine.Enrolled;
             _connectBtn.Click += delegate { StartSetup(); };
             hero.Controls.Add(_connectBtn);
@@ -9691,21 +12229,21 @@ namespace NexusITAM
             // Card Esquerdo: Este Computador
             CardPanel devCard = Ui.Card(18, 148, 374, 184);
             devCard.Controls.Add(Ui.Text("ESTE COMPUTADOR", 8.5f, true, Ui.Muted, 18, 14));
-            _infoHostVal = AddKeyValueRow(devCard, "Patrimonio / Host", 44);
-            _infoUserVal = AddKeyValueRow(devCard, "Usuario", 71);
+            _infoHostVal = AddKeyValueRow(devCard, "Patrimônio / Host", 44);
+            _infoUserVal = AddKeyValueRow(devCard, "Usuário", 71);
             _infoNetVal = AddKeyValueRow(devCard, "Rede (IPv4)", 98);
             _infoPowerVal = AddKeyValueRow(devCard, "Energia", 125);
-            _infoSerialVal = AddKeyValueRow(devCard, "Numero de serie", 152);
+            _infoSerialVal = AddKeyValueRow(devCard, "Número de série", 152);
 
             // Card Direito: Status dos Servicos
             CardPanel svcCard = Ui.Card(408, 148, 374, 184);
             svcCard.Controls.Add(Ui.Text("STATUS DO AGENTE", 8.5f, true, Ui.Muted, 18, 14));
-            _svcStatusVal = AddKeyValueRow(svcCard, "Servico Windows", 44);
+            _svcStatusVal = AddKeyValueRow(svcCard, "Serviço Windows", 44);
             _cloudStatusVal = AddKeyValueRow(svcCard, "Nuvem Nexus", 71);
-            _invStatusVal = AddKeyValueRow(svcCard, "Inventario", 98);
+            _invStatusVal = AddKeyValueRow(svcCard, "Inventário", 98);
             _vaultHomeVal = AddKeyValueRow(svcCard, "Nexus Vault", 125);
 
-            Button diagLink = Ui.Flat("Ver diagnostico completo", Ui.Canvas, Ui.Slate, 18, 150, 338, 24, true);
+            Button diagLink = Ui.Flat("Ver diagnóstico completo", Ui.Canvas, Ui.Slate, 18, 150, 338, 24, true);
             diagLink.Font = new Font("Segoe UI", 8f, FontStyle.Bold);
             diagLink.Click += delegate { SelectTab(3); };
             svcCard.Controls.Add(diagLink);
@@ -9713,7 +12251,7 @@ namespace NexusITAM
             // Faixa Compacta de Recursos em Tempo Real
             CardPanel miniCard = Ui.Card(18, 344, 764, 64);
             AddMiniMeter(miniCard, "CPU", 18, 200, Ui.Brand, out _miniCpuVal, out _miniCpuBar);
-            AddMiniMeter(miniCard, "Memoria", 238, 200, Ui.Green, out _miniRamVal, out _miniRamBar);
+            AddMiniMeter(miniCard, "Memória", 238, 200, Ui.Green, out _miniRamVal, out _miniRamBar);
             AddMiniMeter(miniCard, "Disco", 458, 180, Ui.Amber, out _miniDiskVal, out _miniDiskBar);
             Button perfLink = Ui.Flat("Detalhes >", Ui.BrandSoft, Ui.BrandDark, 652, 16, 94, 32, true);
             perfLink.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
@@ -9731,26 +12269,26 @@ namespace NexusITAM
             CardPanel left = Ui.Card(18, 16, 456, 390);
             left.Controls.Add(Ui.Text("RECURSOS EM TEMPO REAL", 8.5f, true, Ui.Muted, 20, 16));
             AddMeter(left, "Processador (CPU)", 54, 416, Ui.Brand, out _cpu, out _cpuBar);
-            AddMeter(left, "Memoria RAM", 128, 416, Ui.Green, out _ram, out _ramBar);
+            AddMeter(left, "Memória RAM", 128, 416, Ui.Green, out _ram, out _ramBar);
             AddMeter(left, "Disco do Sistema (C:)", 202, 416, Ui.Amber, out _disk, out _diskBar);
 
             _perfHint = Ui.BoxText(
-                "Desempenho monitorado em tempo real. Os alertas de disco ou memoria aparecem automaticamente no painel de TI.",
+                "Desempenho monitorado em tempo real. Os alertas de disco ou memória aparecem automaticamente no painel de TI.",
                 8.5f, false, Ui.Slate, 20, 286, 416, 84, ContentAlignment.TopLeft);
             _perfHint.BackColor = Color.FromArgb(248, 250, 252);
             _perfHint.Padding = new Padding(Ui.S(10));
             left.Controls.Add(_perfHint);
 
             CardPanel right = Ui.Card(490, 16, 292, 390);
-            right.Controls.Add(Ui.Text("INVENTARIO & ENERGIA", 8.5f, true, Ui.Muted, 18, 16));
-            _sync = Ui.BoxText("Inventario automatico ativo", 9f, true, Ui.Ink, 18, 48, 256, 40, ContentAlignment.TopLeft);
+            right.Controls.Add(Ui.Text("INVENTÁRIO & ENERGIA", 8.5f, true, Ui.Muted, 18, 16));
+            _sync = Ui.BoxText("Inventário automático ativo", 9f, true, Ui.Ink, 18, 48, 256, 40, ContentAlignment.TopLeft);
             right.Controls.Add(_sync);
 
-            Button syncBtn = Ui.Flat("Sincronizar inventario agora", Ui.Brand, Color.White, 18, 96, 256, 38, true);
+            Button syncBtn = Ui.Flat("Sincronizar inventário agora", Ui.Brand, Color.White, 18, 96, 256, 38, true);
             syncBtn.Click += delegate { TriggerInventorySync(); };
             right.Controls.Add(syncBtn);
 
-            _statusLine = Ui.BoxText("Verificando conexao...", 8.5f, false, Ui.Muted, 18, 146, 256, 46, ContentAlignment.TopLeft);
+            _statusLine = Ui.BoxText("Verificando a conexão...", 8.5f, false, Ui.Muted, 18, 146, 256, 46, ContentAlignment.TopLeft);
             right.Controls.Add(_statusLine);
 
             Panel divider = new Panel { Location = Ui.Pt(18, 204), Size = Ui.Sz(256, 1), BackColor = Ui.Border };
@@ -9768,41 +12306,65 @@ namespace NexusITAM
         {
             Panel page = CreateTabContainer();
 
-            CardPanel top = Ui.Card(18, 16, 764, 144);
-            top.Controls.Add(Ui.Text("NEXUS VAULT AUTO-SYNC (EXCEL, WORD E DOCUMENTOS)", 8.5f, true, Ui.GreenText, 20, 14));
-            top.Controls.Add(Ui.BoxText(
-                "Ao clicar em 'Editar no PC' no Portal do Colaborador, o arquivo abre direto no Excel/Word e cada Ctrl+S e sincronizado com a VPS com trava contra conflitos.",
-                8.5f, false, Ui.Muted, 20, 36, 724, 34, ContentAlignment.TopLeft));
+            // Pasta no Explorer (arquivos sob demanda)
+            CardPanel top = Ui.Card(18, 16, 764, 216);
+            top.Controls.Add(Ui.Text("PASTA DO NEXUS VAULT NO EXPLORER", 8.5f, true, Ui.Muted, 20, 14));
+            _folderGlyph = new Panel { Location = Ui.Pt(20, 44), Size = Ui.Sz(44, 44), BackColor = Color.White };
+            _folderGlyph.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                VaultFolderStatus s = _vaultFolder.Status;
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                RectangleF box = new RectangleF(0, 0, Ui.S(43), Ui.S(43));
+                if (s.State == "disconnected" || s.State == "unavailable") VaultGlyph.Cloud(e.Graphics, box, Color.FromArgb(148, 163, 184));
+                else VaultGlyph.Badge(e.Graphics, box, VaultFolderText.Tone(s), VaultGlyph.SignFor(s));
+            };
+            _folderHeadline = Ui.BoxText("", 13f, true, Ui.Ink, 78, 38, 666, 28, ContentAlignment.MiddleLeft);
+            _folderDetail = Ui.BoxText("", 9f, false, Ui.Slate, 78, 66, 666, 22, ContentAlignment.MiddleLeft);
+            _folderPath = Ui.BoxText("", 9f, false, Ui.Muted, 78, 90, 666, 20, ContentAlignment.MiddleLeft);
+            _folderStorage = Ui.BoxText("", 8.5f, false, Ui.Muted, 78, 116, 300, 18, ContentAlignment.MiddleLeft);
+            Panel barBack = new Panel { Location = Ui.Pt(78, 138), Size = Ui.Sz(300, 6), BackColor = Ui.Border };
+            _folderBar = new Panel { Location = Point.Empty, Size = Ui.Sz(0, 6), BackColor = Ui.Brand };
+            barBack.Controls.Add(_folderBar);
 
-            _vaultLine = Ui.BoxText(
-                "Pronto! Clique em 'Editar no PC' no portal para sincronizar documentos.",
-                9f, true, Ui.Ink, 20, 72, 724, 22, ContentAlignment.MiddleLeft);
-            top.Controls.Add(_vaultLine);
+            _folderPrimary = Ui.Flat("Conectar pelo portal", Ui.Brand, Color.White, 20, 164, 170, 36, true);
+            _folderPrimary.Click += delegate { FolderPrimary(); };
+            _folderOnline = Ui.Flat("Ver no portal", Color.White, Ui.Ink, 200, 164, 118, 36, false);
+            _folderOnline.Click += delegate { OpenPortal("/?tab=cloud"); };
+            _folderSync = Ui.Flat("Sincronizar agora", Color.White, Ui.Ink, 328, 164, 138, 36, false);
+            _folderSync.Click += delegate { _vaultFolder.SyncNow(); };
+            _folderPause = Ui.Flat("Pausar", Color.White, Ui.Ink, 476, 164, 118, 36, false);
+            _folderPause.Click += delegate { PauseOrResume(_folderPause); };
+            _folderDisconnect = Ui.Flat("Desconectar…", Color.White, Ui.RedText, 626, 164, 118, 36, false);
+            _folderDisconnect.Click += delegate { AskDisconnect(); };
+            top.Controls.AddRange(new Control[] {
+                _folderGlyph, _folderHeadline, _folderDetail, _folderPath, _folderStorage, barBack,
+                _folderPrimary, _folderOnline, _folderSync, _folderPause, _folderDisconnect });
 
-            Button openFolder = Ui.Flat("Abrir pasta Vault", Color.White, Ui.Ink, 20, 100, 152, 34, true);
+            // "Editar no PC": um arquivo por vez, aberto pelo portal
+            CardPanel listCard = Ui.Card(18, 244, 764, 162);
+            listCard.Controls.Add(Ui.Text("EDITAR NO PC (ARQUIVOS ABERTOS PELO PORTAL)", 8.5f, true, Ui.Muted, 20, 12));
+            _vaultLine = Ui.BoxText("", 9f, true, Ui.Ink, 20, 32, 724, 20, ContentAlignment.MiddleLeft);
+            listCard.Controls.Add(_vaultLine);
+            _vaultEmptyHint = Ui.BoxText(
+                "Nenhum arquivo aberto agora. Ao clicar em \"Editar no PC\" no portal, o arquivo abre no Excel, no Word ou no programa dele, " +
+                "e cada Ctrl+S vira uma versão nova no cofre.",
+                9f, false, Ui.Muted, 20, 56, 724, 44, ContentAlignment.TopLeft);
+            listCard.Controls.Add(_vaultEmptyHint);
+
+            Button openFolder = Ui.Flat("Abrir pasta das edições", Color.White, Ui.Ink, 20, 118, 176, 32, false);
             openFolder.Click += delegate { _vaultSync.OpenSyncFolder(); };
-
-            _vaultSyncNowBtn = Ui.Flat("Salvar agora", Ui.GreenSoft, Ui.GreenText, 182, 100, 140, 34, true);
+            _vaultSyncNowBtn = Ui.Flat("Salvar agora", Color.White, Ui.Ink, 206, 118, 120, 32, false);
             _vaultSyncNowBtn.Enabled = false;
             _vaultSyncNowBtn.Click += delegate { _vaultSync.ForceSyncAll(); };
-
-            _vaultCloseAllBtn = Ui.Flat("Desbloquear todos", Ui.RedSoft, Ui.RedText, 332, 100, 162, 34, true);
+            _vaultCloseAllBtn = Ui.Flat("Encerrar e desbloquear", Color.White, Ui.RedText, 336, 118, 176, 32, false);
             _vaultCloseAllBtn.Enabled = false;
             _vaultCloseAllBtn.Click += delegate { _vaultSync.CloseAllSessions(false); };
-
-            top.Controls.AddRange(new Control[] { openFolder, _vaultSyncNowBtn, _vaultCloseAllBtn });
-
-            CardPanel listCard = Ui.Card(18, 174, 764, 232);
-            listCard.Controls.Add(Ui.Text("ARQUIVOS EM EDICAO AGORA", 8.5f, true, Ui.Muted, 20, 14));
-            _vaultEmptyHint = Ui.BoxText(
-                "Nenhum arquivo em edicao sincronizada no momento.\r\nUse o botao 'Abrir Portal' abaixo para acessar seus documentos no Cloud Vault.",
-                9f, false, Ui.Muted, 20, 56, 724, 60, ContentAlignment.TopLeft);
-            listCard.Controls.Add(_vaultEmptyHint);
+            listCard.Controls.AddRange(new Control[] { openFolder, _vaultSyncNowBtn, _vaultCloseAllBtn });
 
             _vaultFileList = new ListBox
             {
-                Location = Ui.Pt(20, 44),
-                Size = Ui.Sz(724, 170),
+                Location = Ui.Pt(20, 54),
+                Size = Ui.Sz(724, 58),
                 Font = new Font("Segoe UI", 9.5f),
                 BorderStyle = BorderStyle.FixedSingle,
                 ForeColor = Ui.Ink,
@@ -9820,7 +12382,7 @@ namespace NexusITAM
             Panel page = CreateTabContainer();
 
             CardPanel diagCard = Ui.Card(18, 16, 764, 294);
-            diagCard.Controls.Add(Ui.Text("DIAGNOSTICO DO AGENTE EM TEMPO REAL", 8.5f, true, Ui.Muted, 20, 14));
+            diagCard.Controls.Add(Ui.Text("DIAGNÓSTICO DO AGENTE EM TEMPO REAL", 8.5f, true, Ui.Muted, 20, 14));
             _diagBox = new TextBox
             {
                 Multiline = true,
@@ -9852,7 +12414,7 @@ namespace NexusITAM
                 catch { }
             };
 
-            Button copyDiagBtn = Ui.Flat("Copiar diagnostico", Color.White, Ui.Ink, 386, 34, 174, 36, true);
+            Button copyDiagBtn = Ui.Flat("Copiar diagnóstico", Color.White, Ui.Ink, 386, 34, 174, 36, true);
             copyDiagBtn.Click += delegate
             {
                 try
@@ -9918,7 +12480,7 @@ namespace NexusITAM
 
         private void TriggerInventorySync()
         {
-            _sync.Text = "Solicitando coleta de inventario...";
+            _sync.Text = "Solicitando coleta de inventário...";
             _invStatusVal.Text = "Coletando...";
             _invStatusVal.ForeColor = Ui.Brand;
             _engine.RequestInventory();
@@ -9926,9 +12488,14 @@ namespace NexusITAM
 
         private void OpenPortal()
         {
+            OpenPortal("");
+        }
+
+        private static void OpenPortal(string pathAndQuery)
+        {
             try
             {
-                Process.Start(new ProcessStartInfo("https://portal-itam-nexus.web.app") { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(AgentInfo.PortalUrl + pathAndQuery) { UseShellExecute = true });
             }
             catch { }
         }
@@ -9987,14 +12554,14 @@ namespace NexusITAM
             if (ramPct >= 90 || diskPct >= 90)
             {
                 _perfHint.Text = ramPct >= 90
-                    ? string.Format(CultureInfo.CurrentCulture, "Atencao: memoria RAM em {0}% ({1}/{2} GB). Feche abas ou programas em desuso se notar lentidao.", ramPct, ramUsed, ramTotal)
-                    : string.Format(CultureInfo.CurrentCulture, "Atencao: disco em {0}% ({1} GB livres). Libere espaco ou acione a equipe de TI.", diskPct, diskFree);
+                    ? string.Format(CultureInfo.CurrentCulture, "Atenção: memória RAM em {0}% ({1}/{2} GB). Feche abas ou programas em desuso se notar lentidão.", ramPct, ramUsed, ramTotal)
+                    : string.Format(CultureInfo.CurrentCulture, "Atenção: disco em {0}% ({1} GB livres). Libere espaço ou acione a equipe de TI.", diskPct, diskFree);
                 _perfHint.BackColor = Ui.AmberSoft;
                 _perfHint.ForeColor = Ui.AmberText;
             }
             else
             {
-                _perfHint.Text = "Equipamento operando dentro dos parametros normais. Os indicadores sao enviados ao painel de TI para suporte proativo.";
+                _perfHint.Text = "Equipamento operando dentro dos parâmetros normais. Os indicadores são enviados ao painel de TI para suporte proativo.";
                 _perfHint.BackColor = Color.FromArgb(248, 250, 252);
                 _perfHint.ForeColor = Ui.Slate;
             }
@@ -10004,7 +12571,7 @@ namespace NexusITAM
             MachineIdentity.PrimaryNetwork(out ip, out mac);
             string patrimonyLabel = string.IsNullOrEmpty(_config.patrimony) ? Environment.MachineName : _config.patrimony;
             string powerSrc = PowerManager.PowerSourceLabel();
-            string powerPt = powerSrc == "ac" ? "Na tomada (AC)" : (powerSrc == "battery" ? "Na bateria" : "Nao identificada");
+            string powerPt = powerSrc == "ac" ? "Na tomada (AC)" : (powerSrc == "battery" ? "Na bateria" : "Não identificada");
 
             ServiceHealthSnapshot health = _engine.CurrentHealth;
             bool svcUp = AgentEngine.ServiceRunning();
@@ -10012,7 +12579,7 @@ namespace NexusITAM
             string policyMode = svcUp && !string.IsNullOrEmpty(health.remoteAccess) ? health.remoteAccess : _engine.RemoteAccessPolicy;
             bool keepAc = svcUp ? health.keepAwakeOnAc : _engine.KeepAwakeOnAcEnabled;
 
-            _headerSubtitle.Text = "Agente Corporativo · v" + AgentInfo.Version + " · " + (svcUp ? "Servico Windows" : "Modo Portatil");
+            _headerSubtitle.Text = "Agente Corporativo · v" + AgentInfo.Version + " · " + (svcUp ? "Serviço Windows" : "Modo Portátil");
             _policyPill.Text = Ui.FormatPolicyPt(policyMode);
             if (policyMode == "disabled")
             {
@@ -10036,7 +12603,7 @@ namespace NexusITAM
             _infoPowerVal.Text = powerPt;
             _infoSerialVal.Text = string.IsNullOrEmpty(MachineIdentity.SerialNumber) ? "-" : MachineIdentity.SerialNumber;
 
-            _svcStatusVal.Text = svcUp ? "Ativo (SYSTEM)" : "Modo portatil";
+            _svcStatusVal.Text = svcUp ? "Ativo (SYSTEM)" : "Modo portátil";
             _svcStatusVal.ForeColor = svcUp ? Ui.GreenText : Ui.AmberText;
 
             DateTime? hbUtc = Json.Time(health.lastHeartbeatUtc);
@@ -10054,12 +12621,12 @@ namespace NexusITAM
             }
             else if (!_engine.Enrolled)
             {
-                _cloudStatusVal.Text = "Nao matriculado";
+                _cloudStatusVal.Text = "Não matriculado";
                 _cloudStatusVal.ForeColor = Ui.AmberText;
             }
             else
             {
-                _cloudStatusVal.Text = _currentBadgeText == "RECONECTANDO" ? "Reconectando..." : "Sem comunicacao";
+                _cloudStatusVal.Text = _currentBadgeText == "RECONECTANDO" ? "Reconectando..." : "Sem comunicação";
                 _cloudStatusVal.ForeColor = _currentBadgeText == "RECONECTANDO" ? Ui.AmberText : Ui.RedText;
             }
 
@@ -10067,7 +12634,7 @@ namespace NexusITAM
             {
                 _invStatusVal.Text = "Coletando agora...";
                 _invStatusVal.ForeColor = Ui.Brand;
-                _sync.Text = "Coletando inventario...";
+                _sync.Text = "Coletando inventário...";
             }
             else
             {
@@ -10076,31 +12643,28 @@ namespace NexusITAM
                 {
                     DateTime loc = invUtc.Value.ToLocalTime();
                     string when = loc.Date == DateTime.Now.Date
-                        ? "Hoje as " + loc.ToString("HH:mm", CultureInfo.InvariantCulture)
+                        ? "Hoje às " + loc.ToString("HH:mm", CultureInfo.InvariantCulture)
                         : loc.ToString("dd/MM HH:mm", CultureInfo.InvariantCulture);
                     _invStatusVal.Text = when;
                     _invStatusVal.ForeColor = Ui.Ink;
-                    _sync.Text = "Ultimo inventario: " + when;
+                    _sync.Text = "Último inventário: " + when;
                 }
                 else
                 {
-                    _invStatusVal.Text = "Automatico ativo";
+                    _invStatusVal.Text = "Automático ativo";
                     _invStatusVal.ForeColor = Ui.Muted;
                 }
             }
 
             int vaultCount = _vaultSync.ActiveCount;
-            _vaultHomeVal.Text = vaultCount > 0
-                ? string.Format(CultureInfo.InvariantCulture, "{0} arquivo(s) aberto(s)", vaultCount)
-                : "Pronto";
-            _vaultHomeVal.ForeColor = vaultCount > 0 ? Ui.Brand : Ui.GreenText;
+            RenderVaultFolder();
             _tabButtons[2].Text = vaultCount > 0 ? string.Format(CultureInfo.InvariantCulture, "Nexus Vault ({0})", vaultCount) : "Nexus Vault";
 
             _statusLine.Text = _engine.StatusText;
             _powerDetail.Text = string.Format(CultureInfo.InvariantCulture,
                 "Fonte atual: {0}\r\nAnti-Standby (AC): {1}\r\nWake-on-LAN: Pronto (v{2})\r\nMAC principal: {3}",
                 powerPt,
-                keepAc ? "Ativo pela TI" : "Padrao do Windows",
+                keepAc ? "Ativo pela TI" : "Padrão do Windows",
                 AgentInfo.Version,
                 string.IsNullOrEmpty(mac) ? "-" : mac);
 
@@ -10109,6 +12673,7 @@ namespace NexusITAM
             {
                 List<string> files = _vaultSync.GetActiveFileLines();
                 _vaultEmptyHint.Visible = (files.Count == 0);
+                _vaultLine.Visible = (files.Count > 0);
                 _vaultFileList.Visible = (files.Count > 0);
                 _vaultFileList.BeginUpdate();
                 _vaultFileList.Items.Clear();
@@ -10120,26 +12685,26 @@ namespace NexusITAM
             if (_activeTab == 3)
             {
                 StringBuilder sb = new StringBuilder();
-                sb.AppendLine("NEXUS ITAM AGENT v" + AgentInfo.Version + "  —  DIAGNOSTICO LOCAL");
+                sb.AppendLine("NEXUS ITAM AGENT v" + AgentInfo.Version + "  —  DIAGNÓSTICO LOCAL");
                 sb.AppendLine("--------------------------------------------------------------------");
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Servico Windows (NexusITAMAgent): {1}", svcUp ? "OK" : "AVISO", svcUp ? "Em execucao (SYSTEM)" : "Nao detectado (modo portatil)"));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Serviço Windows (NexusITAMAgent): {1}", svcUp ? "OK" : "AVISO", svcUp ? "Em execução (SYSTEM)" : "Não detectado (modo portátil)"));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Status na Nuvem: {1}", (svcFresh || _currentBadgeText == "CONECTADO") ? "OK" : "ALERTA", _engine.StatusText));
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "     Ultimo heartbeat do servico: {0} (intervalo {1}s)", hbUtc.HasValue ? hbUtc.Value.ToLocalTime().ToString("dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture) : "aguardando", health.heartbeatSeconds));
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Matricula: {1}  |  Empresa: {2}  |  ID: {3}", _engine.Enrolled ? "OK" : "PENDENTE", _engine.Enrolled ? "Ativa" : "Nao matriculado", string.IsNullOrEmpty(_engine.TenantId) ? "-" : _engine.TenantId, _engine.AccessId));
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Equipamento: {0}  |  Patrimonio: {1}  |  Usuario: {2}", Environment.MachineName, patrimonyLabel, Environment.UserName));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "     Último heartbeat do serviço: {0} (intervalo {1}s)", hbUtc.HasValue ? hbUtc.Value.ToLocalTime().ToString("dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture) : "aguardando", health.heartbeatSeconds));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Matricula: {1}  |  Empresa: {2}  |  ID: {3}", _engine.Enrolled ? "OK" : "PENDENTE", _engine.Enrolled ? "Ativa" : "Não matriculado", string.IsNullOrEmpty(_engine.TenantId) ? "-" : _engine.TenantId, _engine.AccessId));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Equipamento: {0}  |  Patrimônio: {1}  |  Usuário: {2}", Environment.MachineName, patrimonyLabel, Environment.UserName));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] Rede (IPv4 / MAC): {1} / {2}", string.IsNullOrEmpty(ip) ? "AVISO" : "OK", string.IsNullOrEmpty(ip) ? "sem IP" : ip, string.IsNullOrEmpty(mac) ? "sem MAC" : mac));
                 bool accessCtrl = svcUp ? health.accessControlActive : _engine.AccessControlActive;
                 int blockedDomCount = svcUp ? health.blockedDomainsCount : AccessPolicyEnforcer.LastBlockedDomainsCount;
                 string accessCtrlText = LocalPolicy.DisableAccessControl
                     ? "Travado por GPO local"
-                    : (accessCtrl ? string.Format(CultureInfo.InvariantCulture, "Ativo ({0} dominio(s) bloqueado(s))", blockedDomCount) : "Inativo");
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Politica Remota: {0}  |  Anti-Standby AC: {1}  |  Restricao Web/Apps: {2}", Ui.FormatPolicyPt(policyMode), keepAc ? "Ativo" : "Inativo", accessCtrlText));
+                    : (accessCtrl ? string.Format(CultureInfo.InvariantCulture, "Ativo ({0} domínio(s) bloqueado(s))", blockedDomCount) : "Inativo");
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Política Remota: {0}  |  Anti-Standby AC: {1}  |  Restrição Web/Apps: {2}", Ui.FormatPolicyPt(policyMode), keepAc ? "Ativo" : "Inativo", accessCtrlText));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[OK] Recursos: CPU {0}% | RAM {1}% ({2}/{3} GB) | Disco {4}% ({5} GB livres)", cpu, ramPct, ramUsed, ramTotal, diskPct, diskFree));
                 string err = !string.IsNullOrEmpty(health.lastError) ? health.lastError : _engine.LastErrorMessage;
                 if (!string.IsNullOrEmpty(err) && _currentBadgeText != "CONECTADO")
                 {
                     sb.AppendLine();
-                    sb.AppendLine("Ultimo aviso tecnico: " + err);
+                    sb.AppendLine("Último aviso técnico: " + err);
                 }
                 _diagBox.Text = sb.ToString();
             }
@@ -10159,8 +12724,7 @@ namespace NexusITAM
                 {
                     AgentLog.Write("Binario atualizado em disco detectado; reiniciando bandeja para versao nova.");
                     if (_tray != null) _tray.Visible = false;
-                    _vaultSync.Stop();
-                    _engine.Stop();
+                    StopBackground();
                     Program.ReleaseTrayLock();
                     try { Process.Start(installed, "--tray"); } catch { }
                     Application.Exit();
@@ -10176,12 +12740,16 @@ namespace NexusITAM
             menu.MenuItems.Add("Copiar ID de acesso (" + _engine.AccessId + ")", delegate { try { Clipboard.SetText(_engine.AccessId); } catch { } });
             menu.MenuItems.Add("Abrir Portal do Colaborador", delegate { OpenPortal(); });
             menu.MenuItems.Add("-");
-            menu.MenuItems.Add("Pedir suporte a TI...", delegate { OpenSupport(); });
-            menu.MenuItems.Add("Sincronizar inventario", delegate { TriggerInventorySync(); });
+            menu.MenuItems.Add("Pedir suporte à TI...", delegate { OpenSupport(); });
+            menu.MenuItems.Add("Sincronizar inventário", delegate { TriggerInventorySync(); });
             menu.MenuItems.Add("Reconectar agora", delegate { _engine.ReconnectNow(); });
             menu.MenuItems.Add("-");
-            _vaultStatusItem = new MenuItem("Nexus Vault Auto-Sync: pronto", delegate { _vaultSync.OpenSyncFolder(); });
-            _vaultCloseItem = new MenuItem("Finalizar edicoes Vault e desbloquear", delegate { _vaultSync.CloseAllSessions(false); });
+            _vaultStatusItem = new MenuItem("Nexus Vault", delegate
+            {
+                if (_vaultFolder.Status.Connected) _vaultFolder.OpenFolder();
+                else ShowVaultTab();
+            });
+            _vaultCloseItem = new MenuItem("Finalizar edições Vault e desbloquear", delegate { _vaultSync.CloseAllSessions(false); });
             _vaultCloseItem.Visible = false;
             menu.MenuItems.Add(_vaultStatusItem);
             menu.MenuItems.Add(_vaultCloseItem);
@@ -10196,8 +12764,7 @@ namespace NexusITAM
                 menu.MenuItems.Add("Sair", delegate
                 {
                     _tray.Visible = false;
-                    _vaultSync.Stop();
-                    _engine.Stop();
+                    StopBackground();
                     Application.Exit();
                 });
             }
@@ -10208,6 +12775,187 @@ namespace NexusITAM
             _tray.ContextMenu = menu;
             _tray.Visible = true;
             _tray.DoubleClick += delegate { ShowWindow(); };
+        }
+
+        // ---- pasta do Nexus Vault: segunda bandeja (nuvem) e janela pequena ----
+
+        private void BuildCloudTray()
+        {
+            _flyout = new VaultFlyout(_vaultFolder,
+                delegate(Control anchor, Point at) { CloudMenu().Show(anchor, at); },
+                delegate { OpenPortal("/?tab=cloud"); },
+                delegate(VaultFolderStatus s, Control anchor)
+                {
+                    if (s.State == "revoked" || s.State == "folder_missing") FolderPrimary();
+                    else PauseOrResume(anchor);
+                });
+            _cloudTray = new NotifyIcon();
+            _cloudTray.MouseUp += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                // O mesmo clique que fecha a janela (perda de foco) nao pode reabri-la.
+                if ((DateTime.UtcNow - _flyout.HiddenAtUtc).TotalMilliseconds < 350) return;
+                _flyout.ShowNear(Cursor.Position);
+            };
+            _cloudTray.DoubleClick += delegate { _vaultFolder.OpenFolder(); };
+            _cloudTray.BalloonTipClicked += delegate { _flyout.ShowNear(Cursor.Position); };
+            ContextMenu menu = new ContextMenu();
+            menu.Popup += delegate { FillCloudMenu(menu); };
+            menu.MenuItems.Add("-"); // sem itens o Popup nao dispara
+            _cloudTray.ContextMenu = menu;
+        }
+
+        private ContextMenu CloudMenu()
+        {
+            ContextMenu menu = new ContextMenu();
+            FillCloudMenu(menu);
+            return menu;
+        }
+
+        private void FillCloudMenu(ContextMenu menu)
+        {
+            VaultFolderStatus s = _vaultFolder.Status;
+            menu.MenuItems.Clear();
+            menu.MenuItems.Add("Abrir a pasta", delegate { _vaultFolder.OpenFolder(); }).DefaultItem = true;
+            menu.MenuItems.Add("Ver no portal", delegate { OpenPortal("/?tab=cloud"); });
+            menu.MenuItems.Add("-");
+            if (s.State == "folder_missing") menu.MenuItems.Add("Recriar a pasta", delegate { _vaultFolder.RecreateFolder(); });
+            if (s.State == "revoked") menu.MenuItems.Add("Conectar de novo…", delegate { FolderPrimary(); });
+            if (s.Live)
+            {
+                menu.MenuItems.Add("Sincronizar agora", delegate { _vaultFolder.SyncNow(); });
+                if (s.State == "paused") menu.MenuItems.Add("Retomar a sincronização", delegate { _vaultFolder.Resume(); });
+                else menu.MenuItems.Add("Pausar a sincronização", PauseOptions());
+                menu.MenuItems.Add("-");
+            }
+            menu.MenuItems.Add("Configurações", delegate { ShowVaultTab(); });
+            if (s.LogPath.Length > 0 && File.Exists(s.LogPath))
+            {
+                menu.MenuItems.Add("Registro para a TI", delegate
+                {
+                    try { Process.Start(new ProcessStartInfo(s.LogPath) { UseShellExecute = true }); } catch { }
+                });
+            }
+            menu.MenuItems.Add("Desconectar este computador…", delegate { AskDisconnect(); }).Enabled = s.Connected && s.State != "busy";
+        }
+
+        private MenuItem[] PauseOptions()
+        {
+            List<MenuItem> items = new List<MenuItem>();
+            foreach (int hours in new int[] { 2, 8, 24 })
+            {
+                int h = hours;
+                items.Add(new MenuItem("Por " + h + " horas", delegate { _vaultFolder.Pause(h * 60); }));
+            }
+            return items.ToArray();
+        }
+
+        private void PauseOrResume(Control anchor)
+        {
+            if (_vaultFolder.Status.State == "paused")
+            {
+                _vaultFolder.Resume();
+                return;
+            }
+            new ContextMenu(PauseOptions()).Show(anchor, new Point(0, anchor.Height));
+        }
+
+        private void FolderPrimary()
+        {
+            VaultFolderStatus s = _vaultFolder.Status;
+            if (s.State == "blocked" || s.State == "unauthorized" || !_engine.VaultAuthorized) return;
+            if (s.State == "folder_missing") _vaultFolder.RecreateFolder();
+            else if (s.State == "revoked" || !s.Connected) OpenPortal("/?tab=cloud&conectar=1");
+            else _vaultFolder.OpenFolder();
+        }
+
+        private void AskDisconnect()
+        {
+            VaultFolderStatus s = _vaultFolder.Status;
+            if (!s.Connected) return;
+            using (VaultDisconnectDialog dlg = new VaultDisconnectDialog(s))
+            {
+                if (dlg.ShowDialog(Visible ? this : null) == DialogResult.OK) _vaultFolder.Disconnect(dlg.DeleteLocal);
+            }
+        }
+
+        private void ShowVaultTab()
+        {
+            SelectTab(2);
+            ShowWindow();
+        }
+
+        private void RenderVaultFolder()
+        {
+            VaultFolderStatus s = _vaultFolder.Status;
+            string headline = VaultFolderText.Headline(s);
+            bool connected = s.Connected;
+            int editing = _vaultSync.ActiveCount;
+
+            bool vaultAllowed = _engine.VaultAuthorized;
+            bool restricted = !vaultAllowed || s.State == "blocked" || s.State == "unauthorized";
+            _vaultHomeVal.Text = restricted ? headline
+                : connected ? headline
+                : editing > 0 ? string.Format(CultureInfo.InvariantCulture, "{0} arquivo(s) aberto(s)", editing)
+                : "Pasta não conectada";
+            _vaultHomeVal.ForeColor = restricted ? Ui.Muted
+                : !connected ? (editing > 0 ? Ui.Brand : Ui.Muted)
+                : s.State == "up_to_date" ? Ui.GreenText
+                : s.State == "attention" ? Ui.AmberText
+                : s.State == "revoked" || s.State == "folder_missing" ? Ui.RedText
+                : Ui.Brand;
+            if (_vaultStatusItem != null)
+            {
+                _vaultStatusItem.Enabled = !restricted;
+                _vaultStatusItem.Text = restricted
+                    ? "Nexus Vault: " + headline.ToLowerInvariant()
+                    : connected ? "Nexus Vault: " + headline.ToLowerInvariant() + " (abrir pasta)" : "Nexus Vault: conectar a pasta…";
+            }
+
+            _folderHeadline.Text = headline;
+            _folderDetail.Text = VaultFolderText.Detail(s);
+            _folderPath.Text = connected && !restricted ? s.Owner + " · " + s.Root : "";
+            _folderStorage.Text = restricted ? "" : VaultFolderText.Storage(s);
+            _folderBar.Parent.Visible = !restricted && s.QuotaBytes > 0;
+            if (!restricted && s.QuotaBytes > 0)
+            {
+                double part = Math.Max(0.0, Math.Min(1.0, (double)s.UsedBytes / s.QuotaBytes));
+                _folderBar.Width = (int)(_folderBar.Parent.Width * part);
+                _folderBar.BackColor = part >= 0.9 ? Ui.Red : part >= 0.8 ? Ui.Amber : Ui.Brand;
+            }
+            _folderPrimary.Text = s.State == "unauthorized" ? "Aguardando liberação da TI"
+                : s.State == "blocked" ? "Desativado pela TI"
+                : s.State == "folder_missing" ? "Recriar a pasta"
+                : s.State == "revoked" ? "Conectar de novo"
+                : connected ? "Abrir a pasta"
+                : "Conectar pelo portal";
+            _folderPrimary.Enabled = !restricted && s.State != "busy" && s.State != "unavailable";
+            _folderOnline.Visible = connected && !restricted;
+            _folderSync.Visible = connected && !restricted;
+            _folderSync.Enabled = s.Live && !restricted;
+            _folderPause.Visible = connected && !restricted;
+            _folderPause.Enabled = s.Live && !restricted;
+            _folderPause.Text = s.State == "paused" ? "Retomar" : "Pausar";
+            _folderDisconnect.Visible = connected && !restricted;
+            _folderDisconnect.Enabled = s.State != "busy" && !restricted;
+            _folderGlyph.Invalidate();
+
+            if (_cloudTray != null)
+            {
+                string key = VaultGlyph.SignFor(s) + VaultFolderText.Tone(s).ToArgb().ToString(CultureInfo.InvariantCulture);
+                if (key != _cloudIconKey)
+                {
+                    _cloudIconKey = key;
+                    IntPtr old = _cloudIcon;
+                    using (Bitmap bmp = VaultGlyph.Tray(s, Math.Max(16, SystemInformation.SmallIconSize.Width))) _cloudIcon = bmp.GetHicon();
+                    _cloudTray.Icon = Icon.FromHandle(_cloudIcon);
+                    if (old != IntPtr.Zero) NativeMethods.DestroyIcon(old);
+                }
+                _cloudTray.Text = SafeTrayTooltip((s.DisplayName.Length > 0 ? s.DisplayName : "Nexus Vault") + "\n" + headline);
+                bool show = !restricted && (connected || s.State == "busy");
+                if (_cloudTray.Visible != show) _cloudTray.Visible = show;
+            }
+            if (_flyout != null) _flyout.Follow(s);
         }
 
         private void ShowWindow()
@@ -10227,7 +12975,9 @@ namespace NexusITAM
                 return;
             }
             if (_tray != null) _tray.Visible = false;
+            _vaultFolder.Stop();
             _vaultSync.Stop();
+            if (_cloudTray != null) _cloudTray.Visible = false;
             base.OnFormClosing(e);
         }
 
@@ -10235,14 +12985,14 @@ namespace NexusITAM
         {
             if (!_engine.Enrolled)
             {
-                MessageBox.Show(this, "Este computador ainda nao esta conectado a empresa.", "Nexus ITAM", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "Este computador ainda não está conectado à empresa.", "Nexus ITAM", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             using (SupportDialog dlg = new SupportDialog())
             {
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 _engine.RequestSupport(dlg.Issue, dlg.Priority);
-                _tray.ShowBalloonTip(4000, "Nexus ITAM", "Pedido enviado. A TI foi avisada e pode pedir acesso a sua tela.", ToolTipIcon.Info);
+                _tray.ShowBalloonTip(4000, "Nexus ITAM", "Pedido enviado. A TI foi avisada e pode pedir acesso à sua tela.", ToolTipIcon.Info);
             }
         }
 
@@ -10263,7 +13013,7 @@ namespace NexusITAM
                 string temp = Path.Combine(AgentPaths.UserDir, "setup-" + Guid.NewGuid().ToString("N") + ".json");
                 if (!cfg.SaveTo(temp))
                 {
-                    MessageBox.Show(this, "Nao foi possivel preparar a instalacao.", "Nexus ITAM", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, "Não foi possível preparar a instalação.", "Nexus ITAM", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
                 try
@@ -10276,10 +13026,9 @@ namespace NexusITAM
                         p.WaitForExit();
                         if (p.ExitCode == 0)
                         {
-                            MessageBox.Show(this, "Computador conectado. O agente instalado ja esta em execucao.", "Nexus ITAM", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            MessageBox.Show(this, "Computador conectado. O agente instalado já está em execução.", "Nexus ITAM", MessageBoxButtons.OK, MessageBoxIcon.Information);
                             _tray.Visible = false;
-                            _vaultSync.Stop();
-                            _engine.Stop();
+                            StopBackground();
                             // Esta bandeja (portatil) da lugar a instalada, sem privilegios elevados.
                             Program.ReleaseTrayLock();
                             try { Process.Start(AgentPaths.InstalledExe, "--tray"); } catch { }
@@ -10287,14 +13036,14 @@ namespace NexusITAM
                         }
                         else
                         {
-                            MessageBox.Show(this, "A instalacao falhou (codigo " + p.ExitCode + "). Detalhes em " +
+                            MessageBox.Show(this, "A instalação falhou (código " + p.ExitCode + "). Detalhes em " +
                                 Path.Combine(AgentPaths.MachineDir, "logs", "install.log"), "Nexus ITAM", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         }
                     }
                 }
                 catch (Win32Exception)
                 {
-                    MessageBox.Show(this, "A instalacao precisa de permissao de administrador.", "Nexus ITAM", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, "A instalação precisa de permissão de administrador.", "Nexus ITAM", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 finally
                 {
@@ -10359,7 +13108,7 @@ namespace NexusITAM
                     if (_indicator == null || _indicator.IsDisposed) _indicator = new SessionIndicator(delegate { _engine.EndSessionByUser(); });
                     _indicator.SetOperator(operatorName);
                     _indicator.Show();
-                    _tray.ShowBalloonTip(4000, "Nexus ITAM - Acesso remoto", operatorName + " esta conectado a este computador.", ToolTipIcon.Info);
+                    _tray.ShowBalloonTip(4000, "Nexus ITAM - Acesso remoto", operatorName + " está conectado a este computador.", ToolTipIcon.Info);
                 }
                 else if (_indicator != null && !_indicator.IsDisposed)
                 {
@@ -10381,6 +13130,12 @@ namespace NexusITAM
             NativeMethods.LockWorkStation();
         }
 
+        public void OnVaultAuthorizationChanged()
+        {
+            _vaultFolder.NotifyAuthorizationChanged();
+            OnUi(delegate { RenderVaultFolder(); });
+        }
+
         // ---- IVaultSyncUi ---------------------------------------------------
 
         public void OnVaultSyncChanged(int activeCount, string summaryLine)
@@ -10390,12 +13145,6 @@ namespace NexusITAM
                 if (_vaultLine != null) _vaultLine.Text = summaryLine;
                 if (_vaultSyncNowBtn != null) _vaultSyncNowBtn.Enabled = activeCount > 0;
                 if (_vaultCloseAllBtn != null) _vaultCloseAllBtn.Enabled = activeCount > 0;
-                if (_vaultStatusItem != null)
-                {
-                    _vaultStatusItem.Text = activeCount > 0
-                        ? string.Format(CultureInfo.InvariantCulture, "Nexus Vault: {0} arquivo(s) em edicao (abrir pasta)", activeCount)
-                        : "Nexus Vault Auto-Sync: pronto";
-                }
                 if (_vaultCloseItem != null) _vaultCloseItem.Visible = activeCount > 0;
             });
         }
@@ -10404,8 +13153,66 @@ namespace NexusITAM
         {
             OnUi(delegate
             {
-                if (_tray != null) _tray.ShowBalloonTip(4000, title, text, icon);
+                NotifyIcon from = _cloudTray != null && _cloudTray.Visible ? _cloudTray : _tray;
+                if (from != null && !string.IsNullOrEmpty(text)) from.ShowBalloonTip(5000, title, text, icon);
             });
+        }
+
+        public void OnVaultConnectRequested(string apiBase, string code)
+        {
+            _vaultFolder.Connect(apiBase, code);
+        }
+
+        // ---- IVaultFolderUi -------------------------------------------------
+
+        public void OnVaultFolderChanged(VaultFolderStatus status)
+        {
+            // Uma copia de 500 arquivos gera centenas de eventos: um desenho pendente por vez.
+            if (Interlocked.Exchange(ref _folderRenderQueued, 1) == 1) return;
+            OnUi(delegate
+            {
+                Interlocked.Exchange(ref _folderRenderQueued, 0);
+                RenderVaultFolder();
+            });
+        }
+
+        public void ShowVaultMessage(string text, MessageBoxIcon icon)
+        {
+            OnUi(delegate
+            {
+                using (Form front = new Form())
+                {
+                    front.TopMost = true;
+                    MessageBox.Show(front, text, "Nexus Vault", MessageBoxButtons.OK, icon);
+                }
+            });
+        }
+
+        public void OpenInExplorer(string path, bool select)
+        {
+            try
+            {
+                string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                Process.Start(explorer, (select ? "/select," : "") + "\"" + path + "\"");
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Write("Abrir a pasta do Nexus Vault: {0}", ex.Message);
+            }
+        }
+
+        public string ConfirmVaultConnect(string name, string email, string company)
+        {
+            string root = null;
+            Invoke((MethodInvoker)delegate
+            {
+                using (VaultConnectDialog dlg = new VaultConnectDialog(name, email, company))
+                {
+                    dlg.Shown += delegate { dlg.Activate(); };
+                    if (dlg.ShowDialog() == DialogResult.OK) root = dlg.Root;
+                }
+            });
+            return root;
         }
     }
 
@@ -10522,6 +13329,15 @@ namespace NexusITAM
                 if (Installer.IsAdmin()) ProtocolRegistrar.RegisterMachine(targetExe);
                 ProtocolRegistrar.RegisterUser(targetExe);
                 return 0;
+            }
+
+            // Menu do botao direito na pasta do Nexus Vault: --vault-item <acao> "<caminho>"
+            int item = Array.FindIndex(args, delegate(string a) { return string.Equals(a, "--vault-item", StringComparison.OrdinalIgnoreCase); });
+            if (item >= 0)
+            {
+                AgentLog.Init("vault-item-" + Environment.UserName);
+                Application.EnableVisualStyles();
+                return item + 2 < args.Length ? VaultExplorerMenu.Run(args[item + 1], args[item + 2]) : 2;
             }
 
             if (Has(args, "--vault-open"))

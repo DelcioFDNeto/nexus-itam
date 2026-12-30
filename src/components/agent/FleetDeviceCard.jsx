@@ -10,6 +10,8 @@ import {
   ArrowUpCircle,
   Building2,
   Check,
+  Cloud,
+  CloudOff,
   Copy,
   Globe,
   Laptop,
@@ -17,6 +19,7 @@ import {
   Monitor,
   Server,
   ShieldAlert,
+  Sparkles,
   Terminal,
   Trash2,
   User,
@@ -67,11 +70,13 @@ const FleetDeviceCard = ({
   wakingKey = '',
   updatingKey = '',
   removingKey = '',
+  togglingVaultKey = '',
   onCopyAccessId,
   onOpenRemote,
   onWakeMachine,
   onSingleUpdate,
   onRemoveOfflineRegistration,
+  onToggleVaultAccess,
 }) => {
   const displayName = getMachineDisplayName(item);
   const userInfo = extractDisplayUser(item);
@@ -182,6 +187,14 @@ const FleetDeviceCard = ({
                 title={item.outdated ? `Desatualizado (última: v${AGENT_VERSION})` : 'Agente atualizado'}
               >
                 v{item.agentVersion}
+              </span>
+            )}
+            {item.vaultAuthorized && (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-sky-50 dark:bg-sky-950/60 border border-sky-200/80 dark:border-sky-800 text-sky-700 dark:text-sky-300 font-bold text-[10px]"
+                title="Notebook autorizado no console para acessar o Nexus Vault"
+              >
+                <Cloud size={10} aria-hidden="true" /> Vault
               </span>
             )}
           </div>
@@ -300,6 +313,41 @@ const FleetDeviceCard = ({
         >
           <Monitor size={14} aria-hidden="true" />
           <span>NexusDesk</span>
+        </button>
+
+        {canManageAgents && devKey && onToggleVaultAccess && (
+          <button
+            type="button"
+            onClick={() => onToggleVaultAccess(item)}
+            disabled={togglingVaultKey === devKey}
+            className={`min-h-[44px] min-w-[44px] p-2 rounded-xl border font-bold text-xs inline-flex items-center justify-center transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
+              item.vaultAuthorized
+                ? 'bg-emerald-500/15 hover:bg-rose-500/15 border-emerald-500/35 hover:border-rose-500/35 text-emerald-700 dark:text-emerald-300 hover:text-rose-600 dark:hover:text-rose-300'
+                : 'bg-slate-100 hover:bg-sky-50 dark:bg-[#18181b] dark:hover:bg-sky-950/40 border-slate-200/70 dark:border-zinc-700 text-slate-500 hover:text-sky-600 dark:text-zinc-400 dark:hover:text-sky-300'
+            }`}
+            title={
+              item.vaultAuthorized
+                ? 'Nexus Vault liberado — clique para revogar acesso neste notebook'
+                : 'Nexus Vault bloqueado — clique para autorizar este notebook'
+            }
+            aria-label={
+              item.vaultAuthorized
+                ? `Revogar acesso ao Nexus Vault em ${displayName}`
+                : `Autorizar Nexus Vault em ${displayName}`
+            }
+          >
+            {item.vaultAuthorized ? <Cloud size={14} aria-hidden="true" /> : <CloudOff size={14} aria-hidden="true" />}
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => onOpenRemote?.(devicePayload, item, 'optimize')}
+          className="min-h-[44px] min-w-[44px] p-2 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-700 dark:text-sky-300 font-bold text-xs inline-flex items-center justify-center transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+          title="Otimizar e Auditar Máquina (Suite V6)"
+          aria-label={`Otimizar e auditar ${displayName}`}
+        >
+          <Sparkles size={14} aria-hidden="true" />
         </button>
 
         <button

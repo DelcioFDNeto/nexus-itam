@@ -1,5 +1,3 @@
-using System.Text.Json;
-
 namespace NexusVaultSync.Core;
 
 /// <summary>
@@ -21,6 +19,12 @@ public sealed record RemoteItem
     public string? LockedByEmail { get; init; }
     public string? EffectiveAccess { get; init; }
 
+    /// <summary>
+    /// Se a pessoa pode excluir ou tirar o item da pasta. Nulo quando a resposta
+    /// não informa (servidor antigo ou resposta de envio): vale o que já se sabia.
+    /// </summary>
+    public bool? CanDelete { get; init; }
+
     /// <summary>O item sumiu para esta pessoa (lixeira, exclusão definitiva ou perda de acesso).</summary>
     public bool Deleted { get; init; }
     public string? DeletedReason { get; init; }
@@ -33,44 +37,58 @@ public sealed record RemoteItem
     /// <summary>Pode gravar (enviar alterações) neste item.</summary>
     public bool CanWrite => EffectiveAccess is "editor" or "full_control";
 
+    public static RemoteItem Gone(string id, string reason) => new() { Id = id, Deleted = true, DeletedReason = reason };
+
     /// <summary>
     /// Lê tanto o formato do delta (sha256/version) quanto o de nó serializado
     /// pelas rotas comuns (sha256Hash/currentVersion).
     /// </summary>
-    public static RemoteItem FromJson(JsonElement e)
+    public static RemoteItem FromJson(JsonValue e)
     {
-        string? Str(string name) =>
-            e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-        long Long(string name) =>
-            e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : 0;
-        bool Bool(string name) =>
-            e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
-        DateTimeOffset? Time(string name) =>
-            Str(name) is { } s && DateTimeOffset.TryParse(s, out var t) ? t : null;
-
-        var version = Long("version");
-        if (version == 0) version = Long("currentVersion");
-
+        var version = e["version"].AsLong() ?? e["currentVersion"].AsLong() ?? 1;
         return new RemoteItem
         {
-            Id = Str("id") ?? throw new FormatException("Item sem id."),
-            ParentId = Str("parentId"),
-            Name = Str("name") ?? "",
-            Type = Str("type") ?? Str("nodeType") ?? "file",
-            SizeBytes = Long("sizeBytes"),
-            Sha256 = Str("sha256") ?? Str("sha256Hash"),
+            Id = e["id"].AsString() ?? throw new FormatException("Item sem id."),
+            ParentId = e["parentId"].AsString(),
+            Name = e["name"].AsString() ?? "",
+            Type = e["type"].AsString() ?? e["nodeType"].AsString() ?? "file",
+            SizeBytes = e["sizeBytes"].AsLong() ?? 0,
+            Sha256 = e["sha256"].AsString() ?? e["sha256Hash"].AsString(),
             Version = version > 0 ? (int)version : 1,
-            Etag = Str("etag"),
-            Ctag = Str("ctag"),
-            CreatedAt = Time("createdAt"),
-            UpdatedAt = Time("updatedAt"),
-            LockedByEmail = Str("lockedByEmail"),
-            EffectiveAccess = Str("effectiveAccess"),
-            Deleted = Bool("deleted"),
-            DeletedReason = Str("reason"),
-            ResyncSubtree = Bool("resyncSubtree"),
+            Etag = e["etag"].AsString(),
+            Ctag = e["ctag"].AsString(),
+            CreatedAt = e["createdAt"].AsTime(),
+            UpdatedAt = e["updatedAt"].AsTime(),
+            LockedByEmail = e["lockedByEmail"].AsString(),
+            EffectiveAccess = e["effectiveAccess"].AsString(),
+            CanDelete = e["canDelete"].AsBoolOrNull(),
+            Deleted = e["deleted"].AsBool(),
+            DeletedReason = e["reason"].AsString(),
+            ResyncSubtree = e["resyncSubtree"].AsBool(),
         };
     }
+
+    /// <summary>Formato do delta: o que <see cref="FromJson"/> lê de volta.</summary>
+    public Dictionary<string, object?> ToJson() => new()
+    {
+        ["id"] = Id,
+        ["parentId"] = ParentId,
+        ["name"] = Name,
+        ["type"] = Type,
+        ["sizeBytes"] = SizeBytes,
+        ["sha256"] = Sha256,
+        ["version"] = Version,
+        ["etag"] = Etag,
+        ["ctag"] = Ctag,
+        ["createdAt"] = CreatedAt,
+        ["updatedAt"] = UpdatedAt,
+        ["lockedByEmail"] = LockedByEmail,
+        ["effectiveAccess"] = EffectiveAccess,
+        ["canDelete"] = CanDelete,
+        ["deleted"] = Deleted,
+        ["reason"] = DeletedReason,
+        ["resyncSubtree"] = ResyncSubtree,
+    };
 }
 
 /// <summary>Uma página do delta (ou do retrato inicial).</summary>

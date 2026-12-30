@@ -7,6 +7,8 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  Cloud,
+  CloudOff,
   Cpu,
   Hand,
   HardDrive,
@@ -26,6 +28,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Smartphone,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -44,15 +47,19 @@ import {
   REMOTE_COMMANDS,
   clearRemoteInputEvents,
   dispatchAgentUpdate,
+  dispatchDeviceOptimization,
   dispatchRemoteCommand,
   dispatchWakeDevice,
   formatAccessId,
+  isCommandAllowed,
   isDeviceOnline,
+  isDeviceVaultAuthorized,
   pingRemoteViewer,
   resolveSupportRequest,
   revokeAgentDevice,
   newRemoteSessionId,
   sendRemoteInputEvents,
+  setDeviceVaultAccess,
   startRemoteSession,
   stopRemoteSession,
   subscribeAgentDevice,
@@ -77,6 +84,7 @@ import {
 } from '../utils/focusTrap';
 import { isTopmostModal } from '../utils/modalStack';
 import { keyboardEventToRemote } from '../utils/remoteInput';
+import DeviceOptimizationTab from './agent/DeviceOptimizationTab';
 
 const closeBitmapSafely = (bmp) => {
   if (bmp && typeof bmp.close === 'function') {
@@ -172,6 +180,7 @@ export default function RemoteControlModal({
   const [commandHistory, setCommandHistory] = useState([]);
   const [runningCmdId, setRunningCmdId] = useState('');
   const [runningCmdLabel, setRunningCmdLabel] = useState('');
+  const [runningOptCmdId, setRunningOptCmdId] = useState('');
   const [syncingInventory, setSyncingInventory] = useState(false);
 
   // Processos
@@ -183,6 +192,7 @@ export default function RemoteControlModal({
   const [wingetPkg, setWingetPkg] = useState('');
   const [uninstallName, setUninstallName] = useState('');
   const [wakingDevice, setWakingDevice] = useState(false);
+  const [togglingVault, setTogglingVault] = useState(false);
 
   const [usingRealMouse, setUsingRealMouse] = useState(false);
 
@@ -762,6 +772,7 @@ export default function RemoteControlModal({
     if (runningCmdId && res.commandId === runningCmdId) {
       setRunningCmdId('');
       setRunningCmdLabel('');
+      setRunningOptCmdId((prev) => (prev === res.commandId ? '' : prev));
       if (Number(res.exitCode) && Number(res.exitCode) !== 0) {
         toast.error(res.output || 'O agente reportou falha ao executar o comando.');
       } else {
@@ -1677,6 +1688,32 @@ export default function RemoteControlModal({
     }
   };
 
+  const handleRunOptimization = async (optOptions) => {
+    if (!deviceKey) {
+      toast.error('Dispositivo sem chave de agente.');
+      return;
+    }
+    if (!policy.commandsEnabled || !isCommandAllowed(policy, REMOTE_COMMANDS.OPTIMIZE_DEVICE)) {
+      toast.error('Otimização remota desativada pela política da empresa.');
+      return;
+    }
+    try {
+      const sent = await dispatchDeviceOptimization({
+        tenantId,
+        deviceKey,
+        hostname: hostLabel,
+        options: optOptions,
+        user: currentUser,
+      });
+      setRunningCmdId(sent.id);
+      setRunningOptCmdId(sent.id);
+      setRunningCmdLabel(sent.title || 'Suite de Otimização & Blue Team');
+      toast.success(`Suite de otimização despachada para ${hostLabel}.`);
+    } catch (e) {
+      toast.error(e?.message || 'Erro ao enviar otimização remota.');
+    }
+  };
+
   const handleRunPowerShell = async (e) => {
     e?.preventDefault();
     if (!psInput.trim()) return;
@@ -1758,6 +1795,55 @@ export default function RemoteControlModal({
       onClose?.();
     } catch (e) {
       toast.error(e?.message || 'Erro ao revogar.');
+    }
+  };
+
+  const handleToggleVaultAuth = async () => {
+    if (!tenantId || !deviceKey) return;
+    const currentlyAllowed = isDeviceVaultAuthorized(liveDevice);
+    const nextEnabled = !currentlyAllowed;
+    if (!nextEnabled) {
+      const ok = await confirm({
+        title: `Revogar acesso ao Nexus Vault em ${hostLabel}?`,
+        message:
+          'Este notebook deixará de sincronizar a pasta do Nexus Vault no Explorer e não poderá abrir arquivos do cofre pelo agente. Sessões de sincronização ativas com este nome também serão desconectadas.',
+        danger: true,
+        confirmLabel: 'Revogar Nexus Vault',
+      });
+      if (!ok) return;
+    }
+    setTogglingVault(true);
+    try {
+      await setDeviceVaultAccess({
+        tenantId,
+        deviceKey,
+        hostname: hostLabel,
+        enabled: nextEnabled,
+        user: currentUser,
+      });
+      if (!nextEnabled) {
+        try {
+          const syncRes = await microservicesApi.listSyncDevices({ all: true });
+          const rawHost = String(liveDevice?.hostname || hostLabel || '').trim().toLowerCase();
+          const matching = (syncRes?.devices || []).filter(
+            (d) => d.active && String(d.name || '').trim().toLowerCase() === rawHost,
+          );
+          for (const d of matching) {
+            await microservicesApi.disconnectSyncDevice(d.id, { wipe: false }).catch(() => {});
+          }
+        } catch {
+          /* melhor esforco no gateway; agente bloqueia localmente */
+        }
+      }
+      toast.success(
+        nextEnabled
+          ? `Nexus Vault liberado para ${hostLabel}!`
+          : `Acesso ao Nexus Vault revogado em ${hostLabel}.`,
+      );
+    } catch (e) {
+      toast.error(e?.message || 'Não foi possível atualizar a autorização do Nexus Vault.');
+    } finally {
+      setTogglingVault(false);
     }
   };
 
@@ -1922,6 +2008,7 @@ export default function RemoteControlModal({
             { id: 'screen', label: 'NexusDesk Mobile (Tela 30+ FPS)', shortLabel: 'Tela Remota', icon: Monitor },
             { id: 'terminal', label: 'Terminal PowerShell', shortLabel: 'PowerShell', icon: Terminal },
             { id: 'processes', label: `Processos (${topProcesses.length})`, shortLabel: `Processos`, icon: Activity },
+            { id: 'optimize', label: 'Otimização & Blue Team', shortLabel: 'Otimizar', icon: Sparkles },
             { id: 'actions', label: 'Ações, OTA & Energia', shortLabel: 'Ações', icon: Zap },
           ].map((tab, idx, allTabs) => {
             const Icon = tab.icon;
@@ -2756,7 +2843,24 @@ export default function RemoteControlModal({
             </div>
           )}
 
-          {/* TAB 4: AÇÕES, ATUALIZAÇÃO OTA E ENERGIA */}
+          {/* TAB 4: OTIMIZAÇÃO & AUDITORIA BLUE TEAM (SUITE V6) */}
+          {activeTab === 'optimize' && (
+            <DeviceOptimizationTab
+              liveDevice={liveDevice}
+              asset={asset}
+              online={online}
+              isAdmin={isAdmin}
+              policyAllowed={policy.commandsEnabled && isCommandAllowed(policy, REMOTE_COMMANDS.OPTIMIZE_DEVICE)}
+              runningCmdId={runningCmdId}
+              runningOptCmdId={runningOptCmdId}
+              commandHistory={commandHistory}
+              updatingAgent={updatingAgent}
+              onRunOptimization={handleRunOptimization}
+              onUpdateAgent={handleUpdateAgentRemote}
+            />
+          )}
+
+          {/* TAB 5: AÇÕES, ATUALIZAÇÃO OTA E ENERGIA */}
           {activeTab === 'actions' && (
             <div
               id="remote-tabpanel-actions"
@@ -2790,6 +2894,76 @@ export default function RemoteControlModal({
                   Atualizar para v{AGENT_VERSION}
                 </button>
               </div>
+
+              {/* Autorização de Acesso ao Nexus Vault neste Notebook */}
+              {(() => {
+                const vaultAuthorized = isDeviceVaultAuthorized(liveDevice);
+                return (
+                  <div
+                    className={`lg:col-span-2 p-5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                      vaultAuthorized
+                        ? 'bg-emerald-950/20 border-emerald-800/60'
+                        : 'bg-[#111113] border-zinc-800'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      <div
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                          vaultAuthorized
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                            : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
+                        }`}
+                      >
+                        {vaultAuthorized ? <Cloud className="w-5 h-5" /> : <CloudOff className="w-5 h-5" />}
+                      </div>
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-bold text-sm text-[#fafafa]">
+                            Acesso ao Nexus Vault neste Notebook
+                          </h3>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                              vaultAuthorized
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-zinc-800 text-zinc-400'
+                            }`}
+                          >
+                            {vaultAuthorized ? 'Autorizado no Console' : 'Bloqueado (padrão)'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-zinc-400 mt-1">
+                          {vaultAuthorized
+                            ? `Este computador está liberado para conectar a pasta do Nexus Vault no Explorer e abrir arquivos pelo agente.${
+                                liveDevice?.vaultAccess?.updatedBy ? ` Liberado por ${liveDevice.vaultAccess.updatedBy}.` : ''
+                              }`
+                            : 'Por segurança, o Nexus Vault nasce bloqueado em todos os notebooks com o agente. Somente notebooks autorizados aqui acessam o cofre.'}
+                        </p>
+                      </div>
+                    </div>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={handleToggleVaultAuth}
+                        disabled={togglingVault}
+                        className={`inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl font-bold text-xs transition-colors shrink-0 active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 ${
+                          vaultAuthorized
+                            ? 'bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 focus-visible:ring-rose-500'
+                            : 'bg-emerald-600 hover:bg-emerald-500 text-white focus-visible:ring-emerald-400'
+                        }`}
+                      >
+                        {togglingVault ? (
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                        ) : vaultAuthorized ? (
+                          <CloudOff className="w-4 h-4" />
+                        ) : (
+                          <Cloud className="w-4 h-4" />
+                        )}
+                        {vaultAuthorized ? 'Revogar Acesso ao Vault' : 'Autorizar Nexus Vault'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Controles de Energia e Bloqueio */}
               <div className="p-5 rounded-xl bg-[#111113] border border-zinc-800 space-y-3">

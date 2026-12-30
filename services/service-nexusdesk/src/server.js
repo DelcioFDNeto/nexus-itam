@@ -456,6 +456,27 @@ export async function buildNexusDeskService(opts = {}) {
     return delivered;
   }
 
+  // Computador desconectado no painel: sem a conexão de avisos ele consulta o
+  // servidor na hora e recebe a ordem de parar (e de apagar a cópia, se pedida)
+  function disconnectSyncDevice(tenantId, deviceId) {
+    if (!deviceId) return;
+    for (const peer of tenantRooms.get(canonicalTenantId(tenantId)) || []) {
+      if (peer.scope === 'cloud-sync' && peer.deviceId === deviceId) peer.socket.close(4001, 'Device revoked');
+    }
+  }
+
+  // Conta suspensa, excluída ou com senha redefinida: derruba sessões WS ativas na hora
+  function disconnectRevokedUser(tenantId, { userId, email } = {}) {
+    const cleanEmail = String(email || '').toLowerCase().trim();
+    if (!userId && !cleanEmail) return;
+    for (const peer of tenantRooms.get(canonicalTenantId(tenantId)) || []) {
+      if (peer.role === 'agent') continue;
+      const matchesId = userId && peer.userId && String(peer.userId) === String(userId);
+      const matchesEmail = cleanEmail && String(peer.userEmail || '').toLowerCase() === cleanEmail;
+      if (matchesId || matchesEmail) peer.socket.close(4001, 'Session revoked');
+    }
+  }
+
   await app.register(helmet, { global: true, contentSecurityPolicy: false });
   await app.register(cors, { origin: true });
   await app.register(websocket, {
@@ -516,6 +537,8 @@ export async function buildNexusDeskService(opts = {}) {
     }
 
     const { event, tenantId, timestamp, data } = request.body;
+    if (event === 'sync.device.revoked') disconnectSyncDevice(tenantId, data?.deviceId);
+    if (event === 'auth.user.revoked') disconnectRevokedUser(tenantId, data || {});
     const delivered = broadcastToTenant(tenantId, {
       protocol: 'nexusdesk-ws/3.0',
       event,
@@ -852,9 +875,30 @@ export async function buildNexusDeskService(opts = {}) {
       } else {
         // Console e Portal: JWT obrigatório. Não existe mais viewer anônimo.
         const claims = verifyJwt(queryToken || authHeader || '');
+        if (claims.scope !== 'cloud-sync' && claims.sub) {
+          const liveUser = await authRepo.findUserById(claims.sub);
+          const tvMismatch =
+            claims.tv !== undefined &&
+            (!liveUser || Number(liveUser.token_version || 1) !== Number(claims.tv));
+          const blocked =
+            (liveUser && (!liveUser.active || (liveUser.tenant_status && liveUser.tenant_status !== 'active'))) ||
+            tvMismatch;
+          if (blocked) {
+            socket.send(
+              JSON.stringify({
+                protocol: 'nexusdesk-ws/3.0',
+                event: 'auth.rejected',
+                message: 'Sessão encerrada ou conta suspensa.',
+              }),
+            );
+            socket.close(4001, 'Session revoked');
+            return;
+          }
+        }
         session = {
           socket,
           tenantId: canonicalTenantId(claims.tenantId),
+          userId: claims.sub || null,
           userEmail: claims.email,
           userName: claims.name || claims.email,
           role: claims.role,
@@ -865,6 +909,7 @@ export async function buildNexusDeskService(opts = {}) {
           sheetAccessMap: new Map(),
           // Token de computador (cliente de sync): só recebe avisos do cofre
           scope: claims.scope || null,
+          deviceId: claims.deviceId || null,
         };
       }
     } catch (err) {

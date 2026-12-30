@@ -257,12 +257,16 @@ const CollaboratorAccessWorkspace = ({
     }
   };
 
+  // Computador já desconectado não recebe mais a ordem de apagar: por isso o "antes"
+  const vaultNote =
+    'Os computadores com a pasta do Nexus Vault dessa pessoa são desconectados e guardam o que já baixaram. Para apagar a cópia local, use antes a aba Computadores do Cloud Vault.';
+
   const handleToggleActive = async (user) => {
     const nextActive = user.active === false;
     const actionLabel = nextActive ? 'Reativar' : 'Suspender';
     const ok = await confirm({
       title: `${actionLabel} Acesso ao Portal`,
-      message: `${actionLabel} o login de ${user.name} (${user.email}) no Portal do Colaborador?`,
+      message: `${actionLabel} o login de ${user.name} (${user.email}) no Portal do Colaborador?${nextActive ? '' : ` ${vaultNote}`}`,
       danger: !nextActive,
       confirmLabel: actionLabel,
     });
@@ -316,7 +320,7 @@ const CollaboratorAccessWorkspace = ({
   const handleRevoke = async (user) => {
     const ok = await confirm({
       title: 'Revogar Acesso ao Portal',
-      message: `Deseja remover permanentemente a conta de ${user.name} (${user.email})? O colaborador perderá o acesso imediato ao portal.`,
+      message: `Deseja remover permanentemente a conta de ${user.name} (${user.email})? A pessoa não consegue mais entrar no portal. ${vaultNote}`,
       danger: true,
       confirmLabel: 'Revogar Acesso',
     });

@@ -529,6 +529,47 @@ describe('agente: telemetria (agentDevices)', () => {
     await assertFails(updateDoc(doc(as('manager1'), 'agentDevices', 'acme_dev01'), { deviceKey: 'dev02' }));
     await assertSucceeds(updateDoc(doc(agentAs('agentA'), 'agentDevices', 'acme_dev01'), { status: 'online', lastSeenAt: serverTimestamp() }));
   });
+
+  it('vaultAccess por notebook: so owner/admin autoriza ou revoga; agente, gestor e outra empresa nao forjam', async () => {
+    await seedEnrollment('agentA');
+    // Agente nao pode nascer ja autoautorizado para o Nexus Vault
+    await assertFails(setDoc(doc(agentAs('agentA'), 'agentDevices', 'acme_dev01'), devicePayload({
+      vaultAccess: { enabled: true, updatedBy: 'Agente', updatedByUid: 'agentA', updatedAt: serverTimestamp() },
+    })));
+    await assertSucceeds(setDoc(doc(agentAs('agentA'), 'agentDevices', 'acme_dev01'), devicePayload()));
+    // Agente nao pode alterar vaultAccess em update
+    await assertFails(updateDoc(doc(agentAs('agentA'), 'agentDevices', 'acme_dev01'), {
+      vaultAccess: { enabled: true, updatedBy: 'Agente', updatedByUid: 'agentA', updatedAt: serverTimestamp() },
+    }));
+    // Gestor, operador e outra empresa nao podem autorizar
+    await assertFails(updateDoc(doc(as('manager1'), 'agentDevices', 'acme_dev01'), {
+      vaultAccess: { enabled: true, updatedBy: 'Gestor', updatedByUid: 'manager1', updatedAt: serverTimestamp() },
+    }));
+    await assertFails(updateDoc(doc(as('betaOwner'), 'agentDevices', 'acme_dev01'), {
+      vaultAccess: { enabled: true, updatedBy: 'Outro', updatedByUid: 'betaOwner', updatedAt: serverTimestamp() },
+    }));
+    // Admin autoriza; tipos invalidos ou UID falsificado falham
+    await assertFails(updateDoc(doc(as('admin1'), 'agentDevices', 'acme_dev01'), {
+      vaultAccess: { enabled: 'sim', updatedBy: 'Admin', updatedByUid: 'admin1', updatedAt: serverTimestamp() },
+    }));
+    await assertFails(updateDoc(doc(as('admin1'), 'agentDevices', 'acme_dev01'), {
+      vaultAccess: { enabled: true, updatedBy: 'Admin', updatedByUid: 'owner1', updatedAt: serverTimestamp() },
+    }));
+    await assertSucceeds(updateDoc(doc(as('admin1'), 'agentDevices', 'acme_dev01'), {
+      vaultAccess: { enabled: true, updatedBy: 'Admin', updatedByUid: 'admin1', updatedAt: serverTimestamp() },
+      consoleWakeAt: serverTimestamp(),
+    }));
+    // Agente continua gravando telemetria normal sem tocar em vaultAccess
+    await assertSucceeds(updateDoc(doc(agentAs('agentA'), 'agentDevices', 'acme_dev01'), {
+      status: 'online',
+      lastSeenAt: serverTimestamp(),
+    }));
+    // Owner revoga acesso
+    await assertSucceeds(updateDoc(doc(as('owner1'), 'agentDevices', 'acme_dev01'), {
+      vaultAccess: { enabled: false, updatedBy: 'Dono', updatedByUid: 'owner1', updatedAt: serverTimestamp() },
+      consoleWakeAt: serverTimestamp(),
+    }));
+  });
 });
 
 // -----------------------------------------------------------------------------
@@ -595,11 +636,14 @@ describe('agente: comandos e acesso remoto (agentControl)', () => {
     await assertFails(sendCommand('master'));
   });
 
-  it('codigo como SYSTEM (PowerShell, atualizacao, winget) so owner/admin envia', async () => {
+  it('codigo como SYSTEM (PowerShell, atualizacao, winget, optimize_device) so owner/admin envia', async () => {
     await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-ps-m', type: 'powershell', command: 'ipconfig' } }));
     await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-up-m', type: 'update_agent', command: '{}' } }));
     await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-wg-m', type: 'install_winget', command: 'Google.Chrome' } }));
+    await assertFails(sendCommand('manager1', { cmd: { id: 'cmd-opt-m', type: 'optimize_device', command: '{"modules":{"basico":true}}' } }));
+    await assertFails(sendCommand('admin1', { cmd: { id: 'cmd-opt-noaudit', type: 'optimize_device', command: '{"modules":{"basico":true}}' }, audit: false }));
     await assertSucceeds(sendCommand('admin1', { cmd: { id: 'cmd-ps-a', type: 'powershell', command: 'ipconfig' } }));
+    await assertSucceeds(sendCommand('admin1', { cmd: { id: 'cmd-opt-a', type: 'optimize_device', command: '{"modules":{"basico":true}}' } }));
   });
 
   it('tipo desconhecido ou fora da lista da politica da empresa nao passa', async () => {
@@ -701,18 +745,18 @@ describe('agente: politica e trilha de acessos', () => {
     await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: 'msgbox' })));
   });
 
-  it('admin e owner gravam keepAwakeOnAc booleano e todos os 12 comandos permitidos; nao-booleano falha', async () => {
-    const all12 = [
+  it('admin e owner gravam keepAwakeOnAc booleano e todos os 13 comandos permitidos; nao-booleano falha', async () => {
+    const all13 = [
       'powershell', 'kill_process', 'msgbox', 'lock_screen', 'restart', 'shutdown',
       'force_inventory', 'install_winget', 'uninstall_software', 'update_agent',
-      'wake_lan', 'wake_display',
+      'wake_lan', 'wake_display', 'optimize_device',
     ];
-    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: true, allowedCommands: all12 })));
-    await assertSucceeds(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', keepAwakeOnAc: false, allowedCommands: all12 })));
-    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: 'yes', allowedCommands: all12 })));
-    await assertFails(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', keepAwakeOnAc: 1, allowedCommands: all12 })));
-    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: null, allowedCommands: all12 })));
-    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: [...all12, 'wake_lan'] })));
+    await assertSucceeds(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: true, allowedCommands: all13 })));
+    await assertSucceeds(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', keepAwakeOnAc: false, allowedCommands: all13 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: 'yes', allowedCommands: all13 })));
+    await assertFails(setDoc(doc(as('owner1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'owner1', keepAwakeOnAc: 1, allowedCommands: all13 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', keepAwakeOnAc: null, allowedCommands: all13 })));
+    await assertFails(setDoc(doc(as('admin1'), 'agentPolicies', 'acme'), policy({ updatedByUid: 'admin1', allowedCommands: [...all13, 'wake_lan'] })));
   });
 
   it('admin e owner gravam accessRestrictions validas; tipos fora da faixa ou chaves extras falham', async () => {

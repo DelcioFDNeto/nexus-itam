@@ -15,6 +15,7 @@ import linuxAgent from '../agent/linux/nexus-agent.sh?raw';
 import linuxInstaller from '../agent/linux/install.sh?raw';
 import macAgent from '../agent/mac/nexus-agent.sh?raw';
 import macInstaller from '../agent/mac/install.sh?raw';
+import vaultSync from '../agent/windows/vault-sync.json';
 import { AGENT_VERSION } from './agentInventory';
 
 export const AGENT_TARGETS = {
@@ -66,7 +67,7 @@ $exe = Join-Path $dir 'NexusAgent.exe'
 if (Test-Path $exe) { Start-Process -FilePath $exe -ArgumentList '--uninstall' -Wait -WindowStyle Hidden }
 Stop-Service -Name 'NexusITAMAgent' -Force -ErrorAction SilentlyContinue
 & sc.exe delete NexusITAMAgent | Out-Null
-Get-Process -Name 'NexusAgent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name 'NexusAgent', 'NexusVaultSync' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName 'NexusITAM_AgentSync' -Confirm:$false -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'NexusITAMAgent' -ErrorAction SilentlyContinue
 $pubDesk = [Environment]::GetFolderPath('CommonDesktopDirectory')
@@ -233,6 +234,7 @@ $DownloadBaseUrl = '${cleanDownloadBase}'
 
 $InstallDir = Join-Path $env:ProgramData 'NexusITAM'
 $ExePath    = Join-Path $InstallDir 'NexusAgent.exe'
+$SyncPath   = Join-Path $InstallDir 'NexusVaultSync.exe'
 $ScriptPath = Join-Path $InstallDir 'NexusAgent.ps1'
 $ConfigPath = Join-Path $InstallDir 'config.json'
 $LogPath    = Join-Path $InstallDir 'logs\\install.log'
@@ -275,6 +277,7 @@ try {
 
   $stageExe = Join-Path $extractDir 'NexusAgent.exe'
   $stagePs1 = Join-Path $extractDir 'NexusAgent.ps1'
+  $stageSync = Join-Path $extractDir 'NexusVaultSync.exe'
   if (-not (Test-Path $stageExe)) {
     throw 'NexusAgent.exe nao encontrado dentro do pacote baixado.'
   }
@@ -287,6 +290,12 @@ try {
     $ps1Hash = (Get-FileHash -LiteralPath $stagePs1 -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($ps1Hash -ne ([string]$manifest.ps1Sha256).ToLowerInvariant()) {
       throw ('SHA-256 divergente no NexusAgent.ps1 (esperado ' + $manifest.ps1Sha256 + ', obtido ' + $ps1Hash + ').')
+    }
+  }
+  if ($manifest.vaultSync -and (Test-Path $stageSync)) {
+    $syncHash = (Get-FileHash -LiteralPath $stageSync -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($syncHash -ne ([string]$manifest.vaultSync.sha256).ToLowerInvariant()) {
+      throw ('SHA-256 divergente no NexusVaultSync.exe (esperado ' + $manifest.vaultSync.sha256 + ', obtido ' + $syncHash + ').')
     }
   }
   Unblock-File -LiteralPath $stageExe -ErrorAction SilentlyContinue
@@ -311,6 +320,14 @@ try {
     }
   }
   if (-not $copied) { throw 'Nao foi possivel copiar NexusAgent.exe para ProgramData.' }
+  if (Test-Path $stageSync) {
+    try {
+      Copy-Item -LiteralPath $stageSync -Destination $SyncPath -Force
+      Unblock-File -LiteralPath $SyncPath -ErrorAction SilentlyContinue
+    } catch {
+      Write-Host '  NexusVaultSync.exe em uso agora: o servico do agente conclui a troca sozinho.'
+    }
+  }
   Unblock-File -LiteralPath $ExePath -ErrorAction SilentlyContinue
   if (Test-Path $ScriptPath) { Unblock-File -LiteralPath $ScriptPath -ErrorAction SilentlyContinue }
 
@@ -382,6 +399,8 @@ export const buildAgentSource = ({ projectId, apiKey, relayBase = DEFAULT_RELAY_
     PROJECT_ID: projectId,
     API_KEY: apiKey,
     RELAY_BASE: cleanRelay,
+    // O agente só roda o NexusVaultSync.exe deste hash; aqui ele vem depois, do pacote oficial
+    VAULT_ENGINE_SHA256: vaultSync.sha256,
   });
 };
 

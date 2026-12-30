@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import vaultSync from '../agent/windows/vault-sync.json';
 import { buildAgentConfigJson, buildAgentScript, buildWindowsCmdInstaller, buildWindowsScript } from './agentScripts';
 
 const base = { projectId: 'proj-123', apiKey: 'AIzaKey_x-1', tenantId: 'tenant-abc', agentToken: 'tok456' };
@@ -34,6 +35,8 @@ describe('scripts do agente', () => {
     expect(csCode).toContain('namespace NexusITAM');
     expect(csCode).toContain('BuildProjectId = "proj-123"');
     expect(csCode).toContain('BuildApiKey = "AIzaKey_x-1"');
+    // Sem o hash, o agente compilado na maquina nunca rodaria a pasta do Nexus Vault
+    expect(csCode).toContain(`BuildVaultEngineSha256 = "${vaultSync.sha256}"`);
     expect(csCode).not.toMatch(PLACEHOLDER);
     const collector = decodeBase64Utf8(matches[1][1]);
     expect(collector).toContain('[string]$OutFile');

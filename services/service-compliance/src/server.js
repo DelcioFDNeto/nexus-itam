@@ -279,16 +279,38 @@ export async function buildComplianceService(opts = {}) {
   });
 
   // ---------------------------------------------------------------------------
-  // DELETE /api/v1/compliance/terms/:id — Remoção administrativa de termo
+  // DELETE /api/v1/compliance/terms/:id — Remoção administrativa de rascunho/pendente
+  // Termos já assinados são imutáveis (409) e a trilha de auditoria nunca perde elos.
   // ---------------------------------------------------------------------------
   app.delete('/api/v1/compliance/terms/:id', async (request, reply) => {
     const user = verifyGatewayOrJwt(request);
     requireRoles(user, ['owner', 'admin', 'manager']);
 
-    const removed = await complianceRepo.deleteTerm(user.tenantId, request.params.id);
+    let removed;
+    try {
+      removed = await complianceRepo.deleteTerm(user.tenantId, request.params.id);
+    } catch (err) {
+      if (err?.statusCode === 409) {
+        return reply.code(409).send({ error: err.code || 'SIGNED_TERM_IMMUTABLE', message: err.message });
+      }
+      throw err;
+    }
     if (!removed) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: 'Termo não encontrado.' });
     }
+
+    await complianceRepo.appendAuditLog(user.tenantId, {
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'TERM_DELETED',
+      resourceType: 'responsibility_term',
+      resourceId: removed.id,
+      payload: {
+        employeeName: removed.employee_name,
+        employeeEmail: removed.employee_email,
+        previousStatus: removed.status,
+      },
+    });
 
     await publishDomainEvent('term.deleted', user.tenantId, {
       id: removed.id,
@@ -296,7 +318,7 @@ export async function buildComplianceService(opts = {}) {
     });
 
     return {
-      message: 'Termo removido com sucesso.',
+      message: 'Termo pendente removido com registro na trilha de auditoria.',
       term: removed,
     };
   });

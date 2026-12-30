@@ -48,11 +48,13 @@ CREATE TABLE IF NOT EXISTS auth_svc.users (
     department VARCHAR(120) DEFAULT 'Tecnologia da Informação',
     job_title VARCHAR(120) DEFAULT 'Analista',
     active BOOLEAN NOT NULL DEFAULT TRUE,
+    token_version INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_tenant_email ON auth_svc.users(tenant_id, email);
 
+ALTER TABLE auth_svc.users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE auth_svc.users DROP CONSTRAINT IF EXISTS users_role_check;
 ALTER TABLE auth_svc.users ADD CONSTRAINT users_role_check
     CHECK (role IN ('owner', 'admin', 'manager', 'member', 'operator', 'viewer', 'collaborator', 'superadmin'));
@@ -435,3 +437,21 @@ CREATE TABLE IF NOT EXISTS auth_svc.sync_devices (
 
 CREATE INDEX IF NOT EXISTS idx_sync_devices_tenant_user
     ON auth_svc.sync_devices(tenant_id, user_email);
+
+-- Situação contada pelo próprio computador e pedido de apagar a cópia local
+ALTER TABLE auth_svc.sync_devices ADD COLUMN IF NOT EXISTS status JSONB;
+ALTER TABLE auth_svc.sync_devices ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ;
+ALTER TABLE auth_svc.sync_devices ADD COLUMN IF NOT EXISTS wipe_requested_at TIMESTAMPTZ;
+ALTER TABLE auth_svc.sync_devices ADD COLUMN IF NOT EXISTS wipe_requested_by_email VARCHAR(255);
+ALTER TABLE auth_svc.sync_devices ADD COLUMN IF NOT EXISTS wiped_at TIMESTAMPTZ;
+
+-- Código de uso único para conectar um computador com um clique (2 minutos)
+CREATE TABLE IF NOT EXISTS auth_svc.sync_pairings (
+    code_hash VARCHAR(64) PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    user_id VARCHAR(128) NOT NULL,
+    user_email VARCHAR(255) NOT NULL,
+    role_ceiling VARCHAR(32) NOT NULL DEFAULT 'collaborator',
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

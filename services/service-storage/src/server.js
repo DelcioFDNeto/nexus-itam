@@ -61,6 +61,7 @@ import {
   buildDownloadManifest,
   createDownloadConcurrencyLimiter,
   createDownloadTicketStore,
+  pinManifestVersion,
   summarizeManifest,
 } from './services/downloadService.js';
 import {
@@ -356,6 +357,18 @@ function buildContentDisposition(fileName, dispositionType = 'attachment') {
     .replace(/[^\x20-\x7e]/g, '_')
     .replace(/["\\]/g, '_');
   return `${dispositionType}; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+async function openManifestFile(driver, manifest) {
+  const keys = manifest.contentKeys || [];
+  for (const key of keys.slice(0, -1)) {
+    try {
+      return await openNodeReadStream(driver, { storage_key: key });
+    } catch (err) {
+      if (err?.code === 'UPSTREAM_UNAVAILABLE') throw err;
+    }
+  }
+  return openNodeReadStream(driver, keys.length ? { storage_key: keys[keys.length - 1] } : manifest.fileNode);
 }
 
 async function openNodeReadStream(driver, node) {
@@ -1049,7 +1062,7 @@ export async function buildStorageService(opts = {}) {
         body.quotaBytes !== undefined && body.quotaBytes !== null
           ? Number(body.quotaBytes)
           : Number(existing?.quota_bytes ?? 53_687_091_200),
-      status: existing?.status && existing.status !== 'unconfigured' ? existing.status : 'connected',
+      status: existing?.status && existing.status !== 'pending' ? existing.status : 'connected',
       createdByEmail: user.email,
     });
 
@@ -1188,7 +1201,7 @@ export async function buildStorageService(opts = {}) {
           ...existingCreds,
           hmacToken: activeHmacToken,
         }),
-        status: existing?.status || 'unconfigured',
+        status: existing?.status || 'pending', // falta informar o endereço do servidor
         createdByEmail: user.email,
       });
     }
@@ -1358,7 +1371,7 @@ export async function buildStorageService(opts = {}) {
     return crypto.createHash('sha256').update(basis).digest('hex').slice(0, 16);
   }
 
-  function serializeSyncItem(node, access) {
+  function serializeSyncItem(user, node, access) {
     const s = serializeNode(node, access);
     return {
       id: s.id,
@@ -1374,6 +1387,8 @@ export async function buildStorageService(opts = {}) {
       virtualPath: s.virtualPath,
       lockedByEmail: s.lockedByEmail,
       effectiveAccess: access,
+      // Depende também do papel e de quem criou o item, não só do nível de acesso
+      canDelete: canAccessLevelPerform(access, 'delete', { user, node }),
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       deleted: false,
@@ -1408,7 +1423,7 @@ export async function buildStorageService(opts = {}) {
       const items = [];
       for (const node of slice) {
         const access = await resolveAccess(node);
-        if (canAccessLevelPerform(access, 'view_list', { user, node })) items.push(serializeSyncItem(node, access));
+        if (canAccessLevelPerform(access, 'view_list', { user, node })) items.push(serializeSyncItem(user, node, access));
       }
       const hasMore = (page + 1) * SYNC_SNAPSHOT_PAGE_SIZE < ordered.length;
       return {
@@ -1431,6 +1446,16 @@ export async function buildStorageService(opts = {}) {
         error: 'CURSOR_EXPIRED',
         message: 'O cursor é antigo demais; faça a sincronização completa de novo.',
         resync: true,
+      });
+    }
+    // Só acontece se o banco voltou a um backup: as mudanças entre ele e o cursor
+    // se perderam aqui, e o cliente pode ter a única cópia de algum arquivo
+    if (cursor > (await storageRepo.getLatestChangeSeq(user.tenantId))) {
+      return reply.code(410).send({
+        error: 'CURSOR_EXPIRED',
+        message: 'O cofre voltou a um ponto anterior ao deste cursor; faça a sincronização completa de novo.',
+        resync: true,
+        rolledBack: true,
       });
     }
 
@@ -1463,7 +1488,7 @@ export async function buildStorageService(opts = {}) {
       if (emitted.has(node.id)) return;
       emitted.add(node.id);
       const access = await resolveAccess(node);
-      if (canAccessLevelPerform(access, 'view_list', { user, node })) items.push(serializeSyncItem(node, access));
+      if (canAccessLevelPerform(access, 'view_list', { user, node })) items.push(serializeSyncItem(user, node, access));
       else items.push({ id: node.id, deleted: true, reason: 'no_access' });
     };
 
@@ -2474,14 +2499,18 @@ export async function buildStorageService(opts = {}) {
     const tzOffsetMinutes = parseTzOffsetMinutes(body.tzOffsetMinutes);
 
     const ctx = await buildTenantAccessContext(user.tenantId);
-    const manifest = await buildDownloadManifest({
-      tenantId: user.tenantId,
-      user,
-      nodeIds,
-      ctx,
-      archiveName: body.archiveName,
-      forceZip,
-    });
+    const manifest = await pinManifestVersion(
+      await buildDownloadManifest({
+        tenantId: user.tenantId,
+        user,
+        nodeIds,
+        ctx,
+        archiveName: body.archiveName,
+        forceZip,
+      }),
+      body.version,
+      (nodeId, version) => storageRepo.getVersion(user.tenantId, nodeId, version),
+    );
     await getConfiguredDriverOrThrow(user.tenantId);
 
     const userKey = downloadUserKey(user);
@@ -2500,6 +2529,7 @@ export async function buildStorageService(opts = {}) {
         archiveName: manifest.mode === 'zip' ? manifest.archiveName : undefined,
         tzOffsetMinutes,
         forceZip,
+        version: manifest.version,
       },
       summary,
     });
@@ -2553,14 +2583,18 @@ export async function buildStorageService(opts = {}) {
     let driver;
     try {
       const ctx = await buildTenantAccessContext(rec.tenantId);
-      manifest = await buildDownloadManifest({
-        tenantId: rec.tenantId,
-        user,
-        nodeIds: rec.request.nodeIds,
-        ctx,
-        archiveName: rec.request.archiveName,
-        forceZip: rec.request.forceZip,
-      });
+      manifest = await pinManifestVersion(
+        await buildDownloadManifest({
+          tenantId: rec.tenantId,
+          user,
+          nodeIds: rec.request.nodeIds,
+          ctx,
+          archiveName: rec.request.archiveName,
+          forceZip: rec.request.forceZip,
+        }),
+        rec.request.version,
+        (nodeId, version) => storageRepo.getVersion(rec.tenantId, nodeId, version),
+      );
       ({ driver } = await getConfiguredDriverOrThrow(rec.tenantId));
     } catch (err) {
       downloadTickets.finish(rec, 'failed', err?.message || 'Não foi possível preparar o download.');
@@ -2583,12 +2617,12 @@ export async function buildStorageService(opts = {}) {
     try {
       if (manifest.mode === 'file') {
         const node = manifest.fileNode;
-        const source = await openNodeReadStream(driver, node);
+        const source = await openManifestFile(driver, manifest);
         contentLength = manifest.totalBytes;
         body = Readable.from(countAndVerifyBytes(source, contentLength, onProgress), { objectMode: false });
         const mime = node.mime_type || inferMimeType(node.name);
         contentType = isPotentiallyActiveContent(node.name, mime) ? 'application/octet-stream' : mime;
-        fileName = node.name;
+        fileName = manifest.archiveName;
       } else {
         const zip = createZipStream(toZipEntries(manifest, driver), {
           tzOffsetMinutes: rec.request.tzOffsetMinutes,
@@ -2642,6 +2676,7 @@ export async function buildStorageService(opts = {}) {
         folderCount: manifest.folderCount,
         totalBytes: manifest.totalBytes,
         omittedCount: manifest.omitted.length,
+        ...(manifest.version ? { version: manifest.version } : {}),
       },
     }).catch(() => {});
 

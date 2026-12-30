@@ -9,6 +9,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
+  CloudOff,
   Copy,
   Download,
   Filter,
@@ -25,6 +27,7 @@ import {
   Server,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
   Trash2,
   User,
@@ -48,10 +51,13 @@ import {
   extractDeviceMacs,
   formatAccessId,
   isDeviceOnline,
+  isDeviceVaultAuthorized,
   reconcileDuplicateAgentAssets,
   revokeAgentDevice,
+  setDeviceVaultAccess,
   unifyAgentDevices,
 } from '../../services/rmmService';
+import { microservicesApi } from '../../services/microservicesClient';
 import FleetDeviceCard from './FleetDeviceCard';
 import {
   buildFleetFacets,
@@ -76,6 +82,7 @@ const AGENT_TYPES = new Set(['Computador', 'Notebook', 'Servidor', 'Desktop', 'A
 const STATUS_FILTERS = [
   { id: 'todas', label: 'Todas' },
   { id: 'online-agora', label: 'Online Ao Vivo' },
+  { id: 'vault-autorizado', label: 'Vault Liberado' },
   { id: 'comunicando-24h', label: '24h' },
   { id: 'desatualizados', label: 'Desatualizados' },
   { id: 'alertas', label: 'Com alertas' },
@@ -253,6 +260,7 @@ const FleetTab = ({
   const [unifyingDuplicates, setUnifyingDuplicates] = useState(false);
   const [reconcilingAssets, setReconcilingAssets] = useState(false);
   const [removingKey, setRemovingKey] = useState('');
+  const [togglingVaultKey, setTogglingVaultKey] = useState('');
   const [copiedAccessId, setCopiedAccessId] = useState('');
   const copyTimerRef = useRef(null);
 
@@ -335,6 +343,7 @@ const FleetTab = ({
           ...a,
           liveDevice: live,
           onlineNow,
+          vaultAuthorized: isDeviceVaultAuthorized(live),
           accessId,
           agentVersion,
           outdated,
@@ -357,6 +366,7 @@ const FleetTab = ({
         assignedTo: dev.loggedUser || '—',
         liveDevice: dev,
         onlineNow,
+        vaultAuthorized: isDeviceVaultAuthorized(dev),
         accessId: formatAccessId(dev),
         agentVersion,
         outdated,
@@ -388,6 +398,7 @@ const FleetTab = ({
 
   const statusCounts = useMemo(() => {
     let onlineNow = 0;
+    let vaultAuthorized = 0;
     let communicating24h = 0;
     let withAlerts = 0;
     let critical = 0;
@@ -396,6 +407,7 @@ const FleetTab = ({
     managed.forEach((a) => {
       const alerts = a.agent?.alerts || [];
       if (a.onlineNow) onlineNow += 1;
+      if (a.vaultAuthorized) vaultAuthorized += 1;
       if (isCommunicating24h(a)) communicating24h += 1;
       if (alerts.length > 0 || a.liveDevice?.supportRequest?.status === 'open') withAlerts += 1;
       if (alerts.some((al) => al.level === 'high')) critical += 1;
@@ -405,6 +417,7 @@ const FleetTab = ({
     return {
       todas: managed.length,
       'online-agora': onlineNow,
+      'vault-autorizado': vaultAuthorized,
       'comunicando-24h': communicating24h,
       desatualizados: outdatedItems.length,
       alertas: withAlerts,
@@ -662,6 +675,59 @@ const FleetTab = ({
       toast.error(e?.message || 'Erro ao enviar atualização para a máquina.');
     } finally {
       setUpdatingKey('');
+    }
+  };
+
+  const handleToggleVaultAccess = async (item) => {
+    const deviceKey = item.liveDevice?.deviceKey || item.agent?.deviceKey;
+    if (!tenantId || !deviceKey) {
+      toast.error('Esta máquina ainda não possui matrícula ativa do NexusAgent.exe.');
+      return;
+    }
+    const host = getMachineDisplayName(item);
+    const nextEnabled = !item.vaultAuthorized;
+    if (!nextEnabled) {
+      const ok = await confirm({
+        title: `Revogar acesso ao Nexus Vault em ${host}?`,
+        message:
+          'Este notebook deixará de sincronizar a pasta do Nexus Vault no Explorer e não poderá abrir arquivos pelo agente. Sessões de sincronização ativas com este nome também serão desconectadas.',
+        confirmLabel: 'Revogar Nexus Vault',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    setTogglingVaultKey(deviceKey);
+    try {
+      await setDeviceVaultAccess({
+        tenantId,
+        deviceKey,
+        hostname: host,
+        enabled: nextEnabled,
+        user: currentUser,
+      });
+      if (!nextEnabled) {
+        try {
+          const syncRes = await microservicesApi.listSyncDevices({ all: true });
+          const rawHost = String(item.liveDevice?.hostname || item.agent?.hostname || host || '').trim().toLowerCase();
+          const matching = (syncRes?.devices || []).filter(
+            (d) => d.active && String(d.name || '').trim().toLowerCase() === rawHost,
+          );
+          for (const d of matching) {
+            await microservicesApi.disconnectSyncDevice(d.id, { wipe: false }).catch(() => {});
+          }
+        } catch {
+          /* desconexao no gateway e melhor esforco; agente ja bloqueia localmente */
+        }
+      }
+      toast.success(
+        nextEnabled
+          ? `Nexus Vault autorizado para ${host}.`
+          : `Acesso ao Nexus Vault revogado em ${host}.`,
+      );
+    } catch (e) {
+      toast.error(e?.message || 'Não foi possível alterar a autorização do Nexus Vault.');
+    } finally {
+      setTogglingVaultKey('');
     }
   };
 
@@ -943,6 +1009,14 @@ const FleetTab = ({
                         {displayName}
                       </Link>
                     )}
+                    {a.vaultAuthorized && (
+                      <span
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-sky-50 dark:bg-sky-950/60 border border-sky-200/80 dark:border-sky-800 text-sky-700 dark:text-sky-300 font-bold text-[10px] shrink-0"
+                        title="Notebook autorizado no console para acessar o Nexus Vault"
+                      >
+                        <Cloud size={10} aria-hidden="true" /> Vault
+                      </span>
+                    )}
                     {a.accessId && (
                       <button
                         type="button"
@@ -1103,6 +1177,39 @@ const FleetTab = ({
                       <Monitor size={13} aria-hidden="true" />
                       NexusDesk
                     </button>
+                    {canManageAgents && devKey && (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleVaultAccess(a)}
+                        disabled={togglingVaultKey === devKey}
+                        className={`min-h-[44px] min-w-[44px] inline-flex items-center justify-center p-2 rounded-xl border font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:opacity-50 ${
+                          a.vaultAuthorized
+                            ? 'bg-emerald-500/15 hover:bg-rose-500/15 border-emerald-500/35 hover:border-rose-500/35 text-emerald-700 dark:text-emerald-300 hover:text-rose-600 dark:hover:text-rose-300'
+                            : 'bg-slate-100 hover:bg-sky-50 dark:bg-[#18181b] dark:hover:bg-sky-950/40 border-transparent dark:border-zinc-700 text-slate-500 hover:text-sky-600 dark:text-zinc-400 dark:hover:text-sky-300'
+                        }`}
+                        title={
+                          a.vaultAuthorized
+                            ? 'Nexus Vault liberado — clique para revogar neste notebook'
+                            : 'Nexus Vault bloqueado — clique para autorizar este notebook'
+                        }
+                        aria-label={
+                          a.vaultAuthorized
+                            ? `Revogar acesso ao Nexus Vault em ${displayName}`
+                            : `Autorizar Nexus Vault em ${displayName}`
+                        }
+                      >
+                        {a.vaultAuthorized ? <Cloud size={14} aria-hidden="true" /> : <CloudOff size={14} aria-hidden="true" />}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenRemote?.(devicePayload, a, 'optimize')}
+                      className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center p-2 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-700 dark:text-sky-300 font-bold text-xs transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+                      title="Otimizar e Auditar Máquina (Suite V6)"
+                      aria-label={`Otimizar e auditar ${displayName}`}
+                    >
+                      <Sparkles size={14} aria-hidden="true" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => onOpenRemote?.(devicePayload, a, 'terminal')}
@@ -1145,11 +1252,13 @@ const FleetTab = ({
           wakingKey={wakingKey}
           updatingKey={updatingKey}
           removingKey={removingKey}
+          togglingVaultKey={togglingVaultKey}
           onCopyAccessId={handleCopyAccessId}
           onOpenRemote={onOpenRemote}
           onWakeMachine={handleWakeMachine}
           onSingleUpdate={handleSingleUpdate}
           onRemoveOfflineRegistration={handleRemoveOfflineRegistration}
+          onToggleVaultAccess={handleToggleVaultAccess}
         />
       ))}
     </div>

@@ -1,8 +1,7 @@
 using System.Net;
+using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 
 namespace NexusVaultSync.Core;
 
@@ -12,13 +11,26 @@ public class VaultApiException(HttpStatusCode status, string code, string messag
     public string Code { get; } = code;
 }
 
-/// <summary>O computador foi desconectado no painel: parar de sincronizar, sem apagar nada local.</summary>
-public sealed class DeviceRevokedException(string message)
-    : VaultApiException(HttpStatusCode.Unauthorized, "DEVICE_REVOKED", message);
+/// <summary>
+/// O computador foi desconectado no painel: parar de sincronizar. Nada local é
+/// apagado, a menos que o administrador tenha pedido (<see cref="WipeRequested"/>).
+/// </summary>
+public sealed class DeviceRevokedException(string message, bool wipeRequested = false)
+    : VaultApiException(HttpStatusCode.Unauthorized, "DEVICE_REVOKED", message)
+{
+    public bool WipeRequested { get; } = wipeRequested;
+}
 
-/// <summary>Cursor antigo demais: refazer o retrato completo.</summary>
-public sealed class CursorExpiredException(string message)
-    : VaultApiException(HttpStatusCode.Gone, "CURSOR_EXPIRED", message);
+/// <summary>Cursor antigo demais (ou de antes de o servidor ser restaurado): refazer o retrato completo.</summary>
+public sealed class CursorExpiredException(string message, bool serverRolledBack = false)
+    : VaultApiException(HttpStatusCode.Gone, "CURSOR_EXPIRED", message)
+{
+    /// <summary>
+    /// O servidor voltou a um ponto anterior (backup restaurado). O que falta lá
+    /// pode só existir neste computador: não é motivo para apagar.
+    /// </summary>
+    public bool ServerRolledBack { get; } = serverRolledBack;
+}
 
 /// <summary>O item mudou no servidor desde a última sincronização (412).</summary>
 public sealed class ConflictException(string message, string? currentEtag, string? currentCtag, int? currentVersion)
@@ -29,7 +41,10 @@ public sealed class ConflictException(string message, string? currentEtag, strin
     public int? CurrentVersion { get; } = currentVersion;
 }
 
-public sealed record UploadOptions(string? IfMatch = null, bool CreateOnly = false, string ConflictPolicy = "version");
+/// <param name="IfMatch">Só grava se o conteúdo na nuvem ainda for este (cTag).</param>
+/// <param name="CreateOnly">Só grava se ainda não houver arquivo com esse nome.</param>
+/// <param name="Sha256">Hash já calculado, para não ler o arquivo duas vezes.</param>
+public sealed record UploadOptions(string? IfMatch = null, bool CreateOnly = false, string? Sha256 = null);
 
 /// <summary>
 /// Cliente da API do cofre para o sincronizador. Usa o token de longa duração do
@@ -38,22 +53,43 @@ public sealed record UploadOptions(string? IfMatch = null, bool CreateOnly = fal
 public sealed class VaultApiClient : IVaultApi, IDisposable
 {
     public const int ChunkSize = 8 * 1024 * 1024;
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    /// <summary>Até aqui vai numa requisição só; acima, em blocos retomáveis.</summary>
+    public const int SingleRequestBytes = 4 * 1024 * 1024;
+    private static readonly HttpMethod Patch = new("PATCH");
 
     private readonly HttpClient _http;
     private readonly Uri _apiBase;
     private readonly string _refreshToken;
+    private readonly SyncStateStore? _resume;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private string? _accessToken;
     private DateTimeOffset _accessTokenExpiresAt;
 
-    public VaultApiClient(Uri apiBase, string refreshToken, HttpMessageHandler? handler = null)
+    public VaultApiClient(Uri apiBase, string refreshToken, string version = "0", SyncStateStore? resume = null, HttpMessageHandler? handler = null)
     {
         _apiBase = apiBase;
         _refreshToken = refreshToken;
-        _http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
+        _resume = resume;
+        _http = handler is null ? new HttpClient(DefaultHandler()) : new HttpClient(handler, disposeHandler: false);
         _http.Timeout = Timeout.InfiniteTimeSpan; // cada chamada usa seu próprio CancellationToken
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("NexusVaultSync/1.0");
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd("NexusVaultSync/" + version);
+        _http.DefaultRequestHeaders.ExpectContinue = false;
+    }
+
+    private static HttpMessageHandler DefaultHandler()
+    {
+#if NETFRAMEWORK
+        // O padrão é 2 conexões por servidor: um envio grande travaria todo o resto
+        ServicePointManager.DefaultConnectionLimit = Math.Max(16, ServicePointManager.DefaultConnectionLimit);
+#endif
+        return new HttpClientHandler
+        {
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            AllowAutoRedirect = false, // o token nunca segue para outro endereço
+            UseCookies = false,
+            // Proxy da empresa com autenticação do Windows
+            DefaultProxyCredentials = CredentialCache.DefaultCredentials,
+        };
     }
 
     public string? DeviceId { get; private set; }
@@ -71,34 +107,52 @@ public sealed class VaultApiClient : IVaultApi, IDisposable
     // ------------------------------------------------------------------
     public async Task<string> GetAccessTokenAsync(CancellationToken ct, bool forceRefresh = false)
     {
-        if (!forceRefresh && _accessToken is not null && DateTimeOffset.UtcNow < _accessTokenExpiresAt)
-            return _accessToken;
+        var known = _accessToken;
+        if (!forceRefresh && known is not null && DateTimeOffset.UtcNow < _accessTokenExpiresAt) return known;
 
         await _tokenLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (!forceRefresh && _accessToken is not null && DateTimeOffset.UtcNow < _accessTokenExpiresAt)
-                return _accessToken;
+            // Outra chamada já renovou enquanto esta esperava
+            if (_accessToken is not null && _accessToken != known && DateTimeOffset.UtcNow < _accessTokenExpiresAt) return _accessToken;
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/auth/sync-devices/token"))
-            {
-                Content = JsonBody(new { refreshToken = _refreshToken }),
-            };
             using var cts = WithTimeout(ct, TimeSpan.FromSeconds(30));
-            using var res = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
-            var body = await ReadJsonAsync(res, cts.Token).ConfigureAwait(false);
+            using var res = await SendWithRetryAsync(
+                () => new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/auth/sync-devices/token"))
+                {
+                    Content = JsonBody(new() { ["refreshToken"] = _refreshToken }),
+                },
+                HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false);
+            var body = await ReadJsonAsync(res).ConfigureAwait(false);
             if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, body);
 
-            _accessToken = body.GetProperty("accessToken").GetString();
-            var expiresIn = body.TryGetProperty("expiresIn", out var e) ? e.GetInt32() : 3600;
-            DeviceId = body.TryGetProperty("deviceId", out var d) ? d.GetString() : DeviceId;
+            var token = body["accessToken"].AsString() ?? throw new VaultApiException(res.StatusCode, "INVALID_RESPONSE", "O servidor não devolveu o token de acesso.");
+            DeviceId = body["deviceId"].AsString() ?? DeviceId;
             // Renova 2 min antes de expirar
-            _accessTokenExpiresAt = DateTimeOffset.UtcNow.AddSeconds(Math.Max(60, expiresIn - 120));
-            return _accessToken!;
+            _accessTokenExpiresAt = DateTimeOffset.UtcNow.AddSeconds(Math.Max(60, (body["expiresIn"].AsLong() ?? 3600) - 120));
+            _accessToken = token;
+            return token;
         }
         finally
         {
             _tokenLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Envia de novo quando o servidor pede para esperar (429/503): numa carga
+    /// inicial grande isso é normal, não é erro.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendWithRetryAsync(Func<HttpRequestMessage> build, HttpCompletionOption completion, CancellationToken ct)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var res = await _http.SendAsync(build(), completion, ct).ConfigureAwait(false);
+            if (res.StatusCode is not ((HttpStatusCode)429 or HttpStatusCode.ServiceUnavailable) || attempt >= 5) return res;
+            var wait = res.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(Math.Pow(2, attempt));
+            if (wait > TimeSpan.FromSeconds(60)) return res;
+            res.Dispose();
+            await Task.Delay(wait < TimeSpan.FromMilliseconds(200) ? TimeSpan.FromMilliseconds(200) : wait, ct).ConfigureAwait(false);
         }
     }
 
@@ -110,19 +164,30 @@ public sealed class VaultApiClient : IVaultApi, IDisposable
         for (var attempt = 0; attempt < 2; attempt++)
         {
             var token = await GetAccessTokenAsync(ct, forceRefresh: attempt > 0).ConfigureAwait(false);
-            var req = build();
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            var res = await _http.SendAsync(req, completion, ct).ConfigureAwait(false);
-            if (res.StatusCode == HttpStatusCode.Unauthorized && attempt == 0)
-            {
-                var body = await ReadJsonAsync(res, ct).ConfigureAwait(false);
-                res.Dispose();
-                if (ErrorCode(body) == "DEVICE_REVOKED") throw ToException(HttpStatusCode.Unauthorized, body);
-                continue; // token expirado: renova e tenta uma vez
-            }
-            return res;
+            var res = await SendWithRetryAsync(
+                () =>
+                {
+                    var req = build();
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                    return req;
+                },
+                completion, ct).ConfigureAwait(false);
+            if (res.StatusCode != HttpStatusCode.Unauthorized || attempt > 0) return res;
+            var body = await ReadJsonAsync(res).ConfigureAwait(false);
+            res.Dispose();
+            // Token expirado: renova e tenta uma vez. Computador desconectado: a
+            // renovação responde com o motivo completo.
         }
         throw new VaultApiException(HttpStatusCode.Unauthorized, "UNAUTHORIZED", "Não foi possível autenticar o computador.");
+    }
+
+    private async Task<JsonValue> CallAsync(Func<HttpRequestMessage> build, CancellationToken ct, TimeSpan? timeout = null)
+    {
+        using var cts = WithTimeout(ct, timeout ?? TimeSpan.FromSeconds(60));
+        using var res = await SendAuthorizedAsync(build, cts.Token).ConfigureAwait(false);
+        var body = await ReadJsonAsync(res).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, body);
+        return body;
     }
 
     // ------------------------------------------------------------------
@@ -133,61 +198,90 @@ public sealed class VaultApiClient : IVaultApi, IDisposable
         var query = cursor is null
             ? $"?snapshotPage={snapshotPage}" + (snapshotCursor is null ? "" : $"&snapshotCursor={Uri.EscapeDataString(snapshotCursor)}")
             : $"?cursor={Uri.EscapeDataString(cursor)}&limit=500";
-        using var cts = WithTimeout(ct, TimeSpan.FromSeconds(60));
-        using var res = await SendAuthorizedAsync(() => new HttpRequestMessage(HttpMethod.Get, Url($"/api/v1/storage/changes{query}")), cts.Token)
+        var body = await CallAsync(() => new HttpRequestMessage(HttpMethod.Get, Url($"/api/v1/storage/changes{query}")), ct, TimeSpan.FromSeconds(120))
             .ConfigureAwait(false);
-        var body = await ReadJsonAsync(res, cts.Token).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, body);
-
-        var items = new List<RemoteItem>();
-        foreach (var it in body.GetProperty("items").EnumerateArray()) items.Add(RemoteItem.FromJson(it));
         return new ChangesPage(
-            body.GetProperty("cursor").GetString() ?? "0",
-            body.TryGetProperty("hasMore", out var hm) && hm.ValueKind == JsonValueKind.True,
-            items,
-            body.TryGetProperty("principal", out var p) ? p.GetString() : null,
-            body.TryGetProperty("snapshot", out var s) && s.ValueKind == JsonValueKind.True,
-            body.TryGetProperty("nextSnapshotPage", out var n) && n.ValueKind == JsonValueKind.Number ? n.GetInt32() : null);
+            body["cursor"].AsString() ?? "0",
+            body["hasMore"].AsBool(),
+            body["items"].Items().Select(RemoteItem.FromJson).ToList(),
+            body["principal"].AsString(),
+            body["snapshot"].AsBool(),
+            (int?)body["nextSnapshotPage"].AsLong());
     }
 
-    public async Task<IReadOnlyList<RemoteItem>> ListChildrenAsync(string parentId, CancellationToken ct = default)
+    public async Task<IReadOnlyList<RemoteItem>> ListChildrenAsync(string? parentId, CancellationToken ct = default)
     {
-        using var cts = WithTimeout(ct, TimeSpan.FromSeconds(60));
-        using var res = await SendAuthorizedAsync(
-            () => new HttpRequestMessage(HttpMethod.Get, Url($"/api/v1/storage/nodes?parentId={Uri.EscapeDataString(parentId)}")),
-            cts.Token).ConfigureAwait(false);
-        var body = await ReadJsonAsync(res, cts.Token).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, body);
-        return body.GetProperty("items").EnumerateArray().Select(RemoteItem.FromJson).ToList();
+        var body = await CallAsync(
+            () => new HttpRequestMessage(HttpMethod.Get, Url($"/api/v1/storage/nodes?parentId={Uri.EscapeDataString(parentId ?? "null")}")), ct)
+            .ConfigureAwait(false);
+        return body["items"].Items().Select(RemoteItem.FromJson).ToList();
+    }
+
+    public async Task<(long UsedBytes, long QuotaBytes)?> GetQuotaAsync(CancellationToken ct = default)
+    {
+        var body = await CallAsync(() => new HttpRequestMessage(HttpMethod.Get, Url("/api/v1/storage/quota")), ct).ConfigureAwait(false);
+        return body["usedBytes"].AsLong() is { } used && body["quotaBytes"].AsLong() is { } quota ? (used, quota) : null;
+    }
+
+    /// <summary>Conta ao painel como está este computador. Devolve a resposta do servidor.</summary>
+    public Task<JsonValue> ReportStatusAsync(Dictionary<string, object?> status, CancellationToken ct = default) =>
+        CallAsync(() => new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/auth/sync-devices/status")) { Content = JsonBody(status) }, ct, TimeSpan.FromSeconds(30));
+
+    /// <summary>Confirma que a cópia local foi apagada. Usa o token do computador, que já não troca por acesso.</summary>
+    public Task ConfirmWipeAsync(CancellationToken ct = default) => TellAboutDeviceAsync("wiped", TimeSpan.FromSeconds(30), ct);
+
+    /// <summary>A pessoa desconectou por aqui: o token deixa de valer e o computador sai da lista do portal.</summary>
+    public Task DisconnectDeviceAsync(CancellationToken ct = default) => TellAboutDeviceAsync("disconnect", TimeSpan.FromSeconds(10), ct);
+
+    private async Task TellAboutDeviceAsync(string action, TimeSpan timeout, CancellationToken ct)
+    {
+        using var cts = WithTimeout(ct, timeout);
+        using var res = await SendWithRetryAsync(
+            () => new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/auth/sync-devices/" + action)) { Content = JsonBody(new() { ["refreshToken"] = _refreshToken }) },
+            HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, await ReadJsonAsync(res).ConfigureAwait(false));
     }
 
     // ------------------------------------------------------------------
     // Download (ticket de uso único + GET em streaming)
     // ------------------------------------------------------------------
-    public async Task<(Stream Content, long Length, HttpResponseMessage Response)> OpenDownloadAsync(string nodeId, CancellationToken ct)
+    public sealed class Download(Stream content, long length, string? sha256, HttpResponseMessage response) : IDisposable
     {
-        using var prepRes = await SendAuthorizedAsync(
-            () => new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/storage/downloads")) { Content = JsonBody(new { nodeIds = new[] { nodeId } }) },
-            ct).ConfigureAwait(false);
-        var prep = await ReadJsonAsync(prepRes, ct).ConfigureAwait(false);
-        if (!prepRes.IsSuccessStatusCode) throw ToException(prepRes.StatusCode, prep);
-        var path = prep.GetProperty("downloadPath").GetString()!;
+        public Stream Content { get; } = content;
+        /// <summary>-1 se o servidor não informou.</summary>
+        public long Length { get; } = length;
+        /// <summary>Hash da versão pedida. Nulo se o servidor não sabe (ou é antigo).</summary>
+        public string? Sha256 { get; } = sha256;
+        /// <summary>Encerra a conexão: é o que interrompe uma leitura parada.</summary>
+        public void Dispose() => response.Dispose();
+    }
 
-        var res = await _http.SendAsync(new HttpRequestMessage(HttpMethod.Get, Url(path)), HttpCompletionOption.ResponseHeadersRead, ct)
+    /// <param name="version">
+    /// Conteúdo exato desta versão, mesmo que alguém salve outra durante o download. Nulo: a atual.
+    /// </param>
+    public async Task<Download> OpenDownloadAsync(string nodeId, int? version, CancellationToken ct)
+    {
+        var request = new Dictionary<string, object?> { ["nodeIds"] = new[] { nodeId } };
+        if (version is not null) request["version"] = version;
+        var body = await CallAsync(() => new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/storage/downloads")) { Content = JsonBody(request) }, ct)
             .ConfigureAwait(false);
+        var path = body["downloadPath"].AsString();
+        if (path is null || !path.StartsWith("/api/v1/storage/", StringComparison.Ordinal))
+            throw new VaultApiException(HttpStatusCode.BadGateway, "INVALID_RESPONSE", "O servidor não preparou o download.");
+
+        var res = await _http.SendAsync(new HttpRequestMessage(HttpMethod.Get, Url(path)), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (res.StatusCode != HttpStatusCode.OK)
         {
             var reason = res.Headers.TryGetValues("x-nexus-download-error", out var v) ? v.FirstOrDefault() : null;
             res.Dispose();
             throw new VaultApiException(res.StatusCode, reason ?? "DOWNLOAD_FAILED", "O servidor não entregou o arquivo.");
         }
-        var length = res.Content.Headers.ContentLength ?? -1;
-        var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        return (stream, length, res);
+        var stream = await res.Content.ReadAsStreamAsync().ConfigureAwait(false);
+        return new Download(stream, res.Content.Headers.ContentLength ?? -1, body["sha256"].AsString(), res);
     }
 
     // ------------------------------------------------------------------
-    // Upload retomável
+    // Upload
     // ------------------------------------------------------------------
     public async Task<RemoteItem> UploadFileAsync(
         string? parentId,
@@ -198,91 +292,187 @@ public sealed class VaultApiClient : IVaultApi, IDisposable
         CancellationToken ct = default)
     {
         long size;
-        string sha256;
-        await using (var fs = OpenShared(localPath))
+        var sha256 = options.Sha256;
+        byte[]? small = null;
+        using (var fs = OpenShared(localPath))
         {
             size = fs.Length;
-            sha256 = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct).ConfigureAwait(false)).ToLowerInvariant();
-        }
-
-        var create = new Dictionary<string, object?>
-        {
-            ["parentId"] = parentId,
-            ["fileName"] = fileName,
-            ["sizeBytes"] = size,
-            ["sha256"] = sha256,
-            ["conflictPolicy"] = options.ConflictPolicy,
-        };
-        if (options.IfMatch is not null) create["ifMatch"] = options.IfMatch;
-        if (options.CreateOnly) create["ifNoneMatch"] = "*";
-
-        using var createRes = await SendAuthorizedAsync(
-            () => new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/storage/upload-sessions")) { Content = JsonBody(create) },
-            ct).ConfigureAwait(false);
-        var session = await ReadJsonAsync(createRes, ct).ConfigureAwait(false);
-        if (!createRes.IsSuccessStatusCode) throw ToException(createRes.StatusCode, session);
-        var sessionId = session.GetProperty("sessionId").GetString()!;
-
-        var buffer = new byte[ChunkSize];
-        long offset = 0;
-        await using (var fs = OpenShared(localPath))
-        {
-            while (offset < size)
+            if (size <= SingleRequestBytes)
             {
-                fs.Position = offset;
-                var read = await ReadFullyAsync(fs, buffer, (int)Math.Min(ChunkSize, size - offset), ct).ConfigureAwait(false);
-                if (read == 0) throw new IOException("O arquivo encolheu durante o envio.");
-                var end = offset + read - 1;
-                using var putRes = await SendAuthorizedAsync(() =>
+                small = new byte[size];
+                if (await ReadFullyAsync(fs, small, (int)size, ct).ConfigureAwait(false) != size) throw new IOException("O arquivo mudou durante a leitura.");
+            }
+            else sha256 ??= await Compat.Sha256HexAsync(fs, ct).ConfigureAwait(false);
+        }
+        if (small is not null) return await UploadSmallAsync(parentId, fileName, small, options, progress, ct).ConfigureAwait(false);
+        return await UploadChunkedAsync(parentId, fileName, localPath, size, sha256!, options, progress, ct).ConfigureAwait(false);
+    }
+
+    private async Task<RemoteItem> UploadSmallAsync(string? parentId, string fileName, byte[] data, UploadOptions options, IProgress<long>? progress, CancellationToken ct)
+    {
+        var body = await CallAsync(() =>
+        {
+            var form = new MultipartFormDataContent("nexus-" + Guid.NewGuid().ToString("N"));
+            void Field(string name, string value)
+            {
+                var part = new ByteArrayContent(Encoding.UTF8.GetBytes(value));
+                part.Headers.TryAddWithoutValidation("Content-Disposition", $"form-data; name=\"{name}\"");
+                form.Add(part);
+            }
+            if (parentId is not null) Field("parentId", parentId);
+            Field("fileName", fileName); // no corpo, não na URL: nome de arquivo não vai para log de acesso
+            Field("conflictPolicy", "version");
+            var file = new ByteArrayContent(data);
+            file.Headers.TryAddWithoutValidation("Content-Disposition", "form-data; name=\"file\"; filename=\"conteudo\"");
+            file.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            form.Add(file);
+            var req = new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/storage/upload")) { Content = form };
+            if (options.IfMatch is not null) req.Headers.TryAddWithoutValidation("If-Match", options.IfMatch);
+            if (options.CreateOnly) req.Headers.TryAddWithoutValidation("If-None-Match", "*");
+            return req;
+        }, ct, TimeSpan.FromMinutes(5)).ConfigureAwait(false);
+        progress?.Report(data.Length);
+        var item = RemoteItem.FromJson(NodeOf(body));
+        // O servidor calcula o próprio hash: confere que chegou o que saiu daqui
+        if (item.Sha256 is not null && !string.Equals(item.Sha256, Compat.Sha256Hex(data), StringComparison.OrdinalIgnoreCase))
+            throw new VaultApiException((HttpStatusCode)422, "CHECKSUM_MISMATCH", "O arquivo chegou diferente do original. Será enviado de novo.");
+        return item;
+    }
+
+    private static JsonValue NodeOf(JsonValue body) => body["node"].IsObject ? body["node"] : body;
+
+    private async Task<RemoteItem> UploadChunkedAsync(
+        string? parentId, string fileName, string localPath, long size, string sha256, UploadOptions options, IProgress<long>? progress, CancellationToken ct)
+    {
+        // Mesmo destino e mesmo conteúdo: continua o envio que a queda de rede (ou o desligamento) interrompeu
+        var resumeKey = $"{parentId}/{fileName}|{options.IfMatch ?? (options.CreateOnly ? "*" : "")}";
+        long offset = 0;
+        string? sessionId = null;
+        if (_resume?.GetUpload(resumeKey) is { } saved)
+        {
+            if (saved.Sha256 == sha256 && saved.SizeBytes == size) (sessionId, offset) = await TryResumeAsync(saved.SessionId, ct).ConfigureAwait(false);
+            if (sessionId is null) Forget(resumeKey);
+        }
+        if (sessionId is null)
+        {
+            var create = new Dictionary<string, object?>
+            {
+                ["parentId"] = parentId,
+                ["fileName"] = fileName,
+                ["sizeBytes"] = size,
+                ["sha256"] = sha256,
+                ["conflictPolicy"] = "version",
+            };
+            if (options.IfMatch is not null) create["ifMatch"] = options.IfMatch;
+            if (options.CreateOnly) create["ifNoneMatch"] = "*";
+            var session = await CallAsync(() => new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/storage/upload-sessions")) { Content = JsonBody(create) }, ct)
+                .ConfigureAwait(false);
+            sessionId = session["sessionId"].AsString() ?? throw new VaultApiException(HttpStatusCode.BadGateway, "INVALID_RESPONSE", "O servidor não abriu o envio.");
+            _resume?.SetUpload(resumeKey, new UploadResume(sessionId, sha256, size));
+            _resume?.Save();
+        }
+        progress?.Report(offset);
+
+        try
+        {
+            await SendChunksAsync(sessionId, localPath, size, offset, progress, ct).ConfigureAwait(false);
+            var result = await CompleteAsync(sessionId, ct).ConfigureAwait(false);
+            Forget(resumeKey);
+            return RemoteItem.FromJson(NodeOf(result));
+        }
+        catch (VaultApiException ex) when (ex is not DeviceRevokedException)
+        {
+            // O servidor recusou este envio: guardar a sessão só repetiria a recusa
+            Forget(resumeKey);
+            await DiscardSessionAsync(sessionId).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private void Forget(string resumeKey) => _resume?.SetUpload(resumeKey, null);
+
+    private async Task<(string? SessionId, long Offset)> TryResumeAsync(string sessionId, CancellationToken ct)
+    {
+        try
+        {
+            var st = await CallAsync(() => new HttpRequestMessage(HttpMethod.Get, Url($"/api/v1/storage/upload-sessions/{sessionId}")), ct).ConfigureAwait(false);
+            return st["status"].AsString() is "uploading" or "committing" or "completed" ? (sessionId, st["receivedBytes"].AsLong() ?? 0) : (null, 0);
+        }
+        catch (VaultApiException ex) when (ex.Status is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+        {
+            return (null, 0); // expirou no servidor: começa de novo
+        }
+    }
+
+    private async Task DiscardSessionAsync(string sessionId)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var _ = await SendAuthorizedAsync(() => new HttpRequestMessage(HttpMethod.Delete, Url($"/api/v1/storage/upload-sessions/{sessionId}")), cts.Token)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or VaultApiException)
+        {
+            // o servidor apaga sozinho em 24 h
+        }
+    }
+
+    private async Task SendChunksAsync(string sessionId, string localPath, long size, long offset, IProgress<long>? progress, CancellationToken ct)
+    {
+        var buffer = new byte[Math.Min(ChunkSize, size)];
+        using var fs = OpenShared(localPath);
+        var failures = 0;
+        while (offset < size)
+        {
+            fs.Position = offset;
+            var read = await ReadFullyAsync(fs, buffer, (int)Math.Min(ChunkSize, size - offset), ct).ConfigureAwait(false);
+            if (read == 0) throw new IOException("O arquivo encolheu durante o envio.");
+            var start = offset;
+            try
+            {
+                using var cts = WithTimeout(ct, TimeSpan.FromMinutes(10));
+                using var res = await SendAuthorizedAsync(() =>
                 {
                     var content = new ByteArrayContent(buffer, 0, read);
                     content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-                    var req = new HttpRequestMessage(HttpMethod.Put, Url($"/api/v1/storage/upload-sessions/{sessionId}")) { Content = content };
-                    req.Content.Headers.TryAddWithoutValidation("Content-Range", $"bytes {offset}-{end}/{size}");
-                    return req;
-                }, ct).ConfigureAwait(false);
-                var put = await ReadJsonAsync(putRes, ct).ConfigureAwait(false);
-                if (putRes.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
-                {
-                    offset = put.GetProperty("receivedBytes").GetInt64(); // o servidor diz de onde continuar
-                    continue;
-                }
-                if (!putRes.IsSuccessStatusCode) throw ToException(putRes.StatusCode, put);
-                offset = put.GetProperty("receivedBytes").GetInt64();
+                    content.Headers.TryAddWithoutValidation("Content-Range", $"bytes {start}-{start + read - 1}/{size}");
+                    return new HttpRequestMessage(HttpMethod.Put, Url($"/api/v1/storage/upload-sessions/{sessionId}")) { Content = content };
+                }, cts.Token).ConfigureAwait(false);
+                var put = await ReadJsonAsync(res).ConfigureAwait(false);
+                // 416: o servidor diz de onde continuar
+                if (!res.IsSuccessStatusCode && res.StatusCode != HttpStatusCode.RequestedRangeNotSatisfiable) throw ToException(res.StatusCode, put);
+                offset = put["receivedBytes"].AsLong() ?? start + read;
+                failures = 0;
                 progress?.Report(offset);
             }
+            catch (Exception ex) when ((ex is HttpRequestException || (ex is OperationCanceledException && !ct.IsCancellationRequested)) && ++failures <= 4)
+            {
+                // Rede oscilou no meio de um arquivo grande: o que já subiu continua valendo
+                await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, failures)), ct).ConfigureAwait(false);
+            }
         }
-
-        using var completeRes = await SendAuthorizedAsync(
-            () => new HttpRequestMessage(HttpMethod.Post, Url($"/api/v1/storage/upload-sessions/{sessionId}/complete")) { Content = JsonBody(new { }) },
-            ct).ConfigureAwait(false);
-        var completed = await ReadJsonAsync(completeRes, ct).ConfigureAwait(false);
-        if (completeRes.StatusCode == HttpStatusCode.Accepted)
-            completed = await WaitForCommitAsync(sessionId, ct).ConfigureAwait(false);
-        else if (!completeRes.IsSuccessStatusCode)
-            throw ToException(completeRes.StatusCode, completed);
-
-        return RemoteItem.FromJson(completed.GetProperty("node"));
     }
 
-    private async Task<JsonElement> WaitForCommitAsync(string sessionId, CancellationToken ct)
+    private async Task<JsonValue> CompleteAsync(string sessionId, CancellationToken ct)
     {
-        var delay = TimeSpan.FromMilliseconds(250);
+        using var res = await SendAuthorizedAsync(
+            () => new HttpRequestMessage(HttpMethod.Post, Url($"/api/v1/storage/upload-sessions/{sessionId}/complete")) { Content = JsonBody([]) }, ct)
+            .ConfigureAwait(false);
+        var body = await ReadJsonAsync(res).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, body);
+        if (res.StatusCode != HttpStatusCode.Accepted) return body;
+
+        var delay = 250.0;
         while (true)
         {
-            await Task.Delay(delay, ct).ConfigureAwait(false);
-            delay = TimeSpan.FromMilliseconds(Math.Min(3000, delay.TotalMilliseconds * 1.5));
-            using var res = await SendAuthorizedAsync(
-                () => new HttpRequestMessage(HttpMethod.Get, Url($"/api/v1/storage/upload-sessions/{sessionId}")), ct).ConfigureAwait(false);
-            var st = await ReadJsonAsync(res, ct).ConfigureAwait(false);
-            if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, st);
-            var status = st.GetProperty("status").GetString();
-            if (status == "completed") return st.GetProperty("result");
-            if (status == "uploading" && st.TryGetProperty("lastError", out var err) && err.ValueKind == JsonValueKind.Object)
-            {
-                var code = err.TryGetProperty("statusCode", out var sc) ? (HttpStatusCode)sc.GetInt32() : HttpStatusCode.InternalServerError;
-                throw ToException(code, err);
-            }
+            await Task.Delay(TimeSpan.FromMilliseconds(delay), ct).ConfigureAwait(false);
+            delay = Math.Min(3000, delay * 1.5);
+            var st = await CallAsync(() => new HttpRequestMessage(HttpMethod.Get, Url($"/api/v1/storage/upload-sessions/{sessionId}")), ct).ConfigureAwait(false);
+            var status = st["status"].AsString();
+            if (status == "completed") return st["result"];
+            if (status == "uploading" && st["lastError"].IsObject)
+                throw ToException((HttpStatusCode)(st["lastError"]["statusCode"].AsLong() ?? 500), st["lastError"]);
         }
     }
 
@@ -291,14 +481,12 @@ public sealed class VaultApiClient : IVaultApi, IDisposable
     // ------------------------------------------------------------------
     public async Task<RemoteItem> CreateFolderAsync(string? parentId, string name, CancellationToken ct = default)
     {
-        using var res = await SendAuthorizedAsync(
+        var body = await CallAsync(
             () => new HttpRequestMessage(HttpMethod.Post, Url("/api/v1/storage/folders"))
             {
-                Content = JsonBody(new { parentId, name, ensure = true }),
+                Content = JsonBody(new() { ["parentId"] = parentId, ["name"] = name, ["ensure"] = true }),
             }, ct).ConfigureAwait(false);
-        var body = await ReadJsonAsync(res, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, body);
-        return RemoteItem.FromJson(body.GetProperty("node"));
+        return RemoteItem.FromJson(NodeOf(body));
     }
 
     public async Task<RemoteItem> RenameOrMoveAsync(string nodeId, string? newName, string? newParentId, bool moveToRoot, string? ifMatch, CancellationToken ct = default)
@@ -306,28 +494,30 @@ public sealed class VaultApiClient : IVaultApi, IDisposable
         var payload = new Dictionary<string, object?>();
         if (newName is not null) payload["name"] = newName;
         if (newParentId is not null || moveToRoot) payload["parentId"] = newParentId;
-        using var res = await SendAuthorizedAsync(() =>
+        var body = await CallAsync(() =>
         {
-            var req = new HttpRequestMessage(HttpMethod.Patch, Url($"/api/v1/storage/nodes/{nodeId}")) { Content = JsonBody(payload) };
+            var req = new HttpRequestMessage(Patch, Url($"/api/v1/storage/nodes/{nodeId}")) { Content = JsonBody(payload) };
             if (ifMatch is not null) req.Headers.TryAddWithoutValidation("If-Match", ifMatch);
             return req;
         }, ct).ConfigureAwait(false);
-        var body = await ReadJsonAsync(res, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, body);
-        return RemoteItem.FromJson(body.GetProperty("node"));
+        return RemoteItem.FromJson(NodeOf(body));
     }
 
     public async Task DeleteAsync(string nodeId, string? ifMatch, CancellationToken ct = default)
     {
-        using var res = await SendAuthorizedAsync(() =>
+        try
         {
-            var req = new HttpRequestMessage(HttpMethod.Delete, Url($"/api/v1/storage/nodes/{nodeId}"));
-            if (ifMatch is not null) req.Headers.TryAddWithoutValidation("If-Match", ifMatch);
-            return req;
-        }, ct).ConfigureAwait(false);
-        if (res.StatusCode == HttpStatusCode.NotFound) return; // já não existe
-        var body = await ReadJsonAsync(res, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw ToException(res.StatusCode, body);
+            await CallAsync(() =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Delete, Url($"/api/v1/storage/nodes/{nodeId}"));
+                if (ifMatch is not null) req.Headers.TryAddWithoutValidation("If-Match", ifMatch);
+                return req;
+            }, ct).ConfigureAwait(false);
+        }
+        catch (VaultApiException ex) when (ex.Status == HttpStatusCode.NotFound)
+        {
+            // já não existe
+        }
     }
 
     // ------------------------------------------------------------------
@@ -341,15 +531,14 @@ public sealed class VaultApiClient : IVaultApi, IDisposable
         var total = 0;
         while (total < count)
         {
-            var n = await s.ReadAsync(buffer.AsMemory(total, count - total), ct).ConfigureAwait(false);
+            var n = await s.ReadAsync(buffer, total, count - total, ct).ConfigureAwait(false);
             if (n == 0) break;
             total += n;
         }
         return total;
     }
 
-    private static StringContent JsonBody(object value) =>
-        new(JsonSerializer.Serialize(value, Json), Encoding.UTF8, "application/json");
+    private static StringContent JsonBody(Dictionary<string, object?> value) => new(Json.Write(value), Encoding.UTF8, "application/json");
 
     private static CancellationTokenSource WithTimeout(CancellationToken ct, TimeSpan timeout)
     {
@@ -358,38 +547,21 @@ public sealed class VaultApiClient : IVaultApi, IDisposable
         return cts;
     }
 
-    private static async Task<JsonElement> ReadJsonAsync(HttpResponseMessage res, CancellationToken ct)
+    private static async Task<JsonValue> ReadJsonAsync(HttpResponseMessage res)
     {
-        var text = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(text)) return JsonDocument.Parse("{}").RootElement.Clone();
-        try
-        {
-            using var doc = JsonDocument.Parse(text);
-            return doc.RootElement.Clone();
-        }
-        catch (JsonException)
-        {
-            return JsonDocument.Parse("{}").RootElement.Clone();
-        }
+        // Sempre UTF-8: o .NET Framework usaria ISO-8859-1 quando o charset não vem no cabeçalho
+        var bytes = await res.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+        return Json.ParseOrEmpty(Encoding.UTF8.GetString(bytes));
     }
 
-    private static string? ErrorCode(JsonElement body) =>
-        body.ValueKind == JsonValueKind.Object && body.TryGetProperty("error", out var e) ? e.GetString() : null;
-
-    private static VaultApiException ToException(HttpStatusCode status, JsonElement body)
+    private static VaultApiException ToException(HttpStatusCode status, JsonValue body)
     {
-        var code = ErrorCode(body) ?? $"HTTP_{(int)status}";
-        var message = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("message", out var m)
-            ? m.GetString() ?? code
-            : code;
-        if (code == "DEVICE_REVOKED") return new DeviceRevokedException(message);
-        if (status == HttpStatusCode.Gone && code == "CURSOR_EXPIRED") return new CursorExpiredException(message);
+        var code = body["error"].AsString() ?? $"HTTP_{(int)status}";
+        var message = body["message"].AsString() ?? code;
+        if (code == "DEVICE_REVOKED") return new DeviceRevokedException(message, body["wipe"].AsBool());
+        if (status == HttpStatusCode.Gone && code == "CURSOR_EXPIRED") return new CursorExpiredException(message, body["rolledBack"].AsBool());
         if (status == HttpStatusCode.PreconditionFailed)
-        {
-            string? S(string n) => body.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-            int? I(string n) => body.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : null;
-            return new ConflictException(message, S("currentEtag"), S("currentCtag"), I("currentVersion"));
-        }
+            return new ConflictException(message, body["currentEtag"].AsString(), body["currentCtag"].AsString(), (int?)body["currentVersion"].AsLong());
         return new VaultApiException(status, code, message);
     }
 }

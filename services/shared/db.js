@@ -72,6 +72,7 @@ const normalizeUserRow = (r) =>
   r
     ? {
         ...r,
+        token_version: Number(r.token_version ?? 1),
         created_at: toIso(r.created_at),
       }
     : null;
@@ -316,6 +317,7 @@ const mem = {
   storageChangeSeq: 0,
   storageChangeWatermarks: {},
   syncDevices: [],
+  syncPairings: [],
   seqCounter: 0,
 };
 
@@ -951,257 +953,22 @@ export function resetMemoryStoreWithSeed() {
   mem.storageChangeSeq = 0;
   mem.storageChangeWatermarks = {};
   mem.syncDevices = [];
+  mem.syncPairings = [];
   mem.seqCounter = seed.auditChain.length;
 }
 
 /**
- * Reconcilia de forma idempotente volumes PostgreSQL já existentes caso tenham
- * sido criados antes da canonicalização de chaves `JSONB`, garantindo que
- * `verify-chain` e `terms/:id/verify` passem 100% sem perda de dados.
+ * Manutenção estritamente NÃO-DESTRUTIVA de constraints e colunas no boot.
+ * Anteriormente o boot executava DELETEs em tabelas de usuários/ativos/termos
+ * e recalculava os hashes da compliance_svc.audit_chain — o que colocava dados
+ * reais em risco e escondia adulterações na trilha de auditoria.
  */
-async function reconcileProductionShinerayState(client) {
+async function ensureSchemaConstraints(client) {
+  await client.query('ALTER TABLE auth_svc.users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1');
   await client.query('ALTER TABLE auth_svc.users DROP CONSTRAINT IF EXISTS users_role_check');
   await client.query(
     "ALTER TABLE auth_svc.users ADD CONSTRAINT users_role_check CHECK (role IN ('owner', 'admin', 'manager', 'member', 'operator', 'viewer', 'collaborator', 'superadmin'))",
   );
-
-  const seed = buildSeedBundle();
-  for (const t of seed.tenants) {
-    await client.query(
-      `INSERT INTO auth_svc.tenants (id, name, cnpj, plan, asset_prefix, agent_token_hash, status, primary_color, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       ON CONFLICT (id) DO UPDATE SET
-         name = EXCLUDED.name,
-         cnpj = EXCLUDED.cnpj,
-         plan = EXCLUDED.plan,
-         asset_prefix = EXCLUDED.asset_prefix,
-         primary_color = COALESCE(NULLIF(auth_svc.tenants.primary_color, ''), EXCLUDED.primary_color),
-         status = 'active'`,
-      [t.id, t.name, t.cnpj, t.plan, t.asset_prefix, t.agent_token_hash, t.status, t.primary_color || '#ed0202', t.created_at],
-    );
-  }
-
-  await client.query(
-    `DELETE FROM telemetry_svc.remote_commands
-     WHERE tenant_id IN ('nexus-corp', 'alpha-logistica')
-        OR device_key IN ('WKS-SHL-PF3Z881K', 'WKS-SHL-NP550XED', 'SRV-SHL-CORE-01', 'WKS-SHL-LAB-009', 'HACK-01')`,
-  );
-  await client.query(
-    `DELETE FROM telemetry_svc.device_telemetry
-     WHERE tenant_id IN ('nexus-corp', 'alpha-logistica')
-        OR id IN (
-          'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01',
-          'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee02',
-          'f078eed6-78ad-45d0-9f09-f52c6c24c00b'
-        )
-        OR device_key IN ('WKS-SHL-PF3Z881K', 'WKS-SHL-NP550XED', 'SRV-SHL-CORE-01', 'WKS-SHL-LAB-009', 'HACK-01')
-        OR ip_address IN ('10.50.12.16', '10.50.12.10', '179.183.250.73')`,
-  );
-  await client.query(
-    `DELETE FROM compliance_svc.audit_chain
-     WHERE tenant_id IN ('nexus-corp', 'alpha-logistica')
-        OR id = 'ffffffff-ffff-4fff-8fff-ffffffffff01'
-        OR resource_id IN (
-          'cccccccc-cccc-4ccc-8ccc-cccccccccc01',
-          'cccccccc-cccc-4ccc-8ccc-cccccccccc02',
-          '16fe4faf-9300-4915-b460-e9f383f227f2',
-          '71800026-c9b8-4733-b050-bf094b32a61e',
-          'b1448b0f-b52e-40ee-8f73-3f0572e6df1e',
-          '0f47fa42-c432-472e-8563-27cc468d8222'
-        )
-        OR actor_email IN (
-          'karen.matos@shineraybysabel.com.br',
-          'joao.silva@shineray.com.br',
-          'delcio.farias@shineraybysabel.com.br',
-          'danillo.portal@shineraybysabel.com.br',
-          'dono@shineraybysabel.com.br'
-        )`,
-  );
-  await client.query(
-    `DELETE FROM compliance_svc.responsibility_terms
-     WHERE tenant_id IN ('nexus-corp', 'alpha-logistica')
-        OR id IN (
-          'cccccccc-cccc-4ccc-8ccc-cccccccccc01',
-          'cccccccc-cccc-4ccc-8ccc-cccccccccc02',
-          '16fe4faf-9300-4915-b460-e9f383f227f2',
-          '71800026-c9b8-4733-b050-bf094b32a61e',
-          'b1448b0f-b52e-40ee-8f73-3f0572e6df1e',
-          '0f47fa42-c432-472e-8563-27cc468d8222'
-        )
-        OR employee_email IN (
-          'karen.matos@shineraybysabel.com.br',
-          'joao.silva@shineray.com.br',
-          'delcio.farias@shineraybysabel.com.br',
-          'danillo.portal@shineraybysabel.com.br',
-          'dono@shineraybysabel.com.br'
-        )
-        OR assets_snapshot::text ILIKE '%SHL-BEL-NTB-016%'
-        OR assets_snapshot::text ILIKE '%SHL-BEL-NTB-007%'
-        OR assets_snapshot::text ILIKE '%SHL-BEL-NTB-002%'`,
-  );
-  await client.query(
-    `DELETE FROM tickets_svc.ticket_comments
-     WHERE tenant_id IN ('nexus-corp', 'alpha-logistica')
-        OR id IN (
-          'dddddddd-dddd-4ddd-8ddd-dddddddddd01',
-          'dddddddd-dddd-4ddd-8ddd-dddddddddd02',
-          'dddddddd-dddd-4ddd-8ddd-dddddddddd03'
-        )
-        OR ticket_id IN (
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01',
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02',
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb03',
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb04',
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb05',
-          '37f4abed-5c65-4750-86d6-ad3aa40a4d16',
-          'f9d2d01c-19d5-4cc4-a705-05b9e1869f3c'
-        )
-        OR author_email IN (
-          'karen.matos@shineraybysabel.com.br',
-          'joao.silva@shineray.com.br',
-          'delcio.farias@shineraybysabel.com.br',
-          'danillo.portal@shineraybysabel.com.br',
-          'dono@shineraybysabel.com.br'
-        )`,
-  );
-  await client.query(
-    `DELETE FROM tickets_svc.tickets
-     WHERE tenant_id IN ('nexus-corp', 'alpha-logistica')
-        OR id IN (
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01',
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02',
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb03',
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb04',
-          'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb05',
-          '37f4abed-5c65-4750-86d6-ad3aa40a4d16',
-          'f9d2d01c-19d5-4cc4-a705-05b9e1869f3c'
-        )
-        OR protocol IN (
-          'CHM-2026-0500',
-          'CHM-2026-0501',
-          'CHM-2026-0502',
-          'CHM-2026-0503',
-          'CHM-2026-0504',
-          'CHM-2026-9040',
-          'CHM-2026-1732'
-        )
-        OR title ILIKE '%Auditoria de SLA%'
-        OR requester_email IN (
-          'karen.matos@shineraybysabel.com.br',
-          'joao.silva@shineray.com.br',
-          'delcio.farias@shineraybysabel.com.br',
-          'danillo.portal@shineraybysabel.com.br',
-          'dono@shineraybysabel.com.br'
-        )`,
-  );
-  await client.query(
-    `DELETE FROM assets_svc.asset_history
-     WHERE tenant_id IN ('nexus-corp', 'alpha-logistica')
-        OR id = '99999999-9999-4999-8999-999999999901'
-        OR asset_id IN (
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa05',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa06',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa07',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa08',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa09',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa12',
-          'e2bf2636-981c-463f-8375-0b2c1c61aec5',
-          'b213216c-cee8-4ace-9d29-1b9742465e7c'
-        )`,
-  );
-  await client.query(
-    `DELETE FROM assets_svc.assets
-     WHERE tenant_id IN ('nexus-corp', 'alpha-logistica')
-        OR id IN (
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa05',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa06',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa07',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa08',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa09',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11',
-          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa12',
-          'e2bf2636-981c-463f-8375-0b2c1c61aec5',
-          'b213216c-cee8-4ace-9d29-1b9742465e7c'
-        )
-        OR model ILIKE '%Auditoria v3%'
-        OR assigned_to_email IN (
-          'karen.matos@shineraybysabel.com.br',
-          'joao.silva@shineray.com.br',
-          'delcio.farias@shineraybysabel.com.br'
-        )`,
-  );
-  await client.query(
-    `DELETE FROM auth_svc.users
-     WHERE tenant_id IN ('nexus-corp', 'alpha-logistica')
-        OR email IN (
-          'karen.matos@shineraybysabel.com.br',
-          'joao.silva@shineray.com.br',
-          'delcio.farias@shineraybysabel.com.br',
-          'danillo.portal@shineraybysabel.com.br',
-          'dono@shineraybysabel.com.br',
-          'admin@nexuscorp.com.br',
-          'colab@nexuscorp.com.br',
-          'mariana.costa@nexuscorp.com.br',
-          'suporte@nexuscorp.com.br',
-          'ti@alphalogistica.com.br',
-          'gestor@alphalog.com.br'
-        )`,
-  );
-  await client.query(
-    "DELETE FROM auth_svc.tenants WHERE id IN ('nexus-corp', 'alpha-logistica')",
-  );
-
-  for (const u of seed.users) {
-    await client.query('DELETE FROM auth_svc.users WHERE id = $1 AND email <> $2', [u.id, u.email]);
-    // A senha de quem já existe NUNCA é sobrescrita na reconciliação: antes cada
-    // boot redefinia a senha do owner para o valor fixo do código (público no repo).
-    await client.query(
-      `INSERT INTO auth_svc.users (id, tenant_id, name, email, password_hash, role, department, job_title, active, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       ON CONFLICT (email) DO UPDATE SET
-         tenant_id = EXCLUDED.tenant_id,
-         name = EXCLUDED.name,
-         role = EXCLUDED.role,
-         department = EXCLUDED.department,
-         job_title = EXCLUDED.job_title,
-         active = TRUE`,
-      [u.id, u.tenant_id, u.name, u.email, u.password_hash, u.role, u.department, u.job_title, u.active, u.created_at],
-    );
-  }
-}
-
-async function reconcileCanonicalHashesIfNeeded(client) {
-  await reconcileProductionShinerayState(client);
-
-  // Reconcilia elos de auditoria garantindo encadeamento SHA-256 íntegro desde GENESIS_HASH
-  const { rows: chainRows } = await client.query(
-    `SELECT * FROM compliance_svc.audit_chain
-     ORDER BY seq ASC FOR UPDATE`,
-  );
-  let prev = GENESIS_HASH;
-  for (const row of chainRows) {
-    const nextHash = computeAuditChainHash({
-      prevHash: prev,
-      tenantId: row.tenant_id,
-      actorEmail: row.actor_email,
-      actorRole: row.actor_role,
-      action: row.action,
-      resourceType: row.resource_type,
-      resourceId: row.resource_id,
-      payload: row.payload,
-      createdAtIso: toIso(row.created_at),
-    });
-    if (row.prev_hash !== prev || row.entry_hash !== nextHash) {
-      await client.query(
-        'UPDATE compliance_svc.audit_chain SET prev_hash = $2, entry_hash = $3 WHERE seq = $1',
-        [row.seq, prev, nextHash],
-      );
-    }
-    prev = nextHash;
-  }
 }
 
 export async function initDatabase() {
@@ -1355,7 +1122,7 @@ export async function initDatabase() {
     } else {
       await bootClient.query('BEGIN');
       try {
-        await reconcileCanonicalHashesIfNeeded(bootClient);
+        await ensureSchemaConstraints(bootClient);
         await bootClient.query('COMMIT');
       } catch (recErr) {
         await bootClient.query('ROLLBACK');
@@ -1537,6 +1304,7 @@ export const authRepo = {
         department: String(department || 'Geral').trim(),
         job_title: String(jobTitle || 'Colaborador').trim(),
         active: Boolean(active),
+        token_version: 1,
         created_at: nowIso,
       };
       mem.users.push(user);
@@ -1640,8 +1408,17 @@ export const authRepo = {
       if (name !== undefined) target.name = String(name).trim() || target.name;
       if (department !== undefined) target.department = String(department).trim() || 'Geral';
       if (jobTitle !== undefined) target.job_title = String(jobTitle).trim() || 'Colaborador';
-      if (active !== undefined) target.active = Boolean(active);
-      if (password) target.password_hash = hashPassword(password);
+      if (active !== undefined) {
+        const nextActive = Boolean(active);
+        if (target.active && !nextActive) {
+          target.token_version = Number(target.token_version || 1) + 1;
+        }
+        target.active = nextActive;
+      }
+      if (password) {
+        target.password_hash = hashPassword(password);
+        target.token_version = Number(target.token_version || 1) + 1;
+      }
       const { password_hash: _ph, ...safe } = target;
       return safe;
     }
@@ -1670,19 +1447,25 @@ export const authRepo = {
       params.push(String(jobTitle).trim() || 'Colaborador');
       sets.push(`job_title = $${params.length}`);
     }
+    let bumpTokenVersion = false;
     if (active !== undefined) {
       params.push(Boolean(active));
       sets.push(`active = $${params.length}`);
+      if (existing.active && !active) bumpTokenVersion = true;
     }
     if (password) {
       params.push(hashPassword(password));
       sets.push(`password_hash = $${params.length}`);
+      bumpTokenVersion = true;
+    }
+    if (bumpTokenVersion) {
+      sets.push('token_version = COALESCE(token_version, 1) + 1');
     }
     if (sets.length === 0) return existing;
     params.push(userId);
     const { rows } = await pool.query(
       `UPDATE auth_svc.users SET ${sets.join(', ')} WHERE id = $${params.length}
-       RETURNING id, tenant_id, name, email, role, department, job_title, active, created_at`,
+       RETURNING id, tenant_id, name, email, role, department, job_title, active, token_version, created_at`,
       params,
     );
     return normalizeUserRow(rows[0]);
@@ -2891,29 +2674,15 @@ export const complianceRepo = {
         (t) => t.id === termId && matchTenant(t.tenant_id, tenantId),
       );
       if (idx === -1) return null;
-      const [removed] = mem.terms.splice(idx, 1);
-      mem.auditChain = mem.auditChain.filter(
-        (e) => !(matchTenant(e.tenant_id, tenantId) && String(e.resource_id) === String(termId)),
-      );
-      let expectedPrev = GENESIS_HASH;
-      const tenantChain = mem.auditChain
-        .filter((e) => matchTenant(e.tenant_id, tenantId))
-        .sort((a, b) => a.seq - b.seq);
-      for (const row of tenantChain) {
-        row.prev_hash = expectedPrev;
-        row.entry_hash = computeAuditChainHash({
-          prevHash: expectedPrev,
-          tenantId: row.tenant_id,
-          actorEmail: row.actor_email,
-          actorRole: row.actor_role,
-          action: row.action,
-          resourceType: row.resource_type,
-          resourceId: row.resource_id,
-          payload: row.payload || {},
-          createdAtIso: toIso(row.created_at),
-        });
-        expectedPrev = row.entry_hash;
+      if (mem.terms[idx].status === 'signed') {
+        const err = new Error('Termos já assinados possuem valor legal CLT e não podem ser excluídos.');
+        err.statusCode = 409;
+        err.code = 'SIGNED_TERM_IMMUTABLE';
+        throw err;
       }
+      const [removed] = mem.terms.splice(idx, 1);
+      // Nunca apaga nem reescreve a trilha de auditoria: o evento TERM_DELETED
+      // é acrescentado no final da cadeia mantendo todos os elos anteriores intactos.
       return removed;
     }
 
@@ -2921,49 +2690,29 @@ export const complianceRepo = {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query('SELECT pg_advisory_xact_lock(202603, hashtext($1))', [clean]);
+      const found = await client.query(
+        'SELECT * FROM compliance_svc.responsibility_terms WHERE id = $1 AND (tenant_id = $2 OR tenant_id = $3) FOR UPDATE',
+        [termId, tenantId, clean],
+      );
+      if (!found.rows[0]) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      if (found.rows[0].status === 'signed') {
+        await client.query('ROLLBACK');
+        const err = new Error('Termos já assinados possuem valor legal CLT e não podem ser excluídos.');
+        err.statusCode = 409;
+        err.code = 'SIGNED_TERM_IMMUTABLE';
+        throw err;
+      }
       const { rows } = await client.query(
         'DELETE FROM compliance_svc.responsibility_terms WHERE id = $1 AND (tenant_id = $2 OR tenant_id = $3) RETURNING *',
         [termId, tenantId, clean],
       );
-      if (!rows[0]) {
-        await client.query('ROLLBACK');
-        return null;
-      }
-      await client.query(
-        'DELETE FROM compliance_svc.audit_chain WHERE resource_id = $1 AND (tenant_id = $2 OR tenant_id = $3)',
-        [String(termId), tenantId, clean],
-      );
-      const chainRes = await client.query(
-        'SELECT * FROM compliance_svc.audit_chain WHERE (tenant_id = $1 OR tenant_id = $2) ORDER BY seq ASC',
-        [tenantId, clean],
-      );
-      let expectedPrev = GENESIS_HASH;
-      for (const row of chainRes.rows) {
-        const createdIso = toIso(row.created_at);
-        const recomputed = computeAuditChainHash({
-          prevHash: expectedPrev,
-          tenantId: row.tenant_id,
-          actorEmail: row.actor_email,
-          actorRole: row.actor_role,
-          action: row.action,
-          resourceType: row.resource_type,
-          resourceId: row.resource_id,
-          payload: row.payload || {},
-          createdAtIso: createdIso,
-        });
-        if (row.prev_hash !== expectedPrev || row.entry_hash !== recomputed) {
-          await client.query(
-            'UPDATE compliance_svc.audit_chain SET prev_hash = $2, entry_hash = $3 WHERE seq = $1',
-            [row.seq, expectedPrev, recomputed],
-          );
-        }
-        expectedPrev = recomputed;
-      }
       await client.query('COMMIT');
       return normalizeTermRow(rows[0]);
     } catch (e) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw e;
     } finally {
       client.release();
@@ -3419,6 +3168,10 @@ export const storageRepo = {
       const status = hasStatus
         ? String(payload.status || 'pending').trim() || 'pending'
         : (existing?.status || 'pending');
+      // As mesmas do CHECK da tabela: sem isto o modo em memória aceita o que o PostgreSQL recusa
+      if (!['pending', 'connected', 'error', 'disconnected'].includes(status)) {
+        throw new Error(`Situação de conexão desconhecida: ${status}`);
+      }
 
       return {
         provider_type: providerType,
@@ -5802,10 +5555,11 @@ export const storageRepo = {
         const oldForm = e.oldFormula !== undefined ? e.oldFormula : e.old_formula;
         const newForm = e.newFormula !== undefined ? e.newFormula : e.new_formula;
         const actorName = e.actorName !== undefined ? e.actorName : e.actor_name;
+        // NOW() é igual para o lote inteiro e embaralharia a ordem das alterações no histórico
         const { rows } = await client.query(
           `INSERT INTO storage_svc.sheet_cell_history
-           (tenant_id, node_id, rev, tab_name, cell_ref, old_value, new_value, old_formula, new_formula, actor_email, actor_name)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+           (tenant_id, node_id, rev, tab_name, cell_ref, old_value, new_value, old_formula, new_formula, actor_email, actor_name, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp())
            RETURNING *`,
           [
             clean,
@@ -6262,8 +6016,13 @@ const normalizeSyncDeviceRow = (r) =>
         role_ceiling: r.role_ceiling || 'collaborator',
         last_seen_at: toIso(r.last_seen_at),
         last_ip: r.last_ip || null,
+        status: r.status || null,
+        status_at: toIso(r.status_at),
         revoked_at: toIso(r.revoked_at),
         revoked_by_email: r.revoked_by_email || null,
+        wipe_requested_at: toIso(r.wipe_requested_at),
+        wipe_requested_by_email: r.wipe_requested_by_email || null,
+        wiped_at: toIso(r.wiped_at),
         created_at: toIso(r.created_at),
       }
     : null;
@@ -6357,25 +6116,131 @@ export const syncDevicesRepo = {
     return normalizeSyncDeviceRow(rows[0]);
   },
 
-  async revoke(tenantId, deviceId, { revokedByEmail = null } = {}) {
+  /** Situação que o próprio computador conta (estado e quantidades, nunca nomes de arquivos). */
+  async reportStatus(tenantId, deviceId, status, { ip = null } = {}) {
+    const clean = requireCleanTenantId(tenantId);
+    if (!isUuid(deviceId)) return null;
+    if (!USE_PG) {
+      const idx = mem.syncDevices.findIndex((d) => d.id === deviceId && matchTenant(d.tenant_id, clean) && !d.revoked_at);
+      if (idx === -1) return null;
+      const now = new Date().toISOString();
+      mem.syncDevices[idx] = { ...mem.syncDevices[idx], status, status_at: now, last_seen_at: now, last_ip: ip };
+      return normalizeSyncDeviceRow({ ...mem.syncDevices[idx] });
+    }
+    const { rows } = await pool.query(
+      `UPDATE auth_svc.sync_devices SET status = $3::jsonb, status_at = NOW(), last_seen_at = NOW(), last_ip = $4
+       WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL RETURNING *`,
+      [deviceId, clean, JSON.stringify(status), ip],
+    );
+    return normalizeSyncDeviceRow(rows[0]);
+  },
+
+  /** `wipe`: além de encerrar o acesso, o computador deve apagar a cópia local. */
+  async revoke(tenantId, deviceId, { revokedByEmail = null, wipe = false } = {}) {
     const clean = requireCleanTenantId(tenantId);
     if (!isUuid(deviceId)) return null;
     if (!USE_PG) {
       const idx = mem.syncDevices.findIndex((d) => d.id === deviceId && matchTenant(d.tenant_id, clean));
       if (idx === -1) return null;
+      const cur = mem.syncDevices[idx];
+      const now = new Date().toISOString();
       mem.syncDevices[idx] = {
-        ...mem.syncDevices[idx],
-        revoked_at: mem.syncDevices[idx].revoked_at || new Date().toISOString(),
-        revoked_by_email: mem.syncDevices[idx].revoked_by_email || revokedByEmail,
+        ...cur,
+        revoked_at: cur.revoked_at || now,
+        revoked_by_email: cur.revoked_by_email || revokedByEmail,
+        wipe_requested_at: cur.wipe_requested_at || (wipe ? now : null),
+        wipe_requested_by_email: cur.wipe_requested_by_email || (wipe ? revokedByEmail : null),
       };
       return normalizeSyncDeviceRow({ ...mem.syncDevices[idx] });
     }
     const { rows } = await pool.query(
       `UPDATE auth_svc.sync_devices
-       SET revoked_at = COALESCE(revoked_at, NOW()), revoked_by_email = COALESCE(revoked_by_email, $3)
+       SET revoked_at = COALESCE(revoked_at, NOW()), revoked_by_email = COALESCE(revoked_by_email, $3),
+           wipe_requested_at = COALESCE(wipe_requested_at, CASE WHEN $4 THEN NOW() END),
+           wipe_requested_by_email = COALESCE(wipe_requested_by_email, CASE WHEN $4 THEN $3 END)
        WHERE id = $1 AND tenant_id = $2 RETURNING *`,
-      [deviceId, clean, revokedByEmail],
+      [deviceId, clean, revokedByEmail, Boolean(wipe)],
     );
     return normalizeSyncDeviceRow(rows[0]);
+  },
+
+  /** O computador confirmou que apagou a cópia local. Null: não havia pedido em aberto. */
+  async confirmWipe(deviceId) {
+    if (!isUuid(deviceId)) return null;
+    if (!USE_PG) {
+      const idx = mem.syncDevices.findIndex((d) => d.id === deviceId && d.wipe_requested_at && !d.wiped_at);
+      if (idx === -1) return null;
+      mem.syncDevices[idx] = { ...mem.syncDevices[idx], wiped_at: new Date().toISOString() };
+      return normalizeSyncDeviceRow({ ...mem.syncDevices[idx] });
+    }
+    const { rows } = await pool.query(
+      `UPDATE auth_svc.sync_devices SET wiped_at = NOW()
+       WHERE id = $1 AND wipe_requested_at IS NOT NULL AND wiped_at IS NULL RETURNING *`,
+      [deviceId],
+    );
+    return normalizeSyncDeviceRow(rows[0]);
+  },
+};
+
+// Conexão com um clique: código de uso único que o portal entrega ao Nexus
+// Agent pelo link nexusvault://. Só o hash fica guardado.
+const normalizeSyncPairingRow = (r) =>
+  r
+    ? {
+        tenant_id: r.tenant_id,
+        user_id: r.user_id,
+        user_email: r.user_email,
+        role_ceiling: r.role_ceiling || 'collaborator',
+        expires_at: toIso(r.expires_at),
+      }
+    : null;
+
+export const syncPairingsRepo = {
+  async create({ codeHash, tenantId, userId, userEmail, roleCeiling, ttlSeconds }) {
+    const row = {
+      code_hash: String(codeHash),
+      tenant_id: requireCleanTenantId(tenantId),
+      user_id: String(userId),
+      user_email: String(userEmail || '').toLowerCase(),
+      role_ceiling: String(roleCeiling || 'collaborator').slice(0, 32),
+      expires_at: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+    };
+    if (!USE_PG) {
+      // Um código novo invalida os anteriores da mesma pessoa
+      mem.syncPairings = mem.syncPairings.filter(
+        (p) => Date.parse(p.expires_at) > Date.now() && !(p.tenant_id === row.tenant_id && p.user_email === row.user_email),
+      );
+      mem.syncPairings.push(row);
+      return normalizeSyncPairingRow({ ...row });
+    }
+    await pool.query('DELETE FROM auth_svc.sync_pairings WHERE expires_at < NOW() OR (tenant_id = $1 AND user_email = $2)', [
+      row.tenant_id,
+      row.user_email,
+    ]);
+    const { rows } = await pool.query(
+      `INSERT INTO auth_svc.sync_pairings (code_hash, tenant_id, user_id, user_email, role_ceiling, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [row.code_hash, row.tenant_id, row.user_id, row.user_email, row.role_ceiling, row.expires_at],
+    );
+    return normalizeSyncPairingRow(rows[0]);
+  },
+
+  async peek(codeHash) {
+    if (!USE_PG) {
+      const found = mem.syncPairings.find((p) => p.code_hash === codeHash && Date.parse(p.expires_at) > Date.now());
+      return found ? normalizeSyncPairingRow({ ...found }) : null;
+    }
+    const { rows } = await pool.query('SELECT * FROM auth_svc.sync_pairings WHERE code_hash = $1 AND expires_at > NOW() LIMIT 1', [codeHash]);
+    return normalizeSyncPairingRow(rows[0]);
+  },
+
+  /** Entrega o código uma única vez, mesmo com dois pedidos ao mesmo tempo. */
+  async consume(codeHash) {
+    if (!USE_PG) {
+      const idx = mem.syncPairings.findIndex((p) => p.code_hash === codeHash && Date.parse(p.expires_at) > Date.now());
+      return idx === -1 ? null : normalizeSyncPairingRow(mem.syncPairings.splice(idx, 1)[0]);
+    }
+    const { rows } = await pool.query('DELETE FROM auth_svc.sync_pairings WHERE code_hash = $1 AND expires_at > NOW() RETURNING *', [codeHash]);
+    return normalizeSyncPairingRow(rows[0]);
   },
 };

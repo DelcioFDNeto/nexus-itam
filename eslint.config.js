@@ -32,8 +32,8 @@ export default defineConfig([
     },
   },
   {
-    // Microsservicos Fastify, scripts de backend e testes de regras (Node.js).
-    files: ['services/**/*.js', 'scripts/**/*.{js,mjs}', 'tests/**/*.js', 'vitest.rules.config.js'],
+    // Microsservicos Fastify, scripts de backend, testes do agente e de regras (Node.js).
+    files: ['services/**/*.js', 'scripts/**/*.{js,mjs}', 'src/agent/**/*.mjs', 'tests/**/*.js', 'vitest.rules.config.js'],
     extends: [js.configs.recommended],
     languageOptions: {
       ecmaVersion: 'latest',

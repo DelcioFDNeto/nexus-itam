@@ -1,7 +1,11 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import PortalIcon from './PortalIcon.vue';
-import { GATEWAY_BASE_URL, getStoredSession, portalApi } from '../services/nexusApi';
+import VaultComputers from './VaultComputers.vue';
+import VaultTrash from './VaultTrash.vue';
+import VaultVersions from './VaultVersions.vue';
+import { getStoredSession, portalApi } from '../services/nexusApi';
+import { editLink, itemLink, openVaultLink, takeVaultRequest } from '../utils/vaultProtocol';
 import {
   describeDownloadContents,
   formatTransferBytes,
@@ -102,7 +106,7 @@ const previewExcelTabIdx = ref(0);
 const previewExcelSearch = ref('');
 
 // Desktop Auto-Sync via Agente Windows (`nexusvault://`) + Guia do Colaborador
-const AGENT_VERSION_LABEL = '3.5.0';
+const AGENT_VERSION_LABEL = '3.12.0';
 const AGENT_DOWNLOAD_URL = 'https://itam-nexus.web.app/downloads/NexusAgent.zip';
 const desktopSyncSession = ref(null);
 const desktopSyncBusy = ref(false);
@@ -110,6 +114,12 @@ const desktopAgentSlowHint = ref(false);
 const showAgentGuide = ref(false);
 const downloadingAgentPkg = ref(false);
 const selectedAgentAssetId = ref('');
+
+// Nexus Vault no Explorer, histórico de versões e lixeira pessoal
+const showComputers = ref(false);
+const showTrash = ref(false);
+const versionsNode = ref(null);
+
 let desktopPollTimer = null;
 let desktopHintTimer = null;
 
@@ -456,21 +466,6 @@ function stopDesktopSyncPolling() {
   }
 }
 
-function buildVaultProtocolUrl(sessionToken) {
-  const apiBase = String(GATEWAY_BASE_URL || 'https://itam-api-164-152-195-199.sslip.io').replace(/\/$/, '');
-  return `nexusvault://edit?api=${encodeURIComponent(apiBase)}&token=${encodeURIComponent(sessionToken)}`;
-}
-
-function launchVaultProtocol(protocolUrl) {
-  if (typeof document === 'undefined' || !protocolUrl) return;
-  const link = document.createElement('a');
-  link.href = protocolUrl;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  setTimeout(() => link.remove(), 300);
-}
-
 async function pollDesktopSessionOnce() {
   const cur = desktopSyncSession.value;
   if (!cur?.sessionToken) return;
@@ -511,7 +506,7 @@ async function handleEditOnDesktop(node) {
   stopDesktopSyncPolling();
   try {
     const created = await portalApi.createStorageDesktopSession(node.id);
-    const protocolUrl = buildVaultProtocolUrl(created.sessionToken);
+    const protocolUrl = editLink(created.sessionToken);
     desktopSyncSession.value = {
       sessionId: created.sessionId,
       sessionToken: created.sessionToken,
@@ -524,7 +519,7 @@ async function handleEditOnDesktop(node) {
       openedAt: null,
       protocolUrl,
     };
-    launchVaultProtocol(protocolUrl);
+    openVaultLink(protocolUrl);
     desktopHintTimer = setTimeout(() => {
       if (desktopSyncSession.value?.status === 'pending') {
         desktopAgentSlowHint.value = true;
@@ -776,6 +771,49 @@ function openItem(node) {
     return;
   }
   handlePreviewFile(node);
+}
+
+/** Mostra o item na pasta dele: é aonde chegam o "Ver no portal" do Explorer e os links copiados. */
+function openLinkedItem({ itemId, versions }) {
+  const node = accessibleById.value.get(itemId);
+  if (!node) {
+    errorBanner.value = 'Este item não existe mais ou você não tem acesso a ele.';
+    return;
+  }
+  if (isFolder(node)) {
+    navigateTo(node.id);
+    return;
+  }
+  const parentId = node.parentId || node.parent_id;
+  navigateTo(parentId && accessibleById.value.has(parentId) ? parentId : null);
+  selectedNodeId.value = node.id;
+  if (versions) versionsNode.value = node;
+  else openItem(node);
+}
+
+async function copyItemLink(node) {
+  contextMenu.value = null;
+  try {
+    await navigator.clipboard.writeText(itemLink(node.id));
+    notifySuccess(`Link de "${node.name}" copiado. Abre para quem já tem acesso ao item.`);
+  } catch {
+    errorBanner.value = 'O navegador não deixou copiar o link.';
+  }
+}
+
+function openVersions(node) {
+  contextMenu.value = null;
+  versionsNode.value = node;
+}
+
+async function handleVersionRestored({ node, version }) {
+  await loadDriveNodes();
+  notifySuccess(`"${node.name}" voltou à versão ${version}.`);
+}
+
+async function handleTrashRestored(item) {
+  await loadDriveNodes();
+  notifySuccess(`"${item.name}" restaurado.`);
 }
 
 function startCreateFolder() {
@@ -1311,7 +1349,7 @@ onBeforeUnmount(() => {
   downloadAborters.clear();
 });
 
-async function handleDownloadFile(node) {
+async function handleDownloadFile(node, { version } = {}) {
   if (!node?.id) return;
   if (!canDownloadNode(node)) {
     errorBanner.value = 'Seu acesso a este item é só de visualização online (download bloqueado).';
@@ -1325,7 +1363,7 @@ async function handleDownloadFile(node) {
   try {
     const { status } = await runNativeDownload({
       prepare: async () => {
-        const ticket = await portalApi.prepareStorageDownload({ nodeIds: [node.id] });
+        const ticket = await portalApi.prepareStorageDownload({ nodeIds: [node.id], version });
         summary = ticket;
         downloadProgress.value = {
           fileName: ticket.fileName,
@@ -1362,7 +1400,7 @@ async function handleDownloadFile(node) {
       errorBanner.value = status.error || 'O download falhou.';
     }
   } catch (err) {
-    if (!folder && isMissingRouteError(err)) {
+    if (!folder && !version && isMissingRouteError(err)) {
       try {
         const res = await portalApi.downloadStorageFile(node.id);
         if (res?.blob) {
@@ -1577,7 +1615,10 @@ onMounted(async () => {
       });
     }
   }
+  const linked = takeVaultRequest();
+  if (linked.connect) showComputers.value = true;
   await loadDriveNodes();
+  if (linked.itemId && !errorBanner.value && !planUpgradeNotice.value) openLinkedItem(linked);
 });
 
 onBeforeUnmount(() => {
@@ -1693,6 +1734,26 @@ onBeforeUnmount(() => {
           @click="typeFilter = chip.id"
         >
           {{ chip.label }}
+        </button>
+
+        <button
+          type="button"
+          data-testid="portal-open-computers"
+          class="px-2.5 py-1 rounded-full text-[11px] font-bold transition-colors border border-brand/40 bg-brand/10 text-brand-text-light dark:text-brand-text-dark hover:bg-brand/20 inline-flex items-center gap-1"
+          @click="showComputers = true"
+        >
+          <PortalIcon name="hard-drive" :size="12" />
+          <span>Ter no Explorer</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="portal-open-trash"
+          class="px-2.5 py-1 rounded-full text-[11px] font-bold transition-colors border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-slate-600 dark:text-zinc-300 hover:border-brand/40 inline-flex items-center gap-1"
+          @click="showTrash = true"
+        >
+          <PortalIcon name="trash-2" :size="12" />
+          <span>Lixeira</span>
         </button>
 
         <button
@@ -2474,6 +2535,26 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2"
+          @click="copyItemLink(contextMenu.node)"
+        >
+          <PortalIcon name="link" :size="13" />
+          <span>Copiar link</span>
+        </button>
+
+        <button
+          v-if="!isFolder(contextMenu.node)"
+          type="button"
+          data-testid="portal-open-versions"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2"
+          @click="openVersions(contextMenu.node)"
+        >
+          <PortalIcon name="history" :size="13" />
+          <span>Histórico de versões</span>
+        </button>
+
+        <button
           v-if="!isFolder(contextMenu.node) && canEditNode(contextMenu.node) && canDownloadNode(contextMenu.node) && isExtractableArchive(contextMenu.node)"
           type="button"
           class="w-full px-3 py-1.5 text-left hover:bg-amber-500/10 text-amber-700 dark:text-amber-300 font-bold flex items-center gap-2"
@@ -3192,7 +3273,7 @@ onBeforeUnmount(() => {
                 v-if="desktopSyncSession.status !== 'closed'"
                 type="button"
                 class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 font-bold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1"
-                @click="launchVaultProtocol(desktopSyncSession.protocolUrl)"
+                @click="openVaultLink(desktopSyncSession.protocolUrl)"
               >
                 <PortalIcon name="external-link" :size="13" />
                 <span>Abrir novamente</span>
@@ -3229,6 +3310,22 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+
+    <VaultComputers
+      :open="showComputers"
+      :downloading-agent="downloadingAgentPkg"
+      @close="showComputers = false"
+      @get-agent="handleDownloadConfiguredAgent"
+    />
+    <VaultTrash :open="showTrash" @close="showTrash = false" @restored="handleTrashRestored" />
+    <VaultVersions
+      :node="versionsNode"
+      :can-download="canDownloadNode(versionsNode || {})"
+      :can-restore="canEditNode(versionsNode)"
+      @close="versionsNode = null"
+      @download="(version) => handleDownloadFile(versionsNode, { version })"
+      @restored="handleVersionRestored"
+    />
 
     <!-- PASSO A PASSO DO COLABORADOR: EDITAR NO EXCEL & PROGRAMAS NATIVOS -->
     <div
@@ -3267,7 +3364,7 @@ onBeforeUnmount(() => {
 
         <div class="p-5 overflow-y-auto space-y-4 text-xs">
           <div class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-emerald-900 dark:text-emerald-100 leading-relaxed">
-            Com o <strong>Agente Nexus ITAM (v3.4+)</strong> rodando no seu computador, você não precisa ficar baixando e subindo
+            Com o <strong>Agente Nexus ITAM</strong> rodando no seu computador, você não precisa ficar baixando e subindo
             planilhas manualmente: basta clicar em <strong>"Editar no PC"</strong> e usar o <strong>Microsoft Excel real</strong>
             com todas as suas fórmulas, macros, tabelas dinâmicas e formatações. Cada <strong>Ctrl+S</strong> atualiza automaticamente o arquivo na empresa.
           </div>
@@ -3277,7 +3374,7 @@ onBeforeUnmount(() => {
               <span class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-brand text-brand-fg font-black text-[11px]">1</span>
               <h5 class="font-bold text-slate-900 dark:text-white">Confirme o ícone "NX" perto do relógio</h5>
               <p class="text-[11px] text-slate-600 dark:text-zinc-400 leading-relaxed">
-                Veja no canto inferior direito do Windows se o ícone <strong>NX (Nexus ITAM v3.4+)</strong> está ativo.
+                Veja no canto inferior direito do Windows se o ícone <strong>NX (Nexus ITAM)</strong> está ativo.
                 Se o computador ainda não tem o agente (ou se está trabalhando de casa), clique no botão abaixo para obter o
                 <strong>NexusAgent.zip</strong>, extraia a pasta e abra o <strong>NexusAgent.exe</strong> uma única vez.
               </p>
@@ -3319,8 +3416,8 @@ onBeforeUnmount(() => {
             <ul class="space-y-1.5 text-[11px] text-slate-600 dark:text-zinc-400 list-disc pl-4">
               <li><strong>E se a internet oscilar?</strong> O Agente tenta reenviar automaticamente e mantém sua cópia salva no Excel sem perda de dados.</li>
               <li><strong>Posso recuperar uma versão antiga?</strong> Sim! Cada <strong>Ctrl+S</strong> cria uma versão numerada (v2, v3, v4...) com histórico auditado.</li>
-              <li><strong>Privacidade garantida:</strong> O Agente só acessa o arquivo exato que você clicou em "Editar no PC" — nunca lê suas pastas pessoais.</li>
-              <li><strong>Computador da empresa já tem o Agente antigo?</strong> Peça à equipe de TI para clicar em <em>Atualizar Frota (OTA)</em> no painel para atualizar para a v3.4 sem precisar reinstalar.</li>
+              <li><strong>Privacidade:</strong> O Agente só acessa o arquivo que você abriu em "Editar no PC" e, se você conectar este computador, a pasta do Nexus Vault. Suas pastas pessoais ficam de fora.</li>
+              <li><strong>Computador da empresa já tem o Agente antigo?</strong> Peça à equipe de TI para clicar em <em>Atualizar Frota (OTA)</em> no painel para atualizar sem precisar reinstalar.</li>
             </ul>
           </div>
         </div>

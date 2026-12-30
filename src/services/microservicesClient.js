@@ -392,6 +392,12 @@ export const microservicesApi = {
   listAuditChain: () => gatewayRequest('/api/v1/compliance/audit'),
   verifyAuditChain: () => gatewayRequest('/api/v1/compliance/audit/verify-chain'),
 
+  // Computadores com a pasta do Nexus Vault no Explorer (os próprios; `all`, os da empresa)
+  listSyncDevices: ({ all = false } = {}) => gatewayRequest(`/api/v1/auth/sync-devices${all ? '?all=1' : ''}`),
+  createSyncPairing: () => gatewayRequest('/api/v1/auth/sync-devices/pairing', { method: 'POST', body: {} }),
+  disconnectSyncDevice: (deviceId, { wipe = false } = {}) =>
+    gatewayRequest(`/api/v1/auth/sync-devices/${encodeURIComponent(deviceId)}${wipe ? '?wipe=1' : ''}`, { method: 'DELETE' }),
+
   // API 6 (REST) — Nexus Cloud Vault & Conector Híbrido VPS (`service-storage`)
   getStorageConnection: () => gatewayRequest('/api/v1/storage/connection'),
   saveStorageConnection: (payload) =>

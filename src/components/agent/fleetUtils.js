@@ -270,6 +270,7 @@ export const filterFleetItems = (items = [], filters = {}) => {
     const alerts = a.agent?.alerts || [];
 
     if (statusFilter === 'online-agora' && !a.onlineNow) return false;
+    if (statusFilter === 'vault-autorizado' && !a.vaultAuthorized) return false;
     if (statusFilter === 'comunicando-24h' && !isCommunicating24h(a)) return false;
     if (statusFilter === 'desatualizados' && !a.outdated) return false;
     if (statusFilter === 'alertas' && !alerts.length && a.liveDevice?.supportRequest?.status !== 'open') {

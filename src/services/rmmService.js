@@ -35,6 +35,7 @@ import {
 import { db } from './firebase';
 import { getGatewayBaseUrl } from './microservicesClient';
 import { AGENT_VERSION, compareAgentVersion, hostnameAssetTag } from '../utils/agentInventory';
+import { buildOptimizeDevicePayload } from '../utils/deviceOptimization';
 
 export const ONLINE_THRESHOLD_MS = 65 * 1000;
 
@@ -57,6 +58,7 @@ export const REMOTE_COMMANDS = {
   UPDATE_AGENT: 'update_agent',
   WAKE_LAN: 'wake_lan',
   WAKE_DISPLAY: 'wake_display',
+  OPTIMIZE_DEVICE: 'optimize_device',
 };
 
 export const ALL_REMOTE_COMMANDS = Object.values(REMOTE_COMMANDS);
@@ -71,6 +73,7 @@ export const HIGH_RISK_COMMANDS = [
   REMOTE_COMMANDS.UPDATE_AGENT,
   REMOTE_COMMANDS.INSTALL_WINGET,
   REMOTE_COMMANDS.UNINSTALL_SOFTWARE,
+  REMOTE_COMMANDS.OPTIMIZE_DEVICE,
 ];
 
 export const isHighRiskCommand = (type) => HIGH_RISK_COMMANDS.includes(type);
@@ -858,6 +861,7 @@ export const AUDIT_ACTION_LABELS = {
   command: 'Enviou comando',
   update_agent: 'Atualizou o agente remotamente',
   revoke: 'Revogou o agente',
+  vault_auth: 'Alterou autorização do Nexus Vault',
 };
 
 /** Ultimos registros de acesso/comando (owner e admin). */
@@ -878,6 +882,57 @@ export const listAgentAudit = async (tenantId, max = 50) => {
 export const wakeAgentDevice = async ({ tenantId, deviceKey }) => {
   if (!tenantId || !deviceKey) return;
   await updateDoc(doc(db, 'agentDevices', buildAgentDocId(tenantId, deviceKey)), { consoleWakeAt: serverTimestamp() });
+};
+
+/**
+ * Retorna true somente se o notebook foi explicitamente autorizado no console
+ * pelo administrador para acessar o Nexus Vault (padrao: negado).
+ */
+export const isDeviceVaultAuthorized = (device) => Boolean(device?.vaultAccess?.enabled === true);
+
+/**
+ * Autoriza ou revoga o acesso ao Nexus Vault (pasta no Explorer e Edicao no PC)
+ * para um notebook especifico, gravando trilha auditavel no mesmo batch e
+ * acordando a maquina para aplicar imediatamente.
+ */
+export const setDeviceVaultAccess = async ({
+  tenantId,
+  deviceKey,
+  hostname = '',
+  enabled,
+  user,
+}) => {
+  if (!tenantId || !deviceKey) {
+    throw new Error('Parâmetros insuficientes para alterar autorização do Nexus Vault.');
+  }
+  const allow = Boolean(enabled);
+  const op = operatorOf(user);
+  const auditId = newId('vault');
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'agentDevices', buildAgentDocId(tenantId, deviceKey)), {
+    vaultAccess: {
+      enabled: allow,
+      updatedAt: serverTimestamp(),
+      updatedBy: op.name,
+      updatedByUid: op.uid,
+    },
+    consoleWakeAt: serverTimestamp(),
+  });
+  batch.set(
+    doc(db, 'agentAudit', auditId),
+    auditData({
+      tenantId,
+      deviceKey,
+      hostname,
+      action: 'vault_auth',
+      detail: allow
+        ? `Nexus Vault AUTORIZADO para ${hostname || deviceKey}`
+        : `Nexus Vault REVOGADO para ${hostname || deviceKey}`,
+      user,
+    }),
+  );
+  await batch.commit();
+  return { enabled: allow, auditId };
 };
 
 const MAC_REGEX = /^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/;
@@ -1405,6 +1460,33 @@ export const dispatchRemoteCommand = async ({
   await batch.commit();
   await wakeAgentDevice({ tenantId, deviceKey }).catch(() => {});
   return payload;
+};
+
+/**
+ * Dispara a suite remota de Otimizacao, Higiene e Auditoria Blue Team (25 modulos)
+ * no agente Windows v3.12+ (exige perfil owner/admin e auditoria no mesmo batch).
+ */
+export const dispatchDeviceOptimization = async ({
+  tenantId,
+  deviceKey,
+  hostname = '',
+  options = {},
+  user,
+}) => {
+  if (!tenantId || !deviceKey) {
+    throw new Error('Parâmetros insuficientes para otimizar o dispositivo.');
+  }
+  const built = buildOptimizeDevicePayload(options);
+  return dispatchRemoteCommand({
+    tenantId,
+    deviceKey,
+    hostname,
+    type: REMOTE_COMMANDS.OPTIMIZE_DEVICE,
+    command: built.payloadJson,
+    title: `Otimização & Blue Team (${built.selectedCount} módulo${built.selectedCount === 1 ? '' : 's'})`,
+    auditDetail: built.auditSummary,
+    user,
+  });
 };
 
 /**

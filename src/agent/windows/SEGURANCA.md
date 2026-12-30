@@ -1,4 +1,4 @@
-# NexusAgent — segurança, confiança e controle local (3.9)
+# NexusAgent — segurança, confiança e controle local (3.12)
 
 ## Por que o Windows bloqueava o agente
 
@@ -20,7 +20,12 @@ O build já assina quando um certificado está configurado (`npm run build:agent
 release). O `signtool.exe` vem do Windows SDK (ou defina `NEXUS_SIGNTOOL`).
 Certificado autoassinado **não** resolve o Smart App Control.
 
-Depois de assinar: envie o `NexusAgent.exe` para análise em
+O build assina os **dois** executáveis: `NexusAgent.exe` e `NexusVaultSync.exe` (a
+pasta do Nexus Vault no Explorer). Não assine os arquivos depois, por fora do
+build: assinar muda o arquivo, e o agente só aceita o `NexusVaultSync.exe` cuja
+impressão digital ele guardou ao ser compilado.
+
+Depois de assinar: envie os dois executáveis para análise em
 <https://www.microsoft.com/wdsi/filesubmission> (Software developer) para acelerar
 a reputação no Defender/SmartScreen.
 
@@ -37,6 +42,10 @@ coletor). O painel usa esse manifesto na atualização remota.
 | Qualquer pessoa assistindo telas ou injetando teclado pelo relay | Relay exige JWT do operador; o agente só entra com token emitido para **esta máquina e esta sessão**. |
 | Usuário comum planta `NexusAgent.ps1`/`config.json` para o serviço rodar como SYSTEM | O instalador redefine dono/permissões da pasta; o serviço ignora coletor e endereços de arquivos que não sejam de SYSTEM/Administradores. |
 | `-EncodedCommand` + `-ExecutionPolicy Bypass` (padrão de malware) | Comandos rodam de um `.ps1` numa pasta só de SYSTEM/Administradores, com `RemoteSigned`, respeitando a política de execução definida por GPO. O antivírus inspeciona o arquivo e o AMSI. |
+| Trocar o `NexusVaultSync.exe` por outro programa | O agente leva dentro dele o SHA-256 do componente da mesma compilação e confere o arquivo antes de cada início: outro arquivo não roda. O que falta é baixado do pacote oficial da empresa e passa pela mesma conferência. |
+| Link falso para conectar a pasta (`nexusvault://connect`) | Só vale para os servidores da empresa. O agente mostra a conta e a pasta e espera a confirmação; conta de outra empresa é recusada. O código vale uma vez, por 2 minutos. |
+| Notebook com agente sem autorização tentando usar o Nexus Vault | Acesso ao Nexus Vault (pasta no Explorer e edição sincronizada no PC) nasce **bloqueado por padrão**. Somente notebooks explicitamente autorizados por owner/admin no console (`vaultAccess.enabled = true`, auditado em `/agentAudit`) podem conectar ou abrir arquivos do cofre; o agente confere a autorização em cada sinal de vida e o estado local só é gravado pelo serviço (`SYSTEM`). |
+| Roubo do acesso guardado no computador | Fica cifrado (DPAPI) para aquele usuário do Windows naquele computador, só serve para a sincronização e não abre o console. A própria pessoa ou a TI encerra pelo portal ou pelo console, com a opção de apagar a cópia local. |
 
 ## Controle local da TI (vale acima da nuvem)
 
@@ -47,10 +56,11 @@ travado. Chave `HKLM\SOFTWARE\Policies\NexusITAM` (GPO/Intune), valores DWORD
 | Valor | Efeito |
 |---|---|
 | `DisableRemoteCommands` | Recusa todos os comandos remotos. |
-| `DisableRemoteShell` | Recusa PowerShell e winget (instalar/desinstalar). |
+| `DisableRemoteShell` | Recusa PowerShell, winget (instalar/desinstalar) e otimização remota (`optimize_device`). |
 | `DisableRemoteAccess` | Recusa qualquer sessão NexusDesk. |
 | `RequireConsent` | Sessão "sem supervisão" vira "com consentimento" (o colaborador precisa aceitar). |
-| `DisableAgentUpdate` | Recusa atualização remota. |
+| `DisableAgentUpdate` | Recusa atualização remota, inclusive baixar o componente da pasta do Nexus Vault. |
+| `DisableVaultSync` | Sem a pasta do Nexus Vault no Explorer: para a sincronização e recusa novas conexões. O que já foi baixado continua abrindo; o que está só na nuvem, não. |
 | `DisableKeepAwake` | Impede o agente de manter o computador acordado na tomada (AC) pela política da empresa. |
 | `DisableAccessControl` | Desativa bloqueios de sites/downloads/executáveis/processos na máquina (exceção local para diretoria/TI). |
 | `TrustedHosts` (REG_MULTI_SZ) | Hosts extras da empresa (ex.: domínio próprio do gateway). |
@@ -78,12 +88,17 @@ Logs do Windows > Aplicativo, origem **Nexus ITAM Agent**:
 | 1100 / 1101 | Comando executado / recusado (tipo, quem pediu, SHA-256; script do PowerShell não é copiado para o log) |
 | 1200 / 1201 / 1202 | Sessão remota iniciada / encerrada / não iniciada |
 | 1300 / 1301 | Atualização aplicada / recusada ou revertida |
-| 1400 | Abertura `nexusvault://` recusada |
+| 1400 | Link `nexusvault://` recusado (abrir documento ou conectar a pasta) |
+| 1401 / 1402 | Pasta do Nexus Vault conectada / desconectada |
+| 1403 | Pasta do Nexus Vault apagada do computador por ordem da empresa |
 | 1500 / 1501 | Política de controle de acesso (sites/downloads/apps) aplicada / removida |
 | 1502 | Processo proibido encerrado automaticamente pela política da empresa |
 
 ## Política da empresa (console)
 
 Em **Agente ITAM > Políticas**, o admin escolhe quais tipos de comando as máquinas
-aceitam. PowerShell, atualização e winget são "risco alto": além de liberados na
-política, só owner/admin conseguem enviar (regra do Firestore).
+aceitam. PowerShell, atualização, winget e otimização/Blue Team (`optimize_device`)
+são "risco alto": além de liberados na política, só owner/admin conseguem enviar
+(regra do Firestore). Na otimização remota, os parâmetros vão em um arquivo JSON
+temporário na pasta privada do serviço (sem interpolação em script), evitando
+injeção de comandos.

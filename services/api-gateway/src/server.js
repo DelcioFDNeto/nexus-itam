@@ -181,12 +181,11 @@ import {
   assetsRepo,
   authRepo,
   checkDbHealth,
-  complianceRepo,
   initDatabase,
   isAssetAssignedToUser,
   matchTenant,
-  syncDevicesRepo,
 } from '../../shared/db.js';
+import { publishDomainEvent } from '../../shared/eventBus.js';
 import {
   fetchFirestoreProfile,
   fetchGoogleSecureTokenKeys,
@@ -205,41 +204,25 @@ import {
 } from '../../shared/security.js';
 import { buildZipArchive } from '../../service-storage/src/services/zipBuilder.js';
 import { buildOpenApiSpec, renderDocsHtml } from './openapiSpec.js';
+import { registerSyncDevices } from './syncDevices.js';
 
 const GATEWAY_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CURRENT_AGENT_VERSION = '3.11.0';
+const CURRENT_AGENT_VERSION = '3.12.0';
 const COMPUTER_ASSET_TYPES_RE = /note|laptop|comp|desk|serv|workstation|all-in-one|pc/i;
 
-function loadBundledAgentBinary() {
+// Gerados por "npm run build:agent"
+function loadAgentAsset(fileName, minBytes) {
   const candidates = [
-    path.resolve(GATEWAY_DIR, '../../shared/assets/NexusAgent.exe'),
-    path.resolve(GATEWAY_DIR, '../../../public/downloads/NexusAgent.exe'),
-    '/app/shared/assets/NexusAgent.exe',
-    '/app/downloads/NexusAgent.exe',
+    path.resolve(GATEWAY_DIR, '../../shared/assets', fileName),
+    path.resolve(GATEWAY_DIR, '../../../public/downloads', fileName),
+    `/app/shared/assets/${fileName}`,
+    `/app/downloads/${fileName}`,
   ];
   for (const filePath of candidates) {
     try {
       if (fs.existsSync(filePath)) {
         const buf = fs.readFileSync(filePath);
-        if (buf.length > 30_000) return buf;
-      }
-    } catch {
-      /* try next candidate */
-    }
-  }
-  return null;
-}
-
-function loadBundledCollectorScript() {
-  const candidates = [
-    path.resolve(GATEWAY_DIR, '../../shared/assets/NexusAgent.ps1'),
-    '/app/shared/assets/NexusAgent.ps1',
-  ];
-  for (const filePath of candidates) {
-    try {
-      if (fs.existsSync(filePath)) {
-        const buf = fs.readFileSync(filePath);
-        if (buf.length > 500) return buf;
+        if (buf.length > minBytes) return buf;
       }
     } catch {
       /* try next candidate */
@@ -393,17 +376,50 @@ export async function buildApiGateway(opts = {}) {
     reply.header('x-powered-by', 'Nexus-ZeroTrust-Gateway/3.0');
   });
 
-  // Token de computador (cliente de sync): só abre o cofre e o WebSocket de
-  // avisos. E deixa de valer na hora em que o computador é desconectado.
-  const syncDeviceStateCache = new Map(); // deviceId -> { revoked, expiresAt }
-  async function isSyncDeviceRevoked(tenantId, deviceId) {
-    if (!deviceId) return true;
-    const hit = syncDeviceStateCache.get(deviceId);
-    if (hit && hit.expiresAt > Date.now()) return hit.revoked;
-    const device = await syncDevicesRepo.getById(tenantId, deviceId).catch(() => null);
-    const revoked = !device || Boolean(device.revoked_at);
-    syncDeviceStateCache.set(deviceId, { revoked, expiresAt: Date.now() + 30_000 });
-    return revoked;
+  const syncDevices = registerSyncDevices(app);
+
+  // ---------------------------------------------------------------------------
+  // Bloqueio imediato de sessões humanas (suspensão, exclusão ou troca de senha)
+  // ---------------------------------------------------------------------------
+  // Mesmo com JWT de 8h ou 30d ("lembrar de mim"), suspender/excluir/trocar senha
+  // derruba o acesso no Gateway imediatamente (cache curto de 10 s invalidado na hora).
+  const SESSION_STATE_CACHE_MS = 10_000;
+  const userSessionCache = new Map(); // userId -> { exists, active, tenantActive, tokenVersion, expiresAt }
+
+  function invalidateUserSessionCache(userId, email = '') {
+    if (userId) userSessionCache.delete(String(userId));
+    const cleanEmail = String(email || '').toLowerCase().trim();
+    if (cleanEmail) userSessionCache.delete(`email:${cleanEmail}`);
+  }
+
+  async function resolveLiveUserState(claims) {
+    const key = claims.sub ? String(claims.sub) : `email:${String(claims.email || '').toLowerCase().trim()}`;
+    if (!key || key === 'email:') return null;
+    const now = Date.now();
+    const cached = userSessionCache.get(key);
+    if (cached && cached.expiresAt > now) return cached;
+
+    let user = claims.sub ? await authRepo.findUserById(claims.sub) : null;
+    if (!user && claims.email) {
+      user = await authRepo.findUserByEmail(claims.email);
+    }
+    const state = user
+      ? {
+          exists: true,
+          active: Boolean(user.active),
+          tenantActive: !user.tenant_status || user.tenant_status === 'active',
+          tokenVersion: Number(user.token_version ?? 1),
+          expiresAt: now + SESSION_STATE_CACHE_MS,
+        }
+      : {
+          exists: false,
+          active: false,
+          tenantActive: false,
+          tokenVersion: 0,
+          expiresAt: now + SESSION_STATE_CACHE_MS,
+        };
+    userSessionCache.set(key, state);
+    return state;
   }
 
   app.addHook('onRequest', async (request, reply) => {
@@ -415,20 +431,30 @@ export async function buildApiGateway(opts = {}) {
     } catch {
       return undefined; // a rota decide (401)
     }
-    if (claims.scope !== 'cloud-sync') return undefined;
-    const urlPath = String(request.raw.url || '').split('?')[0];
-    const allowed = urlPath === '/api/v1/storage' || urlPath.startsWith('/api/v1/storage/') || urlPath === '/ws/nexusdesk';
-    if (!allowed) {
-      return reply.code(403).send({
-        error: 'SCOPE_NOT_ALLOWED',
-        message: 'O token do computador só dá acesso aos arquivos do cofre.',
+    if (claims.scope === 'cloud-sync') return undefined; // tratado por registerSyncDevices
+    if (String(claims.role || '').toLowerCase() === 'superadmin') return undefined;
+
+    let state;
+    try {
+      state = await resolveLiveUserState(claims);
+    } catch (err) {
+      request.log.error({ err }, 'Falha ao conferir situação da conta no Gateway');
+      return reply.code(503).send({
+        error: 'SESSION_CHECK_UNAVAILABLE',
+        message: 'Não foi possível verificar o estado da sessão agora. Tente novamente.',
         requestId: request.correlationId,
       });
     }
-    if (await isSyncDeviceRevoked(claims.tenantId, claims.deviceId)) {
+
+    const hasVersionClaim = claims.tv !== undefined && claims.tv !== null;
+    const revoked =
+      (hasVersionClaim && (!state?.exists || !state.active || !state.tenantActive || state.tokenVersion !== Number(claims.tv))) ||
+      (!hasVersionClaim && state?.exists && (!state.active || !state.tenantActive));
+
+    if (revoked) {
       return reply.code(401).send({
-        error: 'DEVICE_REVOKED',
-        message: 'Este computador foi desconectado da sincronização. Entre de novo para continuar.',
+        error: 'SESSION_REVOKED',
+        message: 'Sua sessão foi encerrada porque a conta foi suspensa, removida ou teve a senha alterada.',
         requestId: request.correlationId,
       });
     }
@@ -565,6 +591,7 @@ export async function buildApiGateway(opts = {}) {
           role: user.role,
           tenantId: user.tenant_id,
           department: user.department,
+          tv: Number(user.token_version || 1),
           rememberMe,
         },
         ttlSeconds,
@@ -690,6 +717,7 @@ export async function buildApiGateway(opts = {}) {
           role: effectiveRole,
           tenantId: pgUser.tenant_id,
           department: pgUser.department,
+          tv: Number(pgUser.token_version || 1),
           via: 'firebase',
           fbUid: fb.sub,
         },
@@ -1049,7 +1077,7 @@ export async function buildApiGateway(opts = {}) {
       return reply.code(401).send({ error: 'UNAUTHORIZED', message: err.message });
     }
 
-    const exeBuf = loadBundledAgentBinary();
+    const exeBuf = loadAgentAsset('NexusAgent.exe', 30_000);
     if (!exeBuf) {
       return reply.code(503).send({
         error: 'AGENT_BINARY_UNAVAILABLE',
@@ -1080,19 +1108,25 @@ export async function buildApiGateway(opts = {}) {
       '',
       'COMO INSTALAR (1 CLIQUE):',
       '  1. Extraia TODO o conteúdo deste arquivo .ZIP para uma pasta (ex.: Área de Trabalho).',
-      '     IMPORTANTE: mantenha o arquivo config.json na MESMA pasta do NexusAgent.exe.',
+      '     IMPORTANTE: mantenha o config.json e o NexusVaultSync.exe na MESMA pasta do NexusAgent.exe.',
       '  2. Abra o NexusAgent.exe e clique em "Conectar este computador" (aceite o aviso de Administrador).',
       '  3. Pronto! O computador já entra vinculado à sua empresa e patrimônio, com NexusDesk 60 FPS',
-      '     e edição sincronizada de arquivos (Excel/Word) na nuvem ativos.',
+      '     e Nexus Vault ativos.',
+      '',
+      'NEXUS VAULT NO EXPLORER:',
+      '  No portal, em Nexus Vault, clique em "Conectar este computador". Os arquivos do cofre aparecem',
+      '  numa pasta comum do Windows e o que você salvar nela vai para o cofre.',
       '',
       agentToken
         ? 'Status da configuração: PRONTO PARA USO (config.json do tenant incluído).'
         : 'Aviso: token de matrícula do tenant ainda não sincronizado pelo administrador de TI.',
     ].join('\r\n');
 
-    const collectorBuf = loadBundledCollectorScript();
+    const collectorBuf = loadAgentAsset('NexusAgent.ps1', 500);
+    const vaultSyncBuf = loadAgentAsset('NexusVaultSync.exe', 30_000);
     const zipEntries = [
       { name: 'NexusAgent.exe', buffer: exeBuf },
+      ...(vaultSyncBuf ? [{ name: 'NexusVaultSync.exe', buffer: vaultSyncBuf }] : []),
       ...(collectorBuf ? [{ name: 'NexusAgent.ps1', buffer: collectorBuf }] : []),
       { name: 'config.json', buffer: Buffer.from(JSON.stringify(configPayload, null, 2), 'utf8') },
       { name: 'LEIA-ME.txt', buffer: Buffer.from(`\uFEFF${readmeLines}`, 'utf8') },
@@ -1224,6 +1258,11 @@ export async function buildApiGateway(opts = {}) {
         active: body.active,
         password: body.password,
       });
+      if (body.active === false || body.password) {
+        invalidateUserSessionCache(id, target.email);
+        await publishDomainEvent('auth.user.revoked', claims.tenantId, { userId: id, email: target.email });
+      }
+      if (body.active === false) await syncDevices.disconnectUser(claims.tenantId, target.email, claims);
       return { user: updated };
     },
   );
@@ -1246,178 +1285,14 @@ export async function buildApiGateway(opts = {}) {
     }
     try {
       const deleted = await authRepo.deleteUser(id, claims.tenantId);
+      invalidateUserSessionCache(id, deleted.email);
+      await publishDomainEvent('auth.user.revoked', claims.tenantId, { userId: id, email: deleted.email });
+      await syncDevices.disconnectUser(claims.tenantId, deleted.email, claims);
       return { success: true, deletedUser: deleted };
     } catch (err) {
       const status = err.statusCode || 400;
       return reply.code(status).send({ error: 'USER_DELETION_FAILED', message: err.message });
     }
-  });
-
-  // ---------------------------------------------------------------------------
-  // Dispositivos de sincronização: um token de longa duração por computador
-  // (só o hash fica guardado), trocado por tokens de acesso de 1 h que só
-  // abrem o cofre. Revogável pela própria pessoa ou por um gestor.
-  // ---------------------------------------------------------------------------
-  const SYNC_ACCESS_TTL_SECONDS = 3600;
-  const SYNC_DEVICE_MAX_PER_USER = 10;
-  const SYNC_REFRESH_RE = /^nsd_[A-Za-z0-9_-]{40,64}$/;
-  const hashSyncRefreshToken = (raw) => crypto.createHash('sha256').update(String(raw), 'utf8').digest('hex');
-  const syncRank = (role) => ROLE_HIERARCHY[String(role || '').toLowerCase()] ?? 0;
-
-  function publicSyncDevice(d) {
-    return {
-      id: d.id,
-      name: d.name,
-      platform: d.platform,
-      userEmail: d.user_email,
-      createdAt: d.created_at,
-      lastSeenAt: d.last_seen_at,
-      lastIp: d.last_ip,
-      revokedAt: d.revoked_at,
-      revokedByEmail: d.revoked_by_email,
-      active: !d.revoked_at,
-    };
-  }
-
-  async function auditSyncDevice(tenantId, actor, action, device, extra = {}) {
-    try {
-      await complianceRepo.appendAuditLog(tenantId, {
-        actorEmail: actor.email,
-        actorRole: actor.role,
-        action,
-        resourceType: 'sync_device',
-        resourceId: device.id,
-        payload: { name: device.name, platform: device.platform, userEmail: device.user_email, ...extra },
-      });
-    } catch {
-      /* auditoria é melhor esforço aqui */
-    }
-  }
-
-  function requireHumanClaims(request, reply) {
-    let claims;
-    try {
-      claims = verifyJwt(request.headers.authorization || '');
-    } catch (err) {
-      reply.code(401).send({ error: 'UNAUTHORIZED', message: err.message, requestId: request.correlationId });
-      return null;
-    }
-    if (claims.scope === 'cloud-sync') {
-      reply.code(403).send({ error: 'SCOPE_NOT_ALLOWED', message: 'Use sua sessão normal para gerenciar computadores.' });
-      return null;
-    }
-    if (String(claims.role || '').toLowerCase() === 'superadmin' || claims.tenantId === 'nexus-master') {
-      reply.code(403).send({ error: 'ZERO_KNOWLEDGE_RESTRICTED', message: 'Superadmin não sincroniza arquivos de clientes.' });
-      return null;
-    }
-    return claims;
-  }
-
-  app.post(
-    '/api/v1/auth/sync-devices',
-    { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
-    async (request, reply) => {
-      const claims = requireHumanClaims(request, reply);
-      if (!claims) return reply;
-      const body = request.body && typeof request.body === 'object' ? request.body : {};
-      const mine = await syncDevicesRepo.list(claims.tenantId, { userEmail: claims.email });
-      if (mine.filter((d) => !d.revoked_at).length >= SYNC_DEVICE_MAX_PER_USER) {
-        return reply.code(409).send({
-          error: 'TOO_MANY_DEVICES',
-          message: `Você já tem ${SYNC_DEVICE_MAX_PER_USER} computadores conectados. Desconecte um para adicionar outro.`,
-        });
-      }
-      const refreshToken = `nsd_${crypto.randomBytes(32).toString('base64url')}`;
-      const device = await syncDevicesRepo.create({
-        tenantId: claims.tenantId,
-        userId: claims.sub,
-        userEmail: claims.email,
-        name: sanitizeText(body.name || 'Computador', 120) || 'Computador',
-        platform: sanitizeText(body.platform || 'windows', 40) || 'windows',
-        refreshTokenHash: hashSyncRefreshToken(refreshToken),
-        roleCeiling: claims.role,
-      });
-      await auditSyncDevice(claims.tenantId, claims, 'SYNC_DEVICE_REGISTERED', device);
-      return reply.code(201).send({
-        deviceId: device.id,
-        // Mostrado uma única vez: o cliente guarda cifrado (DPAPI no Windows)
-        refreshToken,
-        device: publicSyncDevice(device),
-      });
-    },
-  );
-
-  app.post(
-    '/api/v1/auth/sync-devices/token',
-    { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } },
-    async (request, reply) => {
-      const raw = String(request.body?.refreshToken || '').trim();
-      const denied = (status, error, message) => reply.code(status).send({ error, message, requestId: request.correlationId });
-      if (!SYNC_REFRESH_RE.test(raw)) return denied(401, 'INVALID_REFRESH_TOKEN', 'Token do computador inválido.');
-      const device = await syncDevicesRepo.getByRefreshHash(hashSyncRefreshToken(raw));
-      if (!device || device.revoked_at) {
-        return denied(401, 'DEVICE_REVOKED', 'Este computador foi desconectado da sincronização. Entre de novo para continuar.');
-      }
-      const user = await authRepo.findUserByEmail(device.user_email);
-      if (!user || !user.active || !matchTenant(user.tenant_id, device.tenant_id)) {
-        await syncDevicesRepo.revoke(device.tenant_id, device.id, { revokedByEmail: 'sistema@nexus.local' });
-        return denied(401, 'DEVICE_REVOKED', 'A conta deste computador não está mais ativa.');
-      }
-      if (user.tenant_status && user.tenant_status !== 'active') {
-        return denied(403, 'TENANT_SUSPENDED', 'A assinatura corporativa desta empresa encontra-se suspensa.');
-      }
-      // Nunca mais poder do que no registro do computador; se o papel caiu, vale o novo
-      const role = syncRank(device.role_ceiling) < syncRank(user.role) ? String(device.role_ceiling).toLowerCase() : user.role;
-      if (!syncRank(role) || role === 'superadmin') {
-        return denied(403, 'ROLE_NOT_ALLOWED', 'Papel sem acesso à sincronização.');
-      }
-      const accessToken = signJwt(
-        {
-          sub: user.id,
-          email: user.email,
-          name: user.name,
-          role,
-          tenantId: user.tenant_id,
-          department: user.department,
-          scope: 'cloud-sync',
-          deviceId: device.id,
-          via: 'sync-device',
-        },
-        SYNC_ACCESS_TTL_SECONDS,
-      );
-      await syncDevicesRepo.touch(device.id, { ip: String(request.ip || '').slice(0, 64) || null });
-      return {
-        accessToken,
-        tokenType: 'Bearer',
-        expiresIn: SYNC_ACCESS_TTL_SECONDS,
-        scope: 'cloud-sync',
-        deviceId: device.id,
-      };
-    },
-  );
-
-  app.get('/api/v1/auth/sync-devices', async (request, reply) => {
-    const claims = requireHumanClaims(request, reply);
-    if (!claims) return reply;
-    const seeAll = String(request.query?.all || '') === '1' && ['owner', 'admin', 'manager'].includes(String(claims.role).toLowerCase());
-    const devices = await syncDevicesRepo.list(claims.tenantId, seeAll ? {} : { userEmail: claims.email });
-    return { devices: devices.map(publicSyncDevice) };
-  });
-
-  app.delete('/api/v1/auth/sync-devices/:id', async (request, reply) => {
-    const claims = requireHumanClaims(request, reply);
-    if (!claims) return reply;
-    const device = await syncDevicesRepo.getById(claims.tenantId, request.params.id);
-    if (!device) return reply.code(404).send({ error: 'DEVICE_NOT_FOUND', message: 'Computador não encontrado.' });
-    const isOwnerOfDevice = String(device.user_email).toLowerCase() === String(claims.email || '').toLowerCase();
-    const isAdmin = ['owner', 'admin', 'manager'].includes(String(claims.role).toLowerCase());
-    if (!isOwnerOfDevice && !isAdmin) {
-      return reply.code(403).send({ error: 'FORBIDDEN', message: 'Só a própria pessoa ou um gestor desconecta este computador.' });
-    }
-    const revoked = await syncDevicesRepo.revoke(claims.tenantId, device.id, { revokedByEmail: claims.email });
-    syncDeviceStateCache.set(device.id, { revoked: true, expiresAt: Date.now() + 30_000 });
-    await auditSyncDevice(claims.tenantId, claims, 'SYNC_DEVICE_REVOKED', device);
-    return { ok: true, device: publicSyncDevice(revoked) };
   });
 
   // ---------------------------------------------------------------------------

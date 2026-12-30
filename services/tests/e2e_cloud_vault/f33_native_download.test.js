@@ -252,6 +252,40 @@ describe('F-33: Download nativo (arquivo e pasta em ZIP streaming)', () => {
     expect([404, 412]).toContain(prep.status);
   });
 
+  it('baixa o conteúdo exato de uma versão, mesmo se outra for salva no meio', async () => {
+    const node = await uploadFile(ownerToken, projectFolder.id, 'Planta.txt', Buffer.from('primeira versão', 'utf8'), 'text/plain');
+    const prep = await prepare(ownerToken, { nodeIds: [node.id], version: 1 });
+    expect(prep.status).toBe(201);
+    expect(prep.data.version).toBe(1);
+    expect(prep.data.sha256).toBe(node.sha256Hash);
+
+    // Outra pessoa salva entre o preparo e o download
+    await uploadFile(ownerToken, projectFolder.id, 'Planta.txt', Buffer.from('segunda versão, bem maior', 'utf8'), 'text/plain');
+    const pinned = await fetchTicket(prep.data.downloadPath);
+    expect(pinned.status).toBe(200);
+    expect(pinned.text).toBe('primeira versão');
+
+    const old = await prepare(ownerToken, { nodeIds: [node.id], version: 1 });
+    const oldFile = await fetchTicket(old.data.downloadPath);
+    expect(oldFile.text).toBe('primeira versão');
+    expect(decodeURIComponent(oldFile.headers.get('content-disposition'))).toContain('Planta (versão 1).txt');
+
+    const current = await prepare(ownerToken, { nodeIds: [node.id], version: 2 });
+    const currentFile = await fetchTicket(current.data.downloadPath);
+    expect(currentFile.text).toBe('segunda versão, bem maior');
+    expect(decodeURIComponent(currentFile.headers.get('content-disposition'))).toContain('Planta.txt');
+  });
+
+  it('versão que não existe, inválida ou pedida para uma pasta: erro claro', async () => {
+    const node = await uploadFile(ownerToken, projectFolder.id, 'Unica.txt', Buffer.from('x', 'utf8'), 'text/plain');
+    const missing = await prepare(ownerToken, { nodeIds: [node.id], version: 9 });
+    expect([missing.status, missing.data.error]).toEqual([404, 'VERSION_NOT_FOUND']);
+    const invalid = await prepare(ownerToken, { nodeIds: [node.id], version: 'abc' });
+    expect([invalid.status, invalid.data.error]).toEqual([400, 'INVALID_VERSION']);
+    const folder = await prepare(ownerToken, { nodeIds: [projectFolder.id], version: 1 });
+    expect([folder.status, folder.data.error]).toEqual([400, 'VERSION_NEEDS_SINGLE_FILE']);
+  });
+
   it('pasta vazia e seleção vazia retornam erro claro', async () => {
     const empty = await prepare(ownerToken, { nodeIds: [] });
     expect(empty.status).toBe(400);
