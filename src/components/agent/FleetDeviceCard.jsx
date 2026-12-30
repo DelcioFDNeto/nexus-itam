@@ -110,7 +110,7 @@ const FleetDeviceCard = ({
 
   return (
     <article
-      className={`group flex flex-col justify-between rounded-xl border bg-white dark:bg-[#111113] p-4 shadow-sm transition-all hover:shadow-md ${
+      className={`group min-w-0 overflow-hidden flex flex-col justify-between rounded-xl border bg-white dark:bg-[#111113] p-4 shadow-sm transition-all hover:shadow-md ${
         hasSupportRequest
           ? 'border-amber-400/80 dark:border-amber-700/80 ring-1 ring-amber-400/30'
           : item.onlineNow
@@ -303,103 +303,112 @@ const FleetDeviceCard = ({
         ) : null}
       </div>
 
-      {/* Rodape de acoes */}
-      <div className="mt-4 pt-3 border-t border-slate-100 dark:border-zinc-800/80 flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => onOpenRemote?.(devicePayload, item, 'screen')}
-          className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-brand hover:bg-brand-dark text-brand-fg font-bold text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-          title="Abrir NexusDesk (Tela Remota Interativa)"
-        >
-          <Monitor size={14} aria-hidden="true" />
-          <span>NexusDesk</span>
-        </button>
-
-        {canManageAgents && devKey && onToggleVaultAccess && (
+      {/* Rodape de acoes em 2 niveis: principal + barra de ferramentas com quebra fluida */}
+      <div className="mt-4 pt-3 border-t border-slate-100 dark:border-zinc-800/80 space-y-2">
+        {/* Linha 1: Acao principal (NexusDesk) + Despertar quando em standby */}
+        <div className="flex items-center gap-1.5 min-w-0">
           <button
             type="button"
-            onClick={() => onToggleVaultAccess(item)}
-            disabled={togglingVaultKey === devKey}
-            className={`min-h-[44px] min-w-[44px] p-2 rounded-xl border font-bold text-xs inline-flex items-center justify-center transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
-              item.vaultAuthorized
-                ? 'bg-emerald-500/15 hover:bg-rose-500/15 border-emerald-500/35 hover:border-rose-500/35 text-emerald-700 dark:text-emerald-300 hover:text-rose-600 dark:hover:text-rose-300'
-                : 'bg-slate-100 hover:bg-sky-50 dark:bg-[#18181b] dark:hover:bg-sky-950/40 border-slate-200/70 dark:border-zinc-700 text-slate-500 hover:text-sky-600 dark:text-zinc-400 dark:hover:text-sky-300'
-            }`}
-            title={
-              item.vaultAuthorized
-                ? 'Nexus Vault liberado — clique para revogar acesso neste notebook'
-                : 'Nexus Vault bloqueado — clique para autorizar este notebook'
-            }
-            aria-label={
-              item.vaultAuthorized
-                ? `Revogar acesso ao Nexus Vault em ${displayName}`
-                : `Autorizar Nexus Vault em ${displayName}`
-            }
+            onClick={() => onOpenRemote?.(devicePayload, item, 'screen')}
+            className="flex-1 min-w-0 min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-brand hover:bg-brand-dark text-brand-fg font-bold text-xs shadow-sm transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+            title="Abrir NexusDesk (Tela Remota Interativa)"
           >
-            {item.vaultAuthorized ? <Cloud size={14} aria-hidden="true" /> : <CloudOff size={14} aria-hidden="true" />}
+            <Monitor size={14} className="shrink-0" aria-hidden="true" />
+            <span className="truncate">NexusDesk</span>
           </button>
-        )}
 
-        <button
-          type="button"
-          onClick={() => onOpenRemote?.(devicePayload, item, 'optimize')}
-          className="min-h-[44px] min-w-[44px] p-2 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-700 dark:text-sky-300 font-bold text-xs inline-flex items-center justify-center transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
-          title="Otimizar e Auditar Máquina (Suite V6)"
-          aria-label={`Otimizar e auditar ${displayName}`}
-        >
-          <Sparkles size={14} aria-hidden="true" />
-        </button>
+          {canWake && (
+            <button
+              type="button"
+              onClick={() => onWakeMachine?.(item, devicePayload)}
+              disabled={wakingKey === wakeId}
+              className="shrink-0 min-h-[42px] px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-300 font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+              title="Acordar máquina em standby via Wake-on-LAN"
+              aria-label={`Acordar ${displayName} via Wake-on-LAN`}
+            >
+              <Zap size={14} className={`shrink-0 ${wakingKey === wakeId ? 'animate-pulse' : ''}`} aria-hidden="true" />
+              <span>{wakingKey === wakeId ? 'Acordando…' : 'Acordar'}</span>
+            </button>
+          )}
+        </div>
 
-        <button
-          type="button"
-          onClick={() => onOpenRemote?.(devicePayload, item, 'terminal')}
-          className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#18181b] dark:hover:bg-zinc-800 border border-slate-200/70 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 font-bold text-xs inline-flex items-center justify-center gap-1 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
-          title="Abrir Terminal PowerShell Remoto"
-          aria-label={`Abrir Terminal PowerShell em ${displayName}`}
-        >
-          <Terminal size={14} aria-hidden="true" />
-          <span>PS</span>
-        </button>
-
-        {canWake && (
+        {/* Linha 2: Ferramentas secundarias com flex-wrap (nunca estoura a borda do card) */}
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={() => onWakeMachine?.(item, devicePayload)}
-            disabled={wakingKey === wakeId}
-            className="min-h-[44px] px-2.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-300 font-bold text-xs inline-flex items-center justify-center gap-1 transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
-            title="Acordar máquina em standby via Wake-on-LAN"
-            aria-label={`Acordar ${displayName} via Wake-on-LAN`}
+            onClick={() => onOpenRemote?.(devicePayload, item, 'terminal')}
+            className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#18181b] dark:hover:bg-zinc-800 border border-slate-200/70 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 font-bold text-xs inline-flex items-center justify-center gap-1 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+            title="Abrir Terminal PowerShell Remoto"
+            aria-label={`Abrir Terminal PowerShell em ${displayName}`}
           >
-            <Zap size={14} className={wakingKey === wakeId ? 'animate-pulse' : ''} aria-hidden="true" />
-            <span className="hidden sm:inline">{wakingKey === wakeId ? '…' : 'Acordar'}</span>
+            <Terminal size={13} aria-hidden="true" />
+            <span>PS</span>
           </button>
-        )}
 
-        {item.outdated && devKey && (
           <button
             type="button"
-            onClick={() => onSingleUpdate?.(item)}
-            disabled={updatingKey === devKey}
-            className="min-h-[44px] px-2.5 py-2 rounded-xl bg-brand/10 hover:bg-brand/20 text-brand-aa font-bold text-xs inline-flex items-center justify-center gap-1 transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums"
-            title={`Atualizar remotamente para v${AGENT_VERSION}`}
-            aria-label={`Atualizar ${displayName} para v${AGENT_VERSION}`}
+            onClick={() => onOpenRemote?.(devicePayload, item, 'optimize')}
+            className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-700 dark:text-sky-300 font-bold text-xs inline-flex items-center justify-center gap-1 transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+            title="Otimizar e Auditar Máquina (Suite V6)"
+            aria-label={`Otimizar e auditar ${displayName}`}
           >
-            <ArrowUpCircle size={14} className={updatingKey === devKey ? 'animate-spin' : ''} aria-hidden="true" />
+            <Sparkles size={13} aria-hidden="true" />
+            <span>Otimizar</span>
           </button>
-        )}
 
-        {canRemoveOffline && (
-          <button
-            type="button"
-            onClick={() => onRemoveOfflineRegistration?.(item)}
-            disabled={removingKey === devKey}
-            className="min-h-[44px] min-w-[44px] p-2 rounded-xl bg-slate-100 hover:bg-rose-50 dark:bg-[#18181b] dark:hover:bg-rose-950/40 border border-slate-200/70 dark:border-zinc-700 text-slate-500 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400 inline-flex items-center justify-center transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-            title="Remover matrícula RMM inativa"
-            aria-label={`Remover matrícula RMM inativa de ${displayName}`}
-          >
-            <Trash2 size={14} aria-hidden="true" />
-          </button>
-        )}
+          {canManageAgents && devKey && onToggleVaultAccess && (
+            <button
+              type="button"
+              onClick={() => onToggleVaultAccess(item)}
+              disabled={togglingVaultKey === devKey}
+              className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border font-bold text-xs inline-flex items-center justify-center gap-1 transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
+                item.vaultAuthorized
+                  ? 'bg-emerald-500/15 hover:bg-rose-500/15 border-emerald-500/35 hover:border-rose-500/35 text-emerald-700 dark:text-emerald-300 hover:text-rose-600 dark:hover:text-rose-300'
+                  : 'bg-slate-100 hover:bg-sky-50 dark:bg-[#18181b] dark:hover:bg-sky-950/40 border-slate-200/70 dark:border-zinc-700 text-slate-600 hover:text-sky-600 dark:text-zinc-400 dark:hover:text-sky-300'
+              }`}
+              title={
+                item.vaultAuthorized
+                  ? 'Nexus Vault liberado — clique para revogar acesso neste notebook'
+                  : 'Nexus Vault bloqueado — clique para autorizar este notebook'
+              }
+              aria-label={
+                item.vaultAuthorized
+                  ? `Revogar acesso ao Nexus Vault em ${displayName}`
+                  : `Autorizar Nexus Vault em ${displayName}`
+              }
+            >
+              {item.vaultAuthorized ? <Cloud size={13} aria-hidden="true" /> : <CloudOff size={13} aria-hidden="true" />}
+              <span>Vault</span>
+            </button>
+          )}
+
+          {item.outdated && devKey && (
+            <button
+              type="button"
+              onClick={() => onSingleUpdate?.(item)}
+              disabled={updatingKey === devKey}
+              className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-brand/10 hover:bg-brand/20 border border-brand/25 text-brand-aa font-bold text-xs inline-flex items-center justify-center gap-1 transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand tabular-nums"
+              title={`Atualizar remotamente para v${AGENT_VERSION}`}
+              aria-label={`Atualizar ${displayName} para v${AGENT_VERSION}`}
+            >
+              <ArrowUpCircle size={13} className={updatingKey === devKey ? 'animate-spin' : ''} aria-hidden="true" />
+              <span>OTA</span>
+            </button>
+          )}
+
+          {canRemoveOffline && (
+            <button
+              type="button"
+              onClick={() => onRemoveOfflineRegistration?.(item)}
+              disabled={removingKey === devKey}
+              className="ml-auto min-h-[38px] min-w-[38px] p-1.5 rounded-lg bg-slate-100 hover:bg-rose-50 dark:bg-[#18181b] dark:hover:bg-rose-950/40 border border-slate-200/70 dark:border-zinc-700 text-slate-500 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400 inline-flex items-center justify-center transition-colors active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+              title="Remover matrícula RMM inativa"
+              aria-label={`Remover matrícula RMM inativa de ${displayName}`}
+            >
+              <Trash2 size={14} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
     </article>
   );

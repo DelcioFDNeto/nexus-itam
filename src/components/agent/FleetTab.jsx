@@ -1142,8 +1142,8 @@ const FleetTab = ({
                   )}
                 </td>
 
-                <td className="px-4 py-3 text-right whitespace-nowrap">
-                  <div className="inline-flex items-center gap-1.5">
+                <td className="px-4 py-3 text-right">
+                  <div className="inline-flex flex-wrap items-center justify-end gap-1.5 max-w-[340px] xl:max-w-none">
                     {!a.onlineNow && (devKey || extractDeviceMacs(a.liveDevice, a).length > 0) && (
                       <button
                         type="button"
